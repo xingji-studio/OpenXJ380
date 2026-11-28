@@ -5064,7 +5064,7 @@ sys_(readlinkat, int dirfd, char *path, char *buf, size_t size)
 
 sys_(prlimit64, int pid, uint64_t resource, struct rlimit *new_limit, struct rlimit *old_limit)
 {
-    (void)resource;
+    constexpr uint64_t linux_rlimit_stack = 3;
     if (pid != 0)
     {
         pcb_t process = found_pcb(pid);
@@ -5081,9 +5081,10 @@ sys_(prlimit64, int pid, uint64_t resource, struct rlimit *new_limit, struct rli
 
     if (old_limit != NULL)
     {
-        struct rlimit current;
-        current.rlim_cur = 1024ULL * 1024ULL * 1024ULL;
-        current.rlim_max = 1024ULL * 1024ULL * 1024ULL;
+        // Report the actual fixed stack reservation. libc uses the soft
+        // stack limit at startup to size its default pthread stacks.
+        uint64_t limit = resource == linux_rlimit_stack ? BIG_USER_STACK : 1024ULL * 1024ULL * 1024ULL;
+        struct rlimit current = {limit, limit};
         if (!copy_to_user_pagedir(current_user_pagedir(), old_limit, &current, sizeof(current)))
             return SYSCALL_FAULT_(EFAULT);
     }
