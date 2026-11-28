@@ -3140,10 +3140,35 @@ sys_(poll, struct pollfd *fds_user, size_t nfds, size_t timeout)
     return ret;
 }
 
+static bool scheduler_affinity_target_exists(int tid)
+{
+    if (pcb_group_queue == NULL) return false;
+
+    // The group lock keeps each PCB live while found_thread checks its thread list.
+    bool found = false;
+    spin_lock(&pcb_group_queue->lock);
+    queue_foreach(pcb_group_queue, node)
+    {
+        auto *process = static_cast<pcb_t>(node->data);
+        if (process && (process->pid == static_cast<size_t>(tid) || found_thread(process, tid)))
+        {
+            found = true;
+            break;
+        }
+    }
+    spin_unlock(&pcb_group_queue->lock);
+    return found;
+}
+
 sys_(sched_getaffinity, int pid, size_t cpusetsize, void *mask)
 {
     if (cpusetsize == 0 || mask == NULL) return SYSCALL_FAULT_(EINVAL);
-    if (pid < 0) return SYSCALL_FAULT_(ESRCH);
+    tcb_t task = get_current_task();
+    if (pid < 0 || !task || !task->parent_group) return SYSCALL_FAULT_(ESRCH);
+
+    // glibc queries the current worker's affinity to obtain its stack bounds.
+    if (!scheduler_query_is_current(pid) && !scheduler_affinity_target_exists(pid))
+        return SYSCALL_FAULT_(ESRCH);
 
     size_t processors = get_cpu_num();
     size_t bytes = ((processors + 63) / 64) * sizeof(uint64_t);
