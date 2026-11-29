@@ -649,6 +649,34 @@ static bool legacy_cache_domain(vfs_node_t node)
                      __atomic_load_n(&fs_unmount_quiescence[node->fsid], __ATOMIC_ACQUIRE)));
 }
 
+// Open paths already retain their directory. Pin just its filesystem across
+// the backend call so an unrelated subtree retirement cannot block lookup.
+class NameLookupGuard
+{
+    unsigned fsid;
+    int error;
+
+public:
+    NameLookupGuard(vfs_node_t parent, unsigned id) : fsid(id)
+    {
+        vfs_child_lock();
+        if (parent->fsid != fsid) error = -EBUSY;
+        else error = vfs_node_retiring_locked(parent) ? -EBUSY : 0;
+        if (!error) ++readonly_traversals[fsid];
+        vfs_child_unlock();
+    }
+
+    ~NameLookupGuard()
+    {
+        if (error) return;
+        vfs_child_lock();
+        --readonly_traversals[fsid];
+        vfs_child_unlock();
+    }
+
+    int status() const { return error; }
+};
+
 static vfs_node_t vfs_child_find_for_open_exact(vfs_node_t parent, const char *name, bool final,
                                          bool reject_endpoints, bool &endpoint_rejected)
 {
@@ -658,7 +686,11 @@ static vfs_node_t vfs_child_find_for_open_exact(vfs_node_t parent, const char *n
     vfs_node_t child = (vfs_node_t)list_first(parent->child, data,
                                                !(((vfs_node_t)data)->type & file_delete) &&
                                                streq(name, ((vfs_node_t)data)->name));
-    if (child && vfs_node_retiring_locked(child)) child = NULL;
+    if (vfs_node_retiring_locked(child ? child : parent))
+    {
+        permissions_set_file_error(EBUSY);
+        child = NULL;
+    }
     // A metadata lookup must not acquire a pipe/PTY descriptor or drop its
     // endpoint count later. Refuse before even taking a node reference.
     if (reject_endpoints && is_descriptor_endpoint(child))
@@ -685,14 +717,14 @@ static vfs_node_t vfs_child_find_for_open(vfs_node_t parent, const char *name, b
                                          bool reject_endpoints, bool &endpoint_rejected)
 {
     if (!parent || !name) return NULL;
-    vfs_name_lookup_t lookup = parent->fsid < 256 ?
-        __atomic_load_n(&fs_name_lookup[parent->fsid], __ATOMIC_ACQUIRE) : NULL;
-    if (!lookup) return vfs_child_find_for_open_exact(parent, name, final, reject_endpoints, endpoint_rejected);
-    // The caller retains its parent. Pin managed mounts over backend work and
-    // reference acquisition; decoding/I/O/allocation/backend mutexes stay
-    // outside the child lock. Existing callback ABI stays intact.
-    ReadonlyTraversalGuard traversal;
-    if (!traversal.ready()) { permissions_set_file_error(EBUSY); return NULL; }
+    unsigned fsid = parent->fsid;
+    vfs_name_lookup_t lookup = fsid < 256 ? __atomic_load_n(&fs_name_lookup[fsid], __ATOMIC_ACQUIRE) : NULL;
+    if (!lookup)
+        return vfs_child_find_for_open_exact(parent, name, final, reject_endpoints, endpoint_rejected);
+    // Backend I/O and allocation stay outside the child lock. The exact
+    // lookup rechecks retirement before retaining the result.
+    NameLookupGuard traversal(parent, fsid);
+    if (int error = traversal.status()) { permissions_set_file_error(-error); return NULL; }
     char *canonical = static_cast<char *>(malloc(1024));
     if (!canonical) { permissions_set_file_error(ENOMEM); return NULL; }
     canonical[0] = canonical[1023] = 0;
