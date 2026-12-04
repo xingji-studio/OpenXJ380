@@ -1,4 +1,5 @@
 #pragma once
+#include <xwindow_control.h>
 #include <xauth.h>
 
 #include <proto.hpp>
@@ -235,6 +236,9 @@ typedef void (*XApiNotifyPrcor)(uint64_t notification_id, uint64_t action_id);
 #define MSG_KEYLONGPRESS 16
 #define MSG_LBUTTONDOWN 11
 #define MSG_LBUTTONUP   12
+#define MSG_WAYLAND_KEYDOWN 22
+#define MSG_WAYLAND_KEYUP   23
+#define XWIN_WAYLAND_INPUT 0x10
 
 // P4.5
 #define XAPI_READBUFFER     7406
@@ -335,7 +339,7 @@ void do_xapi_GetTimeX(uint64_t tt);
 uint64_t do_xapi_GetMemorySize();
 void do_xapi_Run(char *path);
 uint64_t do_xapi_RunArgs(char *path, char **argv);
-uint64_t do_xapi_RunEnv(char *path, char **argv, char **envp);
+uint64_t do_xapi_RunEnv(char *path, char **argv, char **envp, char *cwd);
 uint64_t do_xapi_Environment(uint64_t buffer, uint64_t capacity, uint64_t reload);
 uint64_t do_xapi_SpawnInherited(char *path, char **argv);
 uint64_t do_xapi_QueryFileAccess(uint64_t path, uint64_t access);
@@ -372,6 +376,8 @@ void init_syscall();
 
 // Proto (XAPI Edition)
 void do_message(uint64_t msg_type, uint64_t hData, uint64_t lData, MsgPrcor WinMpf, tcb_t ftask);
+void do_wayland_key_message(uint64_t msg_type, uint64_t evdev_key, uint64_t modifiers,
+                            MsgPrcor WinMpf, tcb_t ftask);
 void init_message();
 bool init_notify_message(pcb_t process, uint64_t func);
 void message_thread(uint64_t arg);

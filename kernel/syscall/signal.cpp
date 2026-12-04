@@ -1,8 +1,11 @@
 #include <proto.hpp>
 #include <cpu/longm.h>
 #include <mm/uaccess.h>
+#include <syscall/seccomp.h>
 #include <syscall/signal.h>
 #include <task/pcb.h>
+#include <task/exit_status.h>
+#include <task/linux_task_identity.h>
 
 struct user_signal_frame {
     uint64_t magic;
@@ -31,7 +34,9 @@ struct LinuxSiginfo
 {
     int32_t number, error, code, padding;
     uint64_t address;
-    uint8_t reserved[104];
+    int32_t syscall_number;
+    uint32_t syscall_arch;
+    uint8_t reserved[96];
 };
 
 struct LinuxSignalFrame
@@ -44,6 +49,7 @@ struct LinuxSignalFrame
 static_assert(sizeof(struct sigcontext) == 256, "Linux sigcontext ABI");
 static_assert(sizeof(LinuxUcontext) == 304, "Linux ucontext ABI");
 static_assert(sizeof(LinuxSiginfo) == 128, "Linux siginfo ABI");
+static_assert(__builtin_offsetof(LinuxSiginfo, syscall_number) == 24, "Linux SIGSYS payload ABI");
 static_assert(sizeof(LinuxSignalFrame) == 440, "Linux rt_sigframe ABI");
 
 static bool linux_task(tcb_t task)
@@ -65,6 +71,23 @@ static sighandler_t handler_for(tcb_t task, int sig)
 {
     sigaction_t *action = linux_task(task) ? &task->parent_group->linux_actions[sig - 1] : &task->actions[sig];
     return __atomic_load_n(&action->sa_handler, __ATOMIC_ACQUIRE);
+}
+
+static bool pid_init_ignores_default(tcb_t task, int sig)
+{
+    return sig != SIGKILL && sig != SIGSTOP && linux_task(task) && linux_process_init_scope(task->parent_group);
+}
+
+static bool signal_queue_allowed(tcb_t task, int sig, bool from_ancestor)
+{
+    if (!linux_task(task) || !linux_process_init_scope(task->parent_group)) return true;
+    // A visible sender in an ancestor PID namespace may force these two
+    // signals. A same-namespace sender cannot, even when it owns the target.
+    if (sig == SIGKILL || sig == SIGSTOP) return from_ancestor;
+    // A blocked signal can become deliverable after the disposition changes.
+    if (__atomic_load_n(&task->blocked, __ATOMIC_ACQUIRE) & signal_bit(task, sig)) return true;
+    auto handler = handler_for(task, sig);
+    return handler != SIG_DFL && handler != SIG_IGN;
 }
 
 static sigaction_t action_for(tcb_t task, int sig)
@@ -115,7 +138,8 @@ bool signals_pending_quick(tcb_t task) {
         if (!(unblocked_list & signal_bit(task, i))) continue;
         sighandler_t user_handler = handler_for(task, i);
         if (user_handler == SIG_IGN) continue;
-        if (user_handler == SIG_DFL && signal_internal_decisions[i] == SIGNAL_INTERNAL_IGN)
+        if (user_handler == SIG_DFL &&
+            (signal_internal_decisions[i] == SIGNAL_INTERNAL_IGN || pid_init_ignores_default(task, i)))
             continue;
 
         return true;
@@ -140,6 +164,17 @@ int signal_setmask(int how, const sigset_t *nset, sigset_t *oset)
         }
     }
     return EOK;
+}
+
+void signal_finish_wait(sigset_t saved_mask, bool interrupted)
+{
+    tcb_t task = get_current_task();
+    if (!task) return;
+    // A signal unblocked only during ppoll must reach its handler before the
+    // original mask is restored. Its rt_sigreturn frame carries that mask.
+    task->wait_saved_sigmask = saved_mask;
+    task->wait_restore_sigmask = interrupted;
+    if (!interrupted) signal_setmask(SIG_SETMASK, &saved_mask, NULL);
 }
 
 int syscall_ssetmask(int how, sigset_t *nset, sigset_t *oset) {
@@ -249,7 +284,7 @@ int syscall_sigaltstack(stack_t *ss, stack_t *old_ss)
     return 0;
 }
 
-int signal_send_process(pcb_t process, int sig)
+static int signal_send_process_in_view(pcb_t process, int sig, bool from_ancestor)
 {
     if (process == NULL) return -EINVAL;
     if (sig == 0) return 0;
@@ -257,12 +292,30 @@ int signal_send_process(pcb_t process, int sig)
     if (process->thread_queue == NULL) return -ESRCH;
 
     spin_lock(&process->thread_queue->lock);
+    tcb_t target = NULL;
     queue_foreach(process->thread_queue, node)
     {
         tcb_t thread = (tcb_t)node->data;
         if (thread == NULL || thread->status == DEATH || thread->status == OUT) continue;
-        __atomic_fetch_or(&thread->signal, signal_bit(thread, sig), __ATOMIC_RELEASE);
-        scheduler_wake_task(thread);
+        if (target == NULL) target = thread;
+        // Linux process signals may run on any eligible thread. The leading
+        // thread can block SIGCHLD while an async child waiter leaves it open;
+        // queuing only on that blocked leader strands an already exited child.
+        if (!process->linux_abi || !(__atomic_load_n(&thread->blocked, __ATOMIC_ACQUIRE) & signal_bit(thread, sig)))
+        {
+            target = thread;
+            break;
+        }
+    }
+    if (target != NULL)
+    {
+        // Retain the existing pending-notification fallback if all threads
+        // block the signal. Native XAPI keeps its original first-live policy.
+        if (signal_queue_allowed(target, sig, from_ancestor))
+        {
+            __atomic_fetch_or(&target->signal, signal_bit(target, sig), __ATOMIC_RELEASE);
+            scheduler_wake_task(target);
+        }
         spin_unlock(&process->thread_queue->lock);
         return 0;
     }
@@ -270,7 +323,13 @@ int signal_send_process(pcb_t process, int sig)
     return -ESRCH;
 }
 
-int signal_send_thread(pcb_t process, int tid, int sig)
+int signal_send_process(pcb_t process, int sig)
+{
+    return signal_send_process_in_view(process, sig, false);
+}
+
+static int signal_send_thread_in_view(pcb_t process, int tid, int sig,
+                                      const LinuxPidNamespace *observer, bool kernel_tid, bool from_ancestor)
 {
     if (!process || !process->thread_queue) return -ESRCH;
     if (sig < 0 || sig > (process->linux_abi ? 64 : MAXSIG)) return -EINVAL;
@@ -278,8 +337,9 @@ int signal_send_thread(pcb_t process, int tid, int sig)
     for (lock_node *node = process->thread_queue->head; node; node = node->next)
     {
         tcb_t thread = (tcb_t)node->data;
-        if (!thread || thread->tid != (size_t)tid || thread->status == DEATH || thread->status == OUT) continue;
-        if (sig)
+        if (!thread || thread->status == DEATH || thread->status == OUT) continue;
+        if (kernel_tid ? thread->tid != (size_t)tid : linux_thread_tid(thread, observer) != tid) continue;
+        if (sig && signal_queue_allowed(thread, sig, from_ancestor))
         {
             __atomic_fetch_or(&thread->signal, signal_bit(thread, sig), __ATOMIC_RELEASE);
             scheduler_wake_task(thread);
@@ -291,26 +351,98 @@ int signal_send_thread(pcb_t process, int tid, int sig)
     return -ESRCH;
 }
 
+int signal_send_thread(pcb_t process, int tid, int sig)
+{
+    return signal_send_thread_in_view(process, tid, sig, nullptr, true, false);
+}
+
+static bool signal_user_permitted(pcb_t sender, pcb_t target, int sig)
+{
+    uint32_t sender_uid = user_uid(&sender->permission_user);
+    return sender_uid == 0 || sender_uid == user_uid(&target->permission_user) ||
+           (sig == SIGCONT && sender->session_id == target->session_id);
+}
+
+int signal_linux_tgkill(pcb_t sender, int tgid, int tid, int sig)
+{
+    if (!sender) return -ESRCH;
+    if (tgid <= 0 || tid <= 0 || sig < 0 || sig > 64) return -EINVAL;
+    extern lock_queue *pcb_group_queue;
+    if (!pcb_group_queue) return -ESRCH;
+    auto *observer = linux_process_scope(sender);
+    int result = -ESRCH;
+    // Keep the target alive from PID lookup through thread selection and
+    // enqueue. An internal sender continues to use the stable kernel TID.
+    spin_lock(&pcb_group_queue->lock);
+    queue_foreach(pcb_group_queue, node)
+    {
+        auto *target = static_cast<pcb_t>(node->data);
+        if (!target || target->status == OUT || target->status == DEATH || target->status == ZOMBIE ||
+            linux_process_pid(target, observer) != tgid) continue;
+        result = signal_user_permitted(sender, target, sig) ?
+                 signal_send_thread_in_view(target, tid, sig, observer, false,
+                                            linux_process_scope(target) != observer) : -EPERM;
+        break;
+    }
+    spin_unlock(&pcb_group_queue->lock);
+    return result;
+}
+
 int signal_send_group(int pgid, int sig)
 {
     if (pgid <= 0 || sig < MINSIG || sig > 64) return -EINVAL;
     extern lock_queue *pcb_group_queue;
     if (pcb_group_queue == NULL) return -ESRCH;
 
-    // setpgid currently stores the group ID in pcb->pid. Match every member,
-    // keeping the process list pinned until its thread queue has been visited.
+    // Internal terminal delivery uses group identity, never the PCB's PID.
+    // Keep the list pinned until each matching thread queue has been visited.
     int ret = -ESRCH;
     spin_lock(&pcb_group_queue->lock);
     queue_foreach(pcb_group_queue, node)
     {
         pcb_t process = (pcb_t)node->data;
-        if (process == NULL || process->pid != (size_t)pgid || process->status == DEATH ||
+        if (process == NULL || process->process_group_id != (size_t)pgid || process->status == DEATH ||
             process->status == OUT || process->status == ZOMBIE)
             continue;
         if (signal_send_process(process, sig) == 0) ret = 0;
     }
     spin_unlock(&pcb_group_queue->lock);
     return ret;
+}
+
+int signal_kill(pcb_t sender, int pid, int sig)
+{
+    if (!sender) return -ESRCH;
+    if (sig < 0 || sig > (sender->linux_abi ? 64 : MAXSIG)) return -EINVAL;
+    extern lock_queue *pcb_group_queue;
+    if (!pcb_group_queue) return -ESRCH;
+    int result = -ESRCH;
+    auto *observer = linux_process_scope(sender);
+    // Selection, permission checks and bounded pending-signal publication all
+    // retain the existing list -> thread -> scheduler lock order. No pointer
+    // is retained after unlock, including positive-PID kill and signal zero.
+    spin_lock(&pcb_group_queue->lock);
+    queue_foreach(pcb_group_queue, node)
+    {
+        pcb_t target = static_cast<pcb_t>(node->data);
+        if (!target || target == kernel_group || target->status == DEATH || target->status == OUT) continue;
+        int32_t visible_pid = linux_process_pid(target, observer);
+        if (!visible_pid) continue;
+        bool selected = pid > 0 ? visible_pid == pid :
+                        pid == 0 ? target->process_group_id == sender->process_group_id :
+                        pid == -1 ? target != sender && visible_pid != 1 :
+                        linux_process_group(target, observer) == -(int64_t)pid;
+        if (!selected) continue;
+        if (!signal_user_permitted(sender, target, sig))
+        {
+            if (result == -ESRCH) result = -EPERM;
+            continue;
+        }
+        if (!sig || target->status == ZOMBIE ||
+            signal_send_process_in_view(target, sig, linux_process_scope(target) != observer) == 0) result = 0;
+    }
+    spin_unlock(&pcb_group_queue->lock);
+    return result;
 }
 
 static int find_deliverable_signal(tcb_t task)
@@ -323,18 +455,17 @@ static int find_deliverable_signal(tcb_t task)
     return 0;
 }
 
-static bool deliver_linux_signal(X64_REGS *regs, int sig, const sigaction_t &action, int code,
-                                  uint64_t address, uint64_t trap, uint64_t error, const void *saved_fpu)
+static bool deliver_linux_signal(X64_REGS *regs, const sigaction_t &action, const LinuxSiginfo &info,
+                                 uint64_t fault_address, uint64_t trap, uint64_t error, const void *saved_fpu)
 {
     tcb_t task = get_current_task();
     if (!action.sa_restorer || action.sa_handler == SIG_DFL || action.sa_handler == SIG_IGN) return false;
+    int sig = info.number;
     LinuxSignalFrame frame = {};
     frame.restorer = (uint64_t)action.sa_restorer;
     frame.context.stack = {task->sas_ss_sp, task->sas_ss_flags, task->sas_ss_size};
-    frame.context.mask = task->blocked;
-    frame.info.number = sig;
-    frame.info.code = code;
-    frame.info.address = address;
+    frame.context.mask = task->wait_restore_sigmask ? task->wait_saved_sigmask : task->blocked;
+    frame.info = info;
     signal_frame_t &m = frame.context.machine.arch;
     m.r8 = regs->r8; m.r9 = regs->r9; m.r10 = regs->r10; m.r11 = regs->r11;
     m.r12 = regs->r12; m.r13 = regs->r13; m.r14 = regs->r14; m.r15 = regs->r15;
@@ -342,7 +473,7 @@ static bool deliver_linux_signal(X64_REGS *regs, int sig, const sigaction_t &act
     m.rdx = regs->rdx; m.rax = regs->rax; m.rcx = regs->rcx;
     m.rsp = regs->rsp; m.rip = regs->rip; m.eflags = regs->rflags;
     m.cs = regs->cs; m.ss = regs->ss;
-    m.err = error; m.trapno = trap; m.cr2 = address; m.oldmask = task->blocked;
+    m.err = error; m.trapno = trap; m.cr2 = fault_address; m.oldmask = frame.context.mask;
     bool alternate = (action.sa_flags & SA_ONSTACK) && !(task->sas_ss_flags & (SS_DISABLE | SS_ONSTACK));
     uint64_t sp = alternate ? (uint64_t)task->sas_ss_sp + task->sas_ss_size : regs->rsp;
     // Preserve the interrupted AMD64 red zone and give the handler the normal
@@ -382,7 +513,17 @@ bool signal_deliver_fault(X64_REGS *regs, int sig, int code, uint64_t address, u
     if (!regs || (regs->cs & 3) != 3 || !linux_task(task) ||
         (task->blocked & signal_bit(task, sig))) return false;
     sigaction_t action = action_for(task, sig);
-    return deliver_linux_signal(regs, sig, action, code, address, trap, error, entry_fpstate(regs));
+    const LinuxSiginfo info{sig, 0, code, 0, address, 0, 0, {}};
+    return deliver_linux_signal(regs, action, info, address, trap, error, entry_fpstate(regs));
+}
+
+bool signal_deliver_seccomp_trap(X64_REGS *regs, const linux_seccomp_data &data, uint16_t reason)
+{
+    tcb_t task = get_current_task();
+    if (!linux_task(task) || (task->blocked & signal_bit(task, SIGSYS))) return false;
+    constexpr int kSysSeccomp = 1;
+    const LinuxSiginfo info{SIGSYS, reason, kSysSeccomp, 0, data.instruction_pointer, data.nr, data.arch, {}};
+    return deliver_linux_signal(regs, action_for(task, SIGSYS), info, 0, 0, 0, entry_fpstate(regs));
 }
 
 static bool deliver_pending(X64_REGS *regs, const void *saved_fpu)
@@ -401,18 +542,26 @@ static bool deliver_pending(X64_REGS *regs, const void *saved_fpu)
 
     if (handler == SIG_IGN) return false;
     if (handler == SIG_DFL) {
+        // A disposition may have reverted to default since publication
+        // (including through exec). Do not apply it to namespace init.
+        if (pid_init_ignores_default(task, sig)) return false;
         signal_internal_t decision = signal_internal_decisions[sig];
         if (decision == SIGNAL_INTERNAL_IGN || decision == SIGNAL_INTERNAL_CONT) return false;
         if (decision == SIGNAL_INTERNAL_STOP) {
             task->status = FUTEX;
             return false;
         }
-        kill_proc(task->parent_group, 128 + sig, true);
+        kill_proc(task->parent_group, linux_task(task) ? process_signal_exit(sig) : 128 + sig, true);
         open_interrupt;
         while (true) __asm__ volatile("hlt");
     }
 
-    if (linux_task(task)) return deliver_linux_signal(regs, sig, *action, 0, 0, 0, 0, saved_fpu);
+    if (linux_task(task))
+    {
+        LinuxSiginfo info = {};
+        info.number = sig;
+        return deliver_linux_signal(regs, *action, info, 0, 0, 0, saved_fpu);
+    }
 
     if (action->sa_restorer == NULL) {
         write_serial_fmt("signal: task %s signal %d has no restorer\n", task->name, sig);
@@ -424,7 +573,7 @@ static bool deliver_pending(X64_REGS *regs, const void *saved_fpu)
     user_signal_frame frame;
     frame.magic   = SIGNAL_FRAME_MAGIC;
     frame.sig     = sig;
-    frame.oldmask = task->blocked;
+    frame.oldmask = task->wait_restore_sigmask ? task->wait_saved_sigmask : task->blocked;
     memcpy(&frame.regs, regs, sizeof(*regs));
 
     bool use_altstack = (action->sa_flags & SA_ONSTACK) &&
@@ -458,7 +607,27 @@ static bool deliver_pending(X64_REGS *regs, const void *saved_fpu)
 
 bool signal_deliver_pending(X64_REGS *regs)
 {
-    return deliver_pending(regs, entry_fpstate(regs));
+    tcb_t task = get_current_task();
+    if (!task || !task->wait_restore_sigmask || !regs || (regs->cs & 3) != 3)
+        return deliver_pending(regs, entry_fpstate(regs));
+
+    // Ignored signals can precede the one that interrupted the wait. Consume
+    // them under the temporary mask, then either publish one handler frame or
+    // restore the original mask before returning directly to user mode.
+    for (unsigned attempt = 0; attempt < MAX_SIGNALS; ++attempt)
+    {
+        uint64_t before = __atomic_load_n(&task->signal, __ATOMIC_ACQUIRE);
+        if (deliver_pending(regs, entry_fpstate(regs)))
+        {
+            task->wait_restore_sigmask = false;
+            return true;
+        }
+        if (__atomic_load_n(&task->signal, __ATOMIC_ACQUIRE) == before) break;
+    }
+    sigset_t saved_mask = task->wait_saved_sigmask;
+    task->wait_restore_sigmask = false;
+    signal_setmask(SIG_SETMASK, &saved_mask, NULL);
+    return false;
 }
 
 template <typename Destination, typename Source>

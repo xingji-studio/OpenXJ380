@@ -460,11 +460,25 @@ static inline bool deadline_before(tcb_t left, tcb_t right)
     return left->eevdf_vruntime < right->eevdf_vruntime;
 }
 
+static void add_cpu_runtime(uint64_t *counter, uint64_t elapsed)
+{
+    uint64_t previous = __atomic_load_n(counter, __ATOMIC_RELAXED);
+    uint64_t next;
+    do
+    {
+        next = previous > ~0ULL - elapsed ? ~0ULL : previous + elapsed;
+    } while (!__atomic_compare_exchange_n(counter, &previous, next, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+}
+
 static void charge_current_eevdf_runtime(tcb_t current, uint64_t runtime_ns)
 {
     if (current == NULL || current->task_level == TASK_IDLE_LEVEL) return;
     if (runtime_ns == 0) return;
 
+    // Vruntime includes wake placement, so it cannot serve as a CPU clock.
+    // The process total survives thread retirement; different CPUs add atomically.
+    add_cpu_runtime(&current->cpu_runtime_ns, runtime_ns);
+    if (current->parent_group != NULL) add_cpu_runtime(&current->parent_group->cpu_runtime_ns, runtime_ns);
     uint64_t delta = vruntime_delta(runtime_ns);
     current->eevdf_vruntime = current->eevdf_vruntime > ~0ULL - delta ? ~0ULL : current->eevdf_vruntime + delta;
     uint64_t slice = task_sched_slice(current);
@@ -847,6 +861,27 @@ void scheduler_yield()
     __asm__ volatile("int %0" ::"i"(32));
 }
 EXPORT_SYMBOL(scheduler_yield);
+
+uint64_t scheduler_cpu_time_ns(bool process)
+{
+    // The timer owns this CPU's accounting anchor. Mask local IRQs while
+    // sampling it, without disabling the global scheduler or changing depths.
+    uint64_t flags;
+    asm volatile("pushfq; pop %0; cli" : "=r"(flags) : : "memory");
+    PROCESSOR_INFO *cpu = get_current_cpu();
+    tcb_t current = cpu != NULL ? cpu->current_task : NULL;
+    uint64_t value = 0;
+    if (current != NULL)
+    {
+        uint64_t now = nanoTime(); // Read the clock before acquiring a queue lock.
+        account_current_eevdf_runtime(cpu, current, now);
+        value = process && current->parent_group != NULL ?
+                    __atomic_load_n(&current->parent_group->cpu_runtime_ns, __ATOMIC_RELAXED) :
+                    __atomic_load_n(&current->cpu_runtime_ns, __ATOMIC_RELAXED);
+    }
+    if (flags & 0x200) asm volatile("sti" : : : "memory");
+    return value;
+}
 
 void scheduler_sleep_ns(uint64_t nano)
 {

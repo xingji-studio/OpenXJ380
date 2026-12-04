@@ -135,6 +135,16 @@ brackets; combined uncertainty above 10% is rejected. Clock/counter failures
 retain the existing finite fallback. `tests/test_apic_calibration.py` covers
 delayed endpoints, overshoot, non-QEMU frequencies and failed clocks.
 
+Linux process/thread CPU clocks use execution intervals from this same timer
+accounting path, not EEVDF vruntime: wake placement can adjust vruntime and is
+not elapsed CPU work. Saturating atomic totals live on the TCB and process PCB;
+each timer interval is charged once, and the process total remains after a
+thread retires. `scheduler_cpu_time_ns()` masks local IRQs while sampling the
+current TCB and that CPU's accounting anchor, preserving the caller's IF state
+without changing scheduler nesting. Never add wall-clock sleep to these totals.
+The scheduler fairness fixture checks interval, process aggregation,
+saturation, and independence from wake-placement state.
+
 Exception, IRQ and syscall entry must preserve x87/MMX/MXCSR/XMM state before
 calling C: optimized kernel helpers, including page clearing for a lazy user
 fault, use SSE. Each nesting level owns a separate 16-byte-aligned 512-byte
@@ -144,6 +154,25 @@ then restores the selected task's image only after all C helpers return. A
 declined switch restores the private entry image. Do not move FPU save/restore
 back into the middle of `change_proccess`, or share an exception image with a
 TCB or per-CPU scratch buffer: C code and nested entries can overwrite it.
+
+Fork and Linux clone must inherit that protected user entry image, not live
+kernel registers or the TCB image last published by a timer. The original GPR
+frame identifies the 512-byte image immediately below it, aligned down to 16.
+Do not derive this address from a local copy of the GPR frame. Clone captures a
+private value before its preemptible preparation and copies it into the new
+TCB before publication. Native new-thread initialization keeps its separate
+path. The same freestanding Linux ELF checks fork/clone parent and child x87,
+MXCSR and XMM state on Linux and one/four-CPU guests.
+
+A fresh Linux executable has a separate contract: its floating-point environment
+starts at the architectural default. `switch_task_to_user_mode` restores an
+aligned initial FXSAVE64 image only in the final IRQ-disabled assembly handoff,
+after stack construction, VFS work and boundary cleanup. No C helper may run
+between that restore and `iretq`. Fork/clone resume saved user contexts through
+their separate paths and must retain the caller's non-default environment.
+The exec probe snapshots the new image before C and checks x87 control/status,
+MXCSR and XMM registers after self-exec; its old-kernel failure and one/four-CPU
+passes are separate from the fork/clone inheritance regression.
 
 ## Lock and allocator rules
 
@@ -174,13 +203,17 @@ preemption disabled. If a protected operation needs a large copy or allocation,
 capture/pin the required state, release the spin lock, do the work, then
 validate the generation/lifetime before publishing the result.
 
-Mmap address selection and VMA publication, munmap VMA/lazy/PTE teardown, brk
-and mprotect use the same preemptible memory-operation mutex. Range search reads
+Mmap address selection and VMA publication, munmap VMA/lazy/PTE teardown, brk,
+mremap and mprotect use the same preemptible memory-operation mutex. Range search reads
 the mutable VMA list and cursor, so it belongs inside that scope as well as
 insertion/removal. Descriptor acquisition precedes the mutex, and all errors
 release it before FD-operation destruction. Never replace this blocking scope
 with a spin lock: VMA allocation, lazy metadata and frame reclamation may allocate
 or free memory. Concurrent TLS callback mappings and joins exercise this boundary.
+If a page-table conflict lies outside the VMA list, address selection must use
+the discovered page address to advance past it. Retrying each 4 KiB candidate
+before that page can hold the VM mutex for millions of iterations on a TB-sized
+V8 reservation, even when the sparse page-table walk itself skips empty tables.
 The gate lives with lazy allocation and is recursive, covering reservation
 lookup/split/merge/removal as well. User-copy or VFS work can fault from an
 existing memory-operation scope. A not-present user fault may wait/allocate
@@ -189,6 +222,33 @@ path and close IRQs before exception return. Its private exception/FPU frame
 must remain intact across scheduling. Initialize a new frame through HHDM
 before publishing a present user PTE, and recheck pages another CPU already
 faulted in. Protection faults must not enter this allocation path.
+
+Ordinary ext4 shared mappings retain cache frames independently of descriptors.
+The VMA captures original write rights; mprotect must not consult a closed or
+reused FD number. MS_SYNC retains the PTE under the recursive VM mutex and
+invokes the shared-frame writeback callback outside the registry spin lock,
+with an additional frame reference. The callback takes the sleeping ext4 Guard.
+Cache metadata, direct file reads/writes and writeback use that guard; unmap and
+frame release never call the filesystem. Final cache pruning flushes before
+releasing its vnode/frame pins and retains the cache after an I/O error. This
+preserves the VM -> filesystem order without reclaiming an in-flight callback's
+context. Unsupported asynchronous/invalidating sync and EOF fault behavior
+must fail explicitly rather than acknowledge work that was not performed.
+
+User mapping replacement, unmap and permission changes synchronously invalidate
+remote translations before returning or releasing the old physical frame.
+`memory/tlb.cpp` reserves IDT vector 0xf1 and uses per-source CPU mailboxes with
+release/acquire acknowledgments. The source masks IRQs while its mailbox is in
+use; simultaneous senders service each other's requests while awaiting replies.
+The IPI handler only invalidates, acknowledges and sends LAPIC EOI: no allocation,
+locks, task switching, logging or VFS. Invoke the completion path outside spin
+locks and allocator critical sections, retaining the page-directory lifetime and
+the existing preemptible VM writer gate. No PROCESSOR_INFO offsets change.
+PCID is disabled; CR3 switches discard inactive user translations. This protocol
+does not extend to shared kernel/MMIO mappings or concurrent-exec teardown.
+Initialize a new page-table frame before publishing its parent entry.
+The independent Linux mapping probe pins both backing frames and verifies that
+a running thread on another CPU observes a completed MAP_FIXED replacement.
 
 ## Termination during protected kernel operations
 
@@ -300,6 +360,15 @@ after the scheduler reference scan proves quiescence. Process exit drains FDs
 from task context in the reaper, outside spin locks and scheduler-disabled
 sections. PCB collection and waitpid claims must retain their private lifetime
 pins while any cleanup or user-memory copy is in progress.
+A zombie becomes waitable only after the reaper publishes descriptor cleanup
+state 2 (drained). Leave it ZOMBIE during that drain: claiming WAIT earlier
+can prevent cleanup or return waitpid success while file locks and endpoints
+remain live. Both blocking and WNOHANG selection use this readiness gate. The
+native orphan collector retains its separate drain-to-collection transfer.
+The state-2 publication wakes a Linux parent with SIGCHLD again: an earlier
+exit signal may already have produced WNOHANG=0 before cleanup was ready.
+Hold the process-list lifetime gate through publication and that bounded wake;
+after unlocking, the drain must not dereference the now-collectable PCB.
 
 Blocking Linux `wait4` releases the CPU through a bounded scheduler sleep when
 no matching exit is ready. It retains no child/message pointer across that wait;
@@ -308,10 +377,54 @@ scope makes this wait preemptible and restores the entry state before return.
 Keep WNOHANG immediate, check pending signals outside locks, and never replace
 this sleep with a runnable yield loop that competes with the child on one CPU.
 
-An adopted Linux child may still be running when its original parent is
-collected. If it exits later as ZOMBIE, the permanent kernel parent's reaper
-must claim it using the same operation-pin, CPU-reference and wait-owner checks
-as DEATH children. Zombies of ordinary parents remain available to waitpid.
+Orphan adoption must not wait for the original parent's eventual waitpid
+collection. After that parent's operations, preparations and CPU references
+are quiescent and its descriptors have drained, retain its drain pin while
+moving existing child nodes under process-list, old-child and kernel-child
+queue locks. Do not allocate/free, notify or call VFS in that transfer. Keep
+the dead parent's own status waitable. Direct collection uses the same helper
+for any children that remain. Publish the cached numeric ppid atomically;
+getppid must not follow an old parent pointer that collection can retire.
+
+For a noninitial PID namespace, a live PID 1 in the exiting parent's scope
+adopts those nodes. Use the parent's scope even when a child is PID 1 in a
+nested scope. Preserve adopted Linux exit statuses as zombies and notify the
+new parent after releasing both family locks. The process-list lock keeps the
+parent alive through that wake. When no such init is available, the permanent
+kernel parent adopts the nodes and collects them using the existing operation
+pin, CPU reference and wait owner checks. Children belonging to a namespaced
+process must drain descriptors before the permanent reaper can remove them.
+
+Termination of a PID namespace init closes its scope to reservations. The
+reservation lock never leads back to the task registry. Fork and thread clone
+recheck the scope before publication with `create_thread_lock` held. The exit
+sweep acquires that gate before the process-list lock, so a publication already
+in progress cannot be missed. It requests termination through the normal
+boundary protocol, preserves active wait claims, and returns to the reaper
+without blocking. PID 1's exit becomes collectable only after the descendant
+PCBs are withdrawn, including those in nested scopes. PID projections remain
+available through independently retained identities after shutdown.
+
+Process PID is immutable after publication. POSIX PGID and SID are separate
+append-only PCB fields. Value-only queries and changes retain the process-list
+lifetime lock through validation and publication; no allocation, VFS or wait
+belongs in those scopes. Fork and native creation capture the parent's group
+and session under this gate. Successful exec preserves them and atomically
+marks the child ineligible for parent-initiated setpgid; fork clears that mark.
+Group kill holds the same lifetime gate through bounded thread notification,
+using list -> thread -> scheduler lock order. Group waits select children by
+PGID, never by changing PID, and capture waitpid(0)'s group at syscall entry.
+setpgid does not change a terminal's foreground group; that is TIOCSPGRP's job.
+Signal routing admits SIGKILL and SIGSTOP to a namespace init only from a
+permitted sender in an ancestor scope. For other signals, the fast pending
+check and final default disposition check both respect PID 1's protection,
+including when exec or a concurrent sigaction removes the handler.
+
+Linux signal termination carries a private tagged reason through the existing
+termination publication; ordinary user exit values are masked to
+eight bits before that boundary. wait4 decodes the signal reason separately
+from normal exit status. Native IPC observers retain their existing 128+signal
+presentation. Do not infer signal death from an ordinary exit code of 128+signal.
 
 Kernel-private bindings associate duplicated/forked descriptors with one open
 file description. Independent opens have separate descriptions, even when they
@@ -336,14 +449,15 @@ ticket's FD during abandoned pair cleanup: its handle may already be retired;
 the pair's description references must outlive that handle. Normal IO commits
 before dropping the operation pins and does not poison descriptions.
 
-Fork prepares its FD table outside the existing publication gate with IRQs and
+Fork prepares its FD table outside the publication gate with IRQs and
 preemption available. Preallocate snapshot tickets/nodes, pin the entire table
 under registry-then-table locks, then duplicate VFS references after unlocking.
 Preserve the captured descriptor numbers/CLOEXEC, including close/reuse races;
 never look those numbers up again while constructing the child. All allocation
 failures unwind the complete private table before returning. Publishing the
 prepared table/reference counter performs no FD allocation or VFS operation.
-This boundary does not make all other legacy fork/image preparation resumable.
+The complete fork draft remains inside a kernel-operation scope, so termination
+keeps its owner schedulable until private resources and operation pins unwind.
 
 Known limit: forced termination of a waiter after it claims exclusive PCB
 collection can retain that partially collected child until reboot. Collection
@@ -419,12 +533,33 @@ without consuming its arguments, rather than relaxing its enclosing scope.
 ELF loading writes through an explicit target page directory and HHDM, without
 borrowing the child's CR3. A timer restores the current TCB's process CR3, so
 large copies through child virtual addresses cannot safely remain preemptible.
-Only `clone_page_directory(kernel, false)` uses the permanent bootstrap-table
-copy path outside the whole-tree lock; other clone modes retain their existing
-source-lock protocol. `free_page_directory` requires an unpublished/private or
+`clone_page_directory(kernel, false)` uses permanent bootstrap mappings outside
+the whole-tree lock; its legacy all-copy mode retains the existing protocol.
+Fork instead holds the parent's `ProcessPreparation` pin and the recursive
+memory-operation mutex across `clone_pinned_user_directory`, VMA/lazy reservation
+copies and allocation-cursor capture. The pin excludes exec publication and
+collection; the mutex excludes normal mapping, protection, remap and fault
+writers. A page-table entry snapshot alone is not a lifetime pin. Explicit user
+range mapping also uses this mutex. Copies preserve private ordinary pages,
+shared-frame references, PROT_NONE ownership and existing huge-page handling.
+All frames, stacks, strings and process/thread/run-queue nodes are prepared
+before the short creation-lock commit. A construction pin precedes process-list
+publication and remains through procfs observation; cache the PID before making
+the TCB runnable. Failed publication detaches nodes before preemptible cleanup
+and restores any user TID stores. Release both preparations before vfork waits
+for the child to publish exec or exit. A vfork completion and shared-directory
+lease are bound while the child is private, before it can run. If publication
+fails, unbind that lease before releasing the draft PCB. Exec completes only
+after old-image cleanup; exit completes after its threads are quiescent. These
+per-child completions are independent of wait4's child-exit records, and the
+directory lease prevents parent teardown from freeing an image still used by a
+vfork child.
+
+`free_page_directory` requires an unpublished/private or
 quiescent, withdrawn address space. It detaches the table under a short lock
 and reclaims its private low-half tables afterward, preserving shared high-half
-and huge entries. These rules do not solve arbitrary concurrent fork/exec.
+and huge entries. These rules do not solve arbitrary concurrent fork/exec or
+unsynchronized legacy native image loaders.
 
 `process_execve()` prepares a private ELF image while scheduling is available,
 then publishes the complete image in a short `create_thread_lock` section.
@@ -443,6 +578,42 @@ threads. The caller's register frame and CLONE_SETTLS base are copied into the
 private draft; user TID stores occur outside the publication lock and are
 withdrawn on failure. A user-supplied clone stack is never owned by the kernel
 thread draft. Preserve the selector-zero rule for an explicit user FS base.
+
+Fork, vfork and CLONE_THREAD acquire the caller's Linux credential reference
+while the draft TCB is private. A null reference reads the application's live
+native UID/GID pair under the permission lock. Procfs copies explicit IDs while
+holding the thread queue lock; it reads the native fallback after unlocking.
+Exec preserves the survivor's reference and detaches retired siblings' references
+under the queue lock. Final release belongs outside spin locks, after rollback
+or after a TCB is withdrawn or quiesced. No user syscall creates a user
+namespace yet. For a running thread already holding a noninitial credential,
+`capset` copies and validates its complete request, then prepares an immutable
+replacement before taking the thread queue lock. Only that thread can replace
+its own reference. Save and restore IRQ state around the short locked swap, and
+release the old reference outside the lock. Other threads' references stay
+unchanged.
+
+An explicit credential owns its user namespace, and each namespace owns its
+parent. A map open description retains the opening credential, so neither the
+target namespace nor the opener can change through task exit or exec. The
+writer must independently hold the effective map capability in that same
+namespace, in addition to meeting the owner and session checks. A retained
+opening credential never substitutes for the current writer's authority. Parse the
+entire buffer and resolve the parent ID before taking the target namespace
+lock; parent ranges are immutable after their ready bit is published. The
+namespace lock orders the one-time map commits and setgroups denial. No
+allocation, user-memory copying, or final release belongs under that lock.
+
+Linux filesystem contexts share or copy both the root and cwd. The VFS child
+lock protects those anchors and their vnode references. Root replacement
+rechecks the previous root and target ancestry under that lock, publishes
+root and cwd together, and closes the old anchors after unlocking. A confined
+path lookup uses those retained vnodes; the legacy path-to-string helpers
+reject confined callers. Both syscall dispatchers use one shared admission
+check for confined callers. The limited procfs metadata path accepts an
+already-held genuine mount or self descriptor directory, verifies the live
+process with a procfs operation ticket, and never resolves a general
+out-of-root pathname.
 
 Clearing a child TID is a user TLS/stack reclamation boundary. `kill_thread()`
 marks terminal state only. The reaper clears TIDs after scheduler references
@@ -480,6 +651,32 @@ pending. A timer also wakes WAIT owners with that flag, including indefinite
 waits, so cancellation racing wait publication cannot strand an operation pin.
 Keep the owner live while it withdraws its wait record and unwinds caller
 resources; the outer syscall boundary drops the pin and publishes final death.
+Group death must also wait for unpinned syscall boundaries, including futex and
+poll waiters. While holding the existing thread-list and termination gates,
+`process_request_termination()` checks every boundary depth before publishing a
+terminal parent state. Zero operation pins alone is insufficient: a terminal
+parent makes those cancellation-ready START threads unschedulable. The final
+boundary retries the same termination check; no parent notification or process
+collection may precede that drain. The termination fixture covers both zombie
+and deferred collection, with and without a protected requester.
+Cancellation rejects new dispatcher admission. An already admitted boundary
+may still enter later protected operations to finish caller-owned cleanup;
+parking at that inner admission would abandon the boundary being drained.
+Those operations retain their pin until the outer boundary unwinds. Tests also
+cover an existing protected owner entering a nested dispatcher boundary, race
+two unpinned boundary returns, and require one exit-record publication.
+
+Pipe read/write waits check that same cancellation flag before blocking and
+after scheduler wakes. Preserve available-data, EOF and broken-peer results;
+interruption after a partial large write returns the bytes already written.
+Every wait return withdraws its still-linked record under the pipe lock. The
+caller and the published/detached list hold separate private references: an
+unrelated wake can let the caller return before a detached waker finishes.
+Release both references outside metadata locks, and retain numeric task
+identity validation on the waker. Never retain one new wait record per wake.
+`tests/test_pipe_wait_cancellation.py` executes production waits under
+ASan/UBSan, including repeated unrelated wakes, native exit cancellation,
+partial writes, allocation fallback, and the detached-waker/return race.
 
 `scheduler_wake_task()` must acquire the target queue lock even if an initial
 status observation would find RUNNING/START. The waiter can already own that
@@ -492,6 +689,39 @@ Clear abandoned futex records before publishing child-TID zero, after all CPU
 references disappear. TID zero permits libc to unmap/reuse the old TLS/stack;
 an older waiter must not consume a wake intended for a new use of that address.
 Keep process-wide exit cleanup as an idempotent final withdrawal path.
+
+Kernel readiness waits use the same bucket publication, scheduler wake and
+quiescent exit cleanup, with a distinct kernel-word key namespace. A matching
+numeric user address must never consume a kernel notification. Kernel words
+must remain alive through every wait; the poll generation has static lifetime.
+`futex_wait_kernel()` retains a kernel-operation pin until its record is
+withdrawn and freed. Its deadline is an absolute `bootNanoTime()` value;
+`~0ULL` means indefinite. Read the clock outside bucket/run-queue locks.
+
+Capture the readiness generation before scanning pinned descriptors, then
+release every descriptor/watch snapshot before waiting. Compare and publish
+under the futex bucket lock. Notification increments the generation before
+acquiring that bucket, then wakes under the existing bucket-to-run-queue order.
+An increment before registration returns EAGAIN; an increment after comparison
+finds the published waiter. EAGAIN and EWOULDBLOCK share a value, so check
+scheduling availability separately and never turn a raced EAGAIN into polling.
+Spurious wakes rescan against the original absolute deadline.
+
+Only proven notifying providers may use an indefinite readiness wait: Unix
+stream/seqpacket sockets, eventfd, inotify, pipes and recursively supported
+epoll watches. Mixed or unknown providers retain the bounded 1 ms fallback;
+allocation failure also falls back without extending the absolute deadline.
+Publish notifications after provider/table locks are released, including
+epoll control changes and descriptor retirement. Inotify's locked VFS hooks
+only set a pending flag; `vfs_child_unlock()` flushes it after releasing the
+child lock. Explicit inotify removal/close flush after their own locks. Never
+wake a futex/run-queue while holding a provider or VFS child spin lock.
+
+`test_futex_exit.py` executes the production kernel-word wait and poll primitive
+with registration races, wake-before-WAIT, broadcast, cancellation, namespace
+separation, allocation failures and finite deadlines. Provider/lifetime fixtures
+check notification lock boundaries. `linux_poll_readiness.c` keeps producers
+alive until acknowledgement, so their exit cannot hide a missing notification.
 
 Linux signal delivery/return uses the private FXSAVE64 image immediately below
 the saved GPR frame in `handler.S`. Changing exception/syscall frame allocation
@@ -597,3 +827,26 @@ implementation twice after allocator cleanup. The production host adapters in
 polls, poll versus peer close, simultaneous final closes, EOF/EPIPE, allocation
 failures, and partial installation with ASan/UBSan and exact endpoint disposal.
 This does not establish complete Unix datagram/pathname/nonblocking semantics.
+
+Peer close on a stream/seqpacket endpoint reports `POLLIN` as well as
+`POLLHUP`, including after buffered bytes/records drain. The next receive can
+complete with zero bytes, so callers that check readability before receiving
+must observe EOF. Keep input conditional on the caller's requested events and
+hangup unconditional. The actual provider host tests cover both socket types,
+empty and buffered close, draining and final disposal; the identical Linux ELF
+in `tests/linux_poll_readiness.c` covers poll, ppoll and epoll against Linux and
+XJ380. A readiness wake alone cannot compensate for an incorrect returned mask.
+
+Unix stream namespace publication now uses intrusive endpoint links. Bind,
+connect and close take the namespace lock before at most one endpoint lock;
+never enter the namespace with an endpoint lock already held. Connect prepares
+the server endpoint and snapshots credentials before locking, publishes its
+peer references before enqueueing, then transfers its original reference to
+the listener's intrusive pending queue. Accept transfers that queue reference
+without allocating/freeing a queue node. Listener close detaches pending peers
+under the lock and retires them after unlocking. Empty nonblocking accept
+returns EAGAIN; a blocking wait sleeps with every publication lock released.
+The provider table is completely initialized statically before concurrency.
+The stream host regression covers backlog pressure, pending-peer close,
+connect-time credentials, abstract byte names and racing duplicate binds, and
+rejects allocation/free or opposite-endpoint nesting under these locks.

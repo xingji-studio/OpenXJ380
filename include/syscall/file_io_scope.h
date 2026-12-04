@@ -25,6 +25,7 @@ static inline bool syscall_file_io_may_block(uint64_t number)
     case SYS_OPEN:
     case SYS_OPENAT:
     case SYS_CREAT:
+    case SYS_MEMFD_CREATE:
     case SYS_CLOSE:
     case SYS_CLOSE_RANGE:
     case SYS_LSEEK:
@@ -52,6 +53,7 @@ static inline bool syscall_file_io_may_block(uint64_t number)
     case SYS_GETCWD:
     case SYS_CHDIR:
     case SYS_FCHDIR:
+    case SYS_CHROOT:
     case SYS_MKDIR:
     case SYS_MKDIRAT:
     case SYS_RMDIR:
@@ -64,6 +66,7 @@ static inline bool syscall_file_io_may_block(uint64_t number)
     case SYS_SYMLINK:
     case SYS_SYMLINKAT:
     case SYS_FTRUNCATE:
+    case SYS_FALLOCATE:
     case SYS_CHMOD:
     case SYS_FCHMOD:
     case SYS_FCHMODAT:
@@ -75,6 +78,7 @@ static inline bool syscall_file_io_may_block(uint64_t number)
     case SYS_UTIMES:
     case SYS_UTIMENSAT:
     case SYS_FSYNC:
+    case SYS_MSYNC:
     case SYS_FDATASYNC:
     case SYS_SYNC:
     case SYS_SYNC_FILE_RANGE:
@@ -94,6 +98,7 @@ static inline bool syscall_file_io_may_block(uint64_t number)
     case SYS_LREMOVEXATTR:
     case SYS_FREMOVEXATTR:
     case SYS_POLL:
+    case SYS_PPOLL:
     case SYS_SELECT:
     case SYS_PSELECT6:
     case SYS_FUTEX:

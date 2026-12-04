@@ -24,6 +24,7 @@
 #include <syscall/fd_lifetime.h>
 #include <device.h>
 #include <task/poll.h>
+#include <task/fs_context.h>
 #include <task/inotify.h>
 #include <rng.h>
 #include <mutex.h>
@@ -37,6 +38,7 @@ static vfs_checked_unmount_t fs_checked_unmount[256];
 static vfs_link_node_t fs_link_node[256];
 static vfs_finalize_node_t fs_finalize_node[256];
 static vfs_name_lookup_t fs_name_lookup[256];
+static vfs_caller_view_t fs_caller_view[256];
 static bool fs_unlinked_lifetime[256];
 static bool fs_reject_overmount[256];
 // Protected by vfs_child_list_lock; lookups cannot enter a retiring managed mount.
@@ -118,6 +120,21 @@ void vfs_set_name_lookup(int fsid, vfs_name_lookup_t callback)
     if (fsid > 0 && fsid < 256) __atomic_store_n(&fs_name_lookup[fsid], callback, __ATOMIC_RELEASE);
 }
 
+void vfs_set_caller_view(int fsid, vfs_caller_view_t callback)
+{
+    if (fsid > 0 && fsid < 256) __atomic_store_n(&fs_caller_view[fsid], callback, __ATOMIC_RELEASE);
+}
+
+static vfs_caller_view_t caller_view(vfs_node_t node)
+{
+    return node && node->fsid < 256 ? __atomic_load_n(&fs_caller_view[node->fsid], __ATOMIC_ACQUIRE) : NULL;
+}
+
+bool vfs_has_caller_view(vfs_node_t node)
+{
+    return caller_view(node) != NULL;
+}
+
 void vfs_set_unlinked_lifetime(int fsid, bool enabled)
 {
     if (fsid > 0 && fsid < 256) __atomic_store_n(&fs_unlinked_lifetime[fsid], enabled, __ATOMIC_RELEASE);
@@ -165,9 +182,20 @@ void vfs_wsod_seal()
     __atomic_store_n(&wsod_sealed, true, __ATOMIC_RELEASE);
 }
 
+int vfs_check_caller_view(vfs_node_t node)
+{
+    vfs_caller_view_t view = caller_view(node);
+    return view ? view(node, NULL) : 0;
+}
+
 bool vfs_check_access(vfs_node_t node, const char *path, int operation)
 {
     permissions_clear_file_error();
+    if (int error = vfs_check_caller_view(node))
+    {
+        permissions_set_file_error(-error);
+        return false;
+    }
     vfs_node_t pinned = __atomic_load_n(&wsod_pinned_file, __ATOMIC_ACQUIRE);
     if (pinned && node && node->fsid == pinned->fsid && node->dev == pinned->dev && node->inode == pinned->inode &&
         (operation == IME_FILE_WRITE || operation == IME_FILE_READ_WRITE || operation == IME_FILE_REMOVE))
@@ -266,6 +294,7 @@ void vfs_child_lock() {
 
 void vfs_child_unlock() {
     spin_unlock(&vfs_child_list_lock);
+    inotify_flush_readiness();
 }
 
 // Legacy creation paths walk cached parents without retaining each node.
@@ -649,6 +678,22 @@ static bool legacy_cache_domain(vfs_node_t node)
                      __atomic_load_n(&fs_unmount_quiescence[node->fsid], __ATOMIC_ACQUIRE)));
 }
 
+static vfs_node_t vfs_open_link_target(const char *path, bool &stable_target);
+
+// Caller holds the child lock, which stabilizes the parent chain and cache
+// retirement for the duration of this check.
+int vfs_check_ancestry_locked(vfs_node_t root, vfs_node_t node)
+{
+    if (!root || !node) return -EINVAL;
+    if (vfs_node_retiring_locked(node)) return -EBUSY;
+    for (; node; node = node->parent)
+    {
+        if (node->type & (file_delete | file_unlinked)) return -ENOENT;
+        if (node == root) return 0;
+    }
+    return -EXDEV;
+}
+
 // Open paths already retain their directory. Pin just its filesystem across
 // the backend call so an unrelated subtree retirement cannot block lookup.
 class NameLookupGuard
@@ -657,10 +702,11 @@ class NameLookupGuard
     int error;
 
 public:
-    NameLookupGuard(vfs_node_t parent, unsigned id) : fsid(id)
+    NameLookupGuard(vfs_node_t parent, unsigned id, vfs_node_t scope_root) : fsid(id)
     {
         vfs_child_lock();
         if (parent->fsid != fsid) error = -EBUSY;
+        else if (scope_root) error = vfs_check_ancestry_locked(scope_root, parent);
         else error = vfs_node_retiring_locked(parent) ? -EBUSY : 0;
         if (!error) ++readonly_traversals[fsid];
         vfs_child_unlock();
@@ -678,11 +724,19 @@ public:
 };
 
 static vfs_node_t vfs_child_find_for_open_exact(vfs_node_t parent, const char *name, bool final,
-                                         bool reject_endpoints, bool &endpoint_rejected)
+                                               bool reject_endpoints, bool &endpoint_rejected,
+                                               vfs_node_t scope_root)
 {
     if (parent == NULL || name == NULL) return NULL;
 
     vfs_child_lock();
+    int scope_error = scope_root ? vfs_check_ancestry_locked(scope_root, parent) : 0;
+    if (scope_error)
+    {
+        vfs_child_unlock();
+        permissions_set_file_error(-scope_error);
+        return NULL;
+    }
     vfs_node_t child = (vfs_node_t)list_first(parent->child, data,
                                                !(((vfs_node_t)data)->type & file_delete) &&
                                                streq(name, ((vfs_node_t)data)->name));
@@ -714,16 +768,17 @@ static vfs_node_t vfs_child_find_for_open_exact(vfs_node_t parent, const char *n
 
 // Optional filesystem spelling resolution preserves the normal ref path.
 static vfs_node_t vfs_child_find_for_open(vfs_node_t parent, const char *name, bool final,
-                                         bool reject_endpoints, bool &endpoint_rejected)
+                                         bool reject_endpoints, bool &endpoint_rejected,
+                                         vfs_node_t scope_root = NULL)
 {
     if (!parent || !name) return NULL;
     unsigned fsid = parent->fsid;
     vfs_name_lookup_t lookup = fsid < 256 ? __atomic_load_n(&fs_name_lookup[fsid], __ATOMIC_ACQUIRE) : NULL;
     if (!lookup)
-        return vfs_child_find_for_open_exact(parent, name, final, reject_endpoints, endpoint_rejected);
+        return vfs_child_find_for_open_exact(parent, name, final, reject_endpoints, endpoint_rejected, scope_root);
     // Backend I/O and allocation stay outside the child lock. The exact
-    // lookup rechecks retirement before retaining the result.
-    NameLookupGuard traversal(parent, fsid);
+    // lookup rechecks retirement and any scoped ancestry before retaining.
+    NameLookupGuard traversal(parent, fsid, scope_root);
     if (int error = traversal.status()) { permissions_set_file_error(-error); return NULL; }
     char *canonical = static_cast<char *>(malloc(1024));
     if (!canonical) { permissions_set_file_error(ENOMEM); return NULL; }
@@ -731,7 +786,7 @@ static vfs_node_t vfs_child_find_for_open(vfs_node_t parent, const char *name, b
     int error = lookup(parent, name, canonical, 1024);
     vfs_node_t child = NULL;
     if (!error && canonical[0] && memchr(canonical, 0, 1024))
-        child = vfs_child_find_for_open_exact(parent, canonical, final, reject_endpoints, endpoint_rejected);
+        child = vfs_child_find_for_open_exact(parent, canonical, final, reject_endpoints, endpoint_rejected, scope_root);
     else if (!error) error = -EIO;
     free(canonical);
     if (error) permissions_set_file_error(error < 0 ? -error : error);
@@ -1191,12 +1246,14 @@ create:
         }
         else
         {
-            vfs_node_t target = legacy_cache_domain(node) ? vfs_open(target_name) : NULL;
+            bool stable_target = true;
+            vfs_node_t target = legacy_cache_domain(node) ? vfs_open_link_target(target_name, stable_target) : NULL;
             bool keep = false;
             if (target)
             {
                 vfs_child_lock();
-                keep = legacy_cache_domain(target) && target != rootdir && !is_descriptor_endpoint(target) &&
+                keep = stable_target && legacy_cache_domain(target) && target != rootdir &&
+                       !is_descriptor_endpoint(target) &&
                        !vfs_node_retiring_locked(target) && !(target->type & file_delete);
                 if (keep) node->linkto = target; // The open reference becomes the cache's ownership.
                 vfs_child_unlock();
@@ -1717,7 +1774,7 @@ static bool link_expansion_fits(const char *target, const char *remaining)
 static size_t vfs_readlink_internal(vfs_node_t node, char *buf, size_t bufsize);
 
 static vfs_node_t vfs_open_impl(const char *str, bool follow_final_symlink, bool allow_alias, unsigned link_depth,
-                              bool reject_endpoints) {
+                                bool reject_endpoints, bool *stable_target = NULL) {
     if (unlikely(str == NULL)) return NULL;
     if (unlikely(str[0] != '/')) return NULL;
     if (unlikely(link_depth > VFS_MAX_LINK_DEPTH)) { permissions_set_file_error(ELOOP); return NULL; }
@@ -1770,6 +1827,7 @@ static vfs_node_t vfs_open_impl(const char *str, bool follow_final_symlink, bool
         acquired_current = current;
         if (previous_reference) vfs_close(previous_reference);
         if (current == NULL) { goto err; }
+        if (stable_target && vfs_has_caller_view(current)) *stable_target = false;
         do_update(current);
         if (is_final_component && !follow_final_symlink) break;
         if (current->type & file_symlink) {
@@ -1782,6 +1840,7 @@ static vfs_node_t vfs_open_impl(const char *str, bool follow_final_symlink, bool
             // every lookup. Text links alone may retain a stable target cache.
             bool uncached_link = dynamic_symlink || vfs_uses_managed_lifetime(current) || !current->linkname ||
                                  !legacy_cache_domain(current);
+            if (stable_target && !current->linkname) *stable_target = false;
             vfs_node_t target = NULL;
             bool from_cache = false;
             if (!uncached_link)
@@ -1815,6 +1874,7 @@ static vfs_node_t vfs_open_impl(const char *str, bool follow_final_symlink, bool
             }
             if (target == NULL)
             {
+                bool stable_link_target = true;
                 LinkTargetStorage storage;
                 if (!storage.data) { permissions_set_file_error(ENOMEM); goto err; }
                 char *target_path = storage.data;
@@ -1826,14 +1886,15 @@ static vfs_node_t vfs_open_impl(const char *str, bool follow_final_symlink, bool
                 if (target_path[0] == '/')
                 {
                     if (!link_expansion_fits(target_path, save_ptr)) goto err;
-                    target = vfs_open_impl(target_path, true, true, link_depth + 1, reject_endpoints);
+                    target = vfs_open_impl(target_path, true, true, link_depth + 1, reject_endpoints,
+                                           &stable_link_target);
                 }
                 else
                 {
                     int parent_error = retain_parent(current, relative_parent);
                     if (parent_error) { permissions_set_file_error(-parent_error); goto err; }
                     char *parent_path = vfs_get_fullpath(relative_parent.node);
-                    if (parent_path == NULL) { permissions_set_file_error(ENOMEM); goto err; }
+                    if (parent_path == NULL) goto err;
                     size_t parent_len = strlen(parent_path);
                     size_t target_len = strlen(target_path);
                     if (!link_expansion_fits(parent_path, target_path)) { free(parent_path); goto err; }
@@ -1851,13 +1912,16 @@ static vfs_node_t vfs_open_impl(const char *str, bool follow_final_symlink, bool
                     free(parent_path);
                     if (full_target == NULL) { permissions_set_file_error(ENOMEM); goto err; }
                     if (!link_expansion_fits(full_target, save_ptr)) { free(full_target); goto err; }
-                    target = vfs_open_impl(full_target, true, true, link_depth + 1, reject_endpoints);
+                    target = vfs_open_impl(full_target, true, true, link_depth + 1, reject_endpoints,
+                                           &stable_link_target);
                     free(full_target);
+                    stable_link_target = false;
                 }
                 // A retained parent can itself move while its absolute path is
                 // resolved. Without a namespace-generation proof, retain no
                 // relative-path result beyond this caller's snapshot.
-                if (!uncached_link && !relative_parent.node && target && target != rootdir &&
+                if (stable_target && !stable_link_target) *stable_target = false;
+                if (!uncached_link && stable_link_target && target && target != rootdir &&
                     !is_descriptor_endpoint(target))
                 {
                     // The recursive resolver's reference belongs to this
@@ -1883,7 +1947,6 @@ static vfs_node_t vfs_open_impl(const char *str, bool follow_final_symlink, bool
             {
                 char *full_target = vfs_get_fullpath(target);
                 bool fits = full_target && link_expansion_fits(full_target, save_ptr);
-                if (!full_target) permissions_set_file_error(ENOMEM);
                 free(full_target);
                 if (!fits) { vfs_close(target); goto err; }
             }
@@ -1911,12 +1974,19 @@ err:
         if (alias_target != NULL) {
             write_serial_fmt("[busybox-debug] vfs_alias_hit %s -> %s\n", str, alias_target);
             vfs_node_t alias_node = vfs_open_impl(alias_target, follow_final_symlink, false, link_depth + 1,
-                                                reject_endpoints);
+                                                reject_endpoints, stable_target);
             free(alias_target);
             return alias_node;
         }
     }
     return NULL;
+}
+
+static vfs_node_t vfs_open_link_target(const char *path, bool &stable_target)
+{
+    vfs_node_t node = vfs_open_impl(path, true, true, 0, false, &stable_target);
+    if (node && !vfs_check_access(node, NULL, IME_FILE_LOOKUP)) { vfs_close(node); return NULL; }
+    return node;
 }
 
 vfs_node_t vfs_open(const char *str) {
@@ -1939,6 +2009,151 @@ vfs_node_t vfs_open_metadata(const char *str, bool follow_final_symlink)
     vfs_node_t node = vfs_open_impl(str, follow_final_symlink, true, 0, true);
     if (node && !vfs_check_access(node, NULL, IME_FILE_LOOKUP)) { vfs_close(node); return NULL; }
     return node;
+}
+
+static int retain_scoped_directory(vfs_node_t root, vfs_node_t node, bool ascend, VfsNodeReference &reference)
+{
+    vfs_child_lock();
+    int error = vfs_check_ancestry_locked(root, node);
+    if (!error && !(node->type & file_dir)) error = -ENOTDIR;
+    if (!error)
+    {
+        if (ascend && node != root) node = node->parent;
+        if (node != rootdir && node->refcount == uint32_t(-1)) error = -EOVERFLOW;
+        else
+        {
+            if (node != rootdir) ++node->refcount;
+            reference.node = node;
+        }
+    }
+    vfs_child_unlock();
+    return error;
+}
+
+static void replace_path_reference(VfsNodeReference &reference, VfsNodeReference &next)
+{
+    vfs_close(reference.node);
+    reference.node = next.node;
+    next.node = NULL;
+}
+
+static int walk_scoped_path(vfs_node_t root, vfs_node_t base, const char *path, bool follow_final_symlink,
+                            vfs_node_t &result)
+{
+    if (!root || !path) return -EINVAL;
+    const size_t length = strnlen(path, VFS_LINK_PATH_MAX);
+    if (!length) return -ENOENT;
+    if (length == VFS_LINK_PATH_MAX) return -ENAMETOOLONG;
+
+    PathTraversalGuard traversal;
+    VfsNodeReference current;
+    int error = retain_scoped_directory(root, *path == '/' ? root : base, false, current);
+    if (error) return error;
+    if ((error = vfs_check_caller_view(current.node))) return error;
+    LinkTargetStorage pending;
+    if (!pending.data) return -ENOMEM;
+    memcpy(pending.data, path, length + 1);
+
+    char *cursor = pending.data;
+    unsigned links = 0;
+    for (;;)
+    {
+        while (*cursor == '/') ++cursor;
+        if (!*cursor) break;
+        char *component = cursor;
+        while (*cursor && *cursor != '/') ++cursor;
+        const bool separated = *cursor != '\0';
+        if (separated) *cursor++ = '\0';
+
+        if (streq(component, ".")) continue;
+        VfsNodeReference next;
+        if (streq(component, ".."))
+        {
+            // Check the ancestry and pin the parent in one locked operation.
+            // Renames cannot make this step climb past the retained root.
+            error = retain_scoped_directory(root, current.node, true, next);
+            if (error) return error;
+            replace_path_reference(current, next);
+            continue;
+        }
+
+        vfs_child_lock();
+        error = vfs_check_ancestry_locked(root, current.node);
+        vfs_child_unlock();
+        if (error) return error;
+        permissions_clear_file_error();
+        do_update(current.node);
+        if (permissions_file_error()) return -permissions_file_error();
+        if (!(current.node->type & file_dir)) return -ENOTDIR;
+        bool endpoint = false;
+        next.node = vfs_child_find_for_open(current.node, component, !separated, true, endpoint, root);
+        if (!next.node)
+            return endpoint ? -EOPNOTSUPP : permissions_file_error() ? -permissions_file_error() : -ENOENT;
+        do_update(next.node);
+        if (permissions_file_error()) return -permissions_file_error();
+
+        if (next.node->type & file_symlink)
+        {
+            // A backend-generated link can refer directly to an open file.
+            // Reject it here, including on a metadata-only lookup.
+            if (!next.node->linkname) return -ELOOP;
+            if (separated || follow_final_symlink)
+            {
+                if (++links > VFS_MAX_LINK_DEPTH) return -ELOOP;
+                LinkTargetStorage expanded;
+                if (!expanded.data) return -ENOMEM;
+                vfs_child_lock();
+                error = vfs_check_ancestry_locked(root, next.node);
+                const char *target = next.node->linkname;
+                size_t bytes = error || !target ? 0 : strnlen(target, VFS_LINK_PATH_MAX);
+                if (!error && !target) error = -ELOOP;
+                if (!error && !bytes) error = -ENOENT;
+                if (!error && bytes == VFS_LINK_PATH_MAX) error = -ENAMETOOLONG;
+                if (!error) memcpy(expanded.data, target, bytes);
+                vfs_child_unlock();
+                if (error) return error;
+
+                // Resolve the target and remaining components together.
+                // In particular, do not normalize away a .. after a link.
+                const size_t suffix = strlen(cursor);
+                if (separated && expanded.data[bytes - 1] != '/') expanded.data[bytes++] = '/';
+                if (bytes >= VFS_LINK_PATH_MAX || suffix >= VFS_LINK_PATH_MAX - bytes) return -ENAMETOOLONG;
+                memcpy(expanded.data + bytes, cursor, suffix + 1);
+                if (expanded.data[0] == '/')
+                {
+                    VfsNodeReference start;
+                    error = retain_scoped_directory(root, root, false, start);
+                    if (error) return error;
+                    replace_path_reference(current, start);
+                }
+                char *old = pending.data;
+                pending.data = expanded.data;
+                expanded.data = old;
+                cursor = pending.data;
+                continue;
+            }
+        }
+        if (separated && !(next.node->type & file_dir)) return -ENOTDIR;
+        replace_path_reference(current, next);
+    }
+
+    if (!vfs_check_access(current.node, NULL, IME_FILE_LOOKUP)) return -vfs_last_error();
+    vfs_child_lock();
+    error = vfs_check_ancestry_locked(root, current.node);
+    vfs_child_unlock();
+    if (error) return error;
+    result = current.node;
+    current.node = NULL;
+    return 0;
+}
+
+vfs_node_t vfs_open_scoped(vfs_node_t root, vfs_node_t base, const char *path, bool follow_final_symlink)
+{
+    permissions_clear_file_error();
+    vfs_node_t result = NULL;
+    int error = walk_scoped_path(root, base, path, follow_final_symlink, result);
+    if (error) permissions_set_file_error(-error);
+    return result;
 }
 
 void vfs_update(vfs_node_t node) {
@@ -2128,6 +2343,7 @@ errno_t vfs_close(vfs_node_t node) {
                 while (true) {
                     epoll_watch_t *watch = (epoll_watch_t *)queue_dequeue(ep->watches);
                     if (watch == NULL) break;
+                    fd_watch_release(watch->target);
                     free(watch);
                 }
                 queue_destroy(ep->watches);
@@ -2701,6 +2917,19 @@ size_t vfs_readlink(vfs_node_t node, char *buf, size_t bufsize)
     return vfs_readlink_internal(node, buf, bufsize);
 }
 
+ssize_t vfs_readlink_scoped(vfs_node_t root, vfs_node_t node, char *buf, size_t bufsize)
+{
+    if (!vfs_check_access(node, NULL, IME_FILE_READ)) return -vfs_last_error();
+    vfs_child_lock();
+    int error = vfs_check_ancestry_locked(root, node);
+    if (!error && !(node->type & file_symlink)) error = -EINVAL;
+    if (!error && !node->linkname) error = -ELOOP;
+    size_t bytes = error ? 0 : strnlen(node->linkname, bufsize);
+    if (bytes) memcpy(buf, node->linkname, bytes);
+    vfs_child_unlock();
+    return error ? ssize_t(error) : ssize_t(bytes);
+}
+
 void *general_map(vfs_read_t read_callback, void *file, uint64_t addr, uint64_t len, uint64_t prot,
                   uint64_t flags, uint64_t offset) {
     UNUSED(flags);
@@ -2726,34 +2955,62 @@ void *general_map(vfs_read_t read_callback, void *file, uint64_t addr, uint64_t 
 // parent/name chain under the child lock and allocates only after unlocking.
 spin_t get_path_lock = SPIN_INIT;
 
-static int measure_fullpath_locked(vfs_node_t node, size_t &length)
+static int caller_path_component(vfs_node_t node, char (&digits)[16], const char *&name)
 {
+    name = node->name;
+    vfs_caller_view_t view = caller_view(node);
+    if (!view) return 0;
+    uint32_t number = 0;
+    int error = view(node, &number);
+    if (error) return error;
+    if (!number) return 0;
+    char *end = digits + sizeof(digits) - 1;
+    *end = '\0';
+    do
+    {
+        *--end = '0' + number % 10;
+        number /= 10;
+    } while (number);
+    name = end;
+    return 0;
+}
+
+static int measure_fullpath_locked(vfs_node_t root, vfs_node_t node, size_t &length, bool scoped)
+{
+    if (scoped)
+    {
+        int error = vfs_check_ancestry_locked(root, node);
+        if (error) return error;
+        // The retained root anchors the path; its name is never returned.
+        // A short-lived CLONE_FS helper can leave a procfs root behind.
+    }
     length = 0;
     vfs_node_t slow = node, fast = node;
-    for (vfs_node_t current = node; current && current != rootdir; current = current->parent)
+    for (vfs_node_t current = node; current && current != root; current = current->parent)
     {
-        if (!current->name) return -EINVAL;
-        size_t bytes = strlen(current->name);
+        char digits[16];
+        const char *name;
+        int error = caller_path_component(current, digits, name);
+        if (error || !name) return error ? error : -EINVAL;
+        size_t bytes = strlen(name);
         if (length == size_t(-1) || bytes > size_t(-1) - length - 1) return -EOVERFLOW;
         length += bytes + 1;
         slow = slow ? slow->parent : NULL;
         fast = fast && fast->parent ? fast->parent->parent : NULL;
-        if (slow && fast && slow == fast && slow != rootdir) return -ELOOP;
+        if (slow && fast && slow == fast && slow != root) return -ELOOP;
     }
     if (!length) length = 1;
     return length == size_t(-1) ? -EOVERFLOW : 0;
 }
 
-// The caller retains node and owns the returned absolute path. Detached managed
-// nodes retain their parents, so this remains valid after unlink or replacement.
-char *vfs_get_fullpath(vfs_node_t node)
+static char *get_path_from_root(vfs_node_t root, vfs_node_t node, bool scoped)
 {
     if (!node) return NULL;
     for (unsigned retry = 0; retry < 8; ++retry)
     {
         size_t capacity = 0;
         vfs_child_lock();
-        int error = measure_fullpath_locked(node, capacity);
+        int error = measure_fullpath_locked(root, node, capacity, scoped);
         vfs_child_unlock();
         if (error) { permissions_set_file_error(-error); return NULL; }
         char *path = (char *)malloc(capacity + 1);
@@ -2761,18 +3018,22 @@ char *vfs_get_fullpath(vfs_node_t node)
 
         size_t length = 0;
         vfs_child_lock();
-        error = measure_fullpath_locked(node, length);
+        error = measure_fullpath_locked(root, node, length, scoped);
         if (!error && length <= capacity)
         {
             char *cursor = path + length;
             *cursor = 0;
-            if (node == rootdir) *--cursor = '/';
+            if (node == root) *--cursor = '/';
             else
-                for (vfs_node_t current = node; current && current != rootdir; current = current->parent)
+                for (vfs_node_t current = node; current && current != root; current = current->parent)
                 {
-                    size_t bytes = strlen(current->name);
+                    char digits[16];
+                    const char *name;
+                    error = caller_path_component(current, digits, name);
+                    if (error) break;
+                    size_t bytes = strlen(name);
                     cursor -= bytes;
-                    memcpy(cursor, current->name, bytes);
+                    memcpy(cursor, name, bytes);
                     *--cursor = '/';
                 }
         }
@@ -2785,7 +3046,20 @@ char *vfs_get_fullpath(vfs_node_t node)
     return NULL;
 }
 
+// The caller retains node. Detached managed nodes retain their parents, so a
+// system path is still useful for diagnostics and legacy descriptor metadata.
+char *vfs_get_fullpath(vfs_node_t node)
+{
+    return get_path_from_root(rootdir, node, false);
+}
+
+char *vfs_get_scoped_path(vfs_node_t root, vfs_node_t node)
+{
+    return get_path_from_root(root, node, true);
+}
+
 char *at_resolve_pathname(int dirfd, char *pathname) {
+    if (task_fs_is_restricted(get_current_task())) { permissions_set_file_error(EXDEV); return NULL; }
     if (pathname[0] == '/') { // by absolute pathname
         return normalize_path(pathname);
     } else if (pathname[0] != '/') {
@@ -2843,18 +3117,22 @@ char *normalize_path(const char *path)
     return result;
 }
 char *vfs_cwd_path_build(char *src) {
+    tcb_t task = get_current_task();
+    if (task_fs_is_restricted(task)) { permissions_set_file_error(EXDEV); return NULL; }
     char *s = src;
     char *path;
     char *bpath = NULL;
     if (s[0] == '/') {
         path = strdup(s);
     } else {
-        bpath = vfs_get_fullpath(get_current_task()->cwd);
+        bpath = task_fs_cwd_path(task, true);
+        if (!bpath) return NULL;
         path  = pathacat(bpath, s);
     }
     char *normalized_path = normalize_path(path);
     free(path);
     free(bpath);
+    if (!normalized_path) permissions_set_file_error(ENOMEM);
     return normalized_path;
 }
 

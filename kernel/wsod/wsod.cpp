@@ -1,4 +1,5 @@
 #include <cpu/longm.h>
+#include <krlibc.h>
 #include <proto.hpp>
 #include <stdint.h>
 #include <task/scheduler.h>
@@ -12,12 +13,22 @@ static bool deliver_user_exception(X64_REGS *regs, int sig, int code, uint64_t t
     tcb_t task = get_current_task();
     if (!regs || (regs->cs & 3) != 3 || !task || !task->parent_group ||
         !task->parent_group->linux_abi || scheduler_disable_depth()) return false;
+    const uint64_t fault_rip = regs->rip;
     if (!no_interrupt) open_interrupt;
     bool delivered = signal_deliver_fault(regs, sig, code, address, trap, regs->errcode);
     close_interrupt;
-    if (delivered) return true;
+    if (delivered)
+    {
+        // An installed crash handler rewrites the return frame before reporting the trap.
+        if (sig == SIGTRAP && !strcmp(task->parent_group->name, "code"))
+            try_write_serial_fmt("[linux-trap] task=%s pid=%llu tid=%llu trap=%llu rip=%llx\n",
+                                 task->name, task->parent_group->pid, task->tid, trap, fault_rip);
+        return true;
+    }
     // A Linux application's unhandled synchronous exception terminates that
     // process; it must never close the global boot scheduler gate.
+    try_write_serial_fmt("[linux-fault] task=%s sig=%d trap=%llu rip=%llx rsp=%llx rbp=%llx address=%llx\n",
+                         task->name, sig, trap, regs->rip, regs->rsp, regs->rbp, address);
     kill_proc(task->parent_group, 128 + sig, true);
     open_interrupt;
     scheduler_yield();

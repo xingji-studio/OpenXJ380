@@ -15,6 +15,8 @@ struct ProcessLaunchOptions
     // Kernel-owned input; copied before the first user thread is published.
     // NULL preserves legacy selection, { NULL } requests an empty environment.
     char *const *envp = NULL;
+    // Kernel-owned working directory; NULL uses the executable's directory.
+    const char *cwd = NULL;
 };
 
 pcb_t create_process_group_with_credentials(const char *name, pcb_t parent, page_directory_t *directory,

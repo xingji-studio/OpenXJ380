@@ -1,4 +1,5 @@
 #include <net/xnet_provider.h>
+#include <diagnostics/clock_reads.h>
 #include "build_settings.h"
 #include "build_config.h"
 #include "boot_debug_color.h"
@@ -782,6 +783,10 @@ extern "C" void KernelMain(const FrameBufferConfig &fbc, EFI_SYSTEM_TABLE &Syste
     boot_debug::skip(fbc, BootStep::XhciWorkers);
 #endif
 
+#if CONFIG_PROFILE_CLOCK_READS
+    clock_read_profile_start();
+#endif
+
     const char *installer_failure_phase = "boot memory proof";
     bool installer_mode = false;
     if ((BootConfig.boot_flags & BOOT_FLAG_INSTALLER) != 0)
@@ -861,7 +866,8 @@ extern "C" void KernelMain(const FrameBufferConfig &fbc, EFI_SYSTEM_TABLE &Syste
     if (!installer_root_is_tmpfs_ready())
     {
         boot_debug::begin(fbc, BootStep::TmpFs);
-        tmpfs_setup();
+        int tmpfs_status = tmpfs_setup();
+        if (tmpfs_status) write_serial_fmt("tmpfs: boot mount setup failed: %d\n", tmpfs_status);
         boot_debug::returned(fbc, BootStep::TmpFs);
     }
     else

@@ -3,6 +3,10 @@
 
 #include <stdint.h>
 
+// Runtime /tmp regular files share the frame-backed Linux mmap constraints.
+struct vfs_node;
+bool tmpfs_is_memory_file(vfs_node *node);
+
 // Exclusive boot-thread staging followed by explicit managed publication.
 // These objects never enter legacy tmpfs_entries or ordinary tmpfs callbacks.
 // Sealing is validation; publish is a separate boot-only namespace commit.

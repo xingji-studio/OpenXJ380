@@ -14,11 +14,14 @@ struct PermissionPrompt
     uint64_t special_id; // Nonzero selects a persistent special-permission prompt.
 };
 
-void permissions_session_publish(const UserInfo *info);
+uint64_t permissions_session_publish(const UserInfo *info);
+void permissions_session_set_ready(bool ready);
+// Only the authenticated login transaction may commit its prepared generation.
+bool permissions_session_finish_authentication(uint64_t generation);
 // Copy the logged-in account name under the session publication lock.
 bool permissions_session_name(char *out, size_t capacity);
 bool permissions_session_snapshot(UserInfo *out, uint64_t *generation);
-enum ProcessCredentialSource { XPCS_SESSION, XPCS_VISITOR, XPCS_INHERIT };
+enum ProcessCredentialSource { XPCS_SESSION, XPCS_VISITOR, XPCS_INHERIT, XPCS_AUTHENTICATED_SESSION };
 void permissions_process_init(pcb_t process, pcb_t parent, ProcessCredentialSource source = XPCS_INHERIT);
 bool permissions_launch_matches(pcb_t process, pcb_t parent, ProcessCredentialSource source);
 bool permissions_dialog_metadata(vfs_node_t node, int operation);

@@ -4,7 +4,25 @@
 #include <syscall/fd_lifetime.h>
 #include <fs/vfs/vfs.h>
 #include <task/scheduler.h>
+#include <task/poll.h>
+#include <syscall/signal.h>
+#include <user/linux_user_namespace.h>
 #include <errno.h>
+
+struct FdLockIdentity
+{
+    uint64_t device, inode;
+    uint16_t fsid;
+    vfs_node_t mount;
+};
+
+struct FdLockWait
+{
+    FdLockIdentity file;
+    uint64_t start, end;
+    int type;
+    bool active;
+};
 
 struct FdDescription;
 struct FdPositionLease
@@ -22,6 +40,7 @@ struct FdOperationRecord
     bool retired;
     unsigned positions;
     FdPositionLease position[2];
+    FdLockWait lock_wait;
 };
 
 struct FdDescription
@@ -31,6 +50,7 @@ struct FdDescription
     size_t references;
     FdOperationRecord *owner;
     bool failed;
+    LinuxIdMapFile *linux_id_map;
     FdDescription *next_dead;
 };
 
@@ -39,6 +59,13 @@ struct FdBinding
     fd_file_handle *handle;
     FdDescription *description;
     FdBinding *next;
+    bool retired;
+};
+
+struct FdWatchTarget
+{
+    size_t references;
+    FdDescription *description;
 };
 
 namespace {
@@ -47,6 +74,187 @@ spin_t registry_lock = SPIN_INIT;
 FdOperationRecord *operations[kBuckets];
 FdBinding *bindings[kBuckets];
 FdDescription *dead_descriptions;
+
+struct FileRecordLock
+{
+    FdLockIdentity file;
+    pcb_t owner;
+    uint64_t start, end;
+    int type;
+    FileRecordLock *next;
+};
+FileRecordLock *file_locks;
+
+FdLockIdentity lock_identity(vfs_node_t node)
+{
+    // Device/inode identify hard-link aliases. Anonymous memory mounts have
+    // no device number, so include their pinned mount identity as well.
+    return {node->dev, node->inode, node->fsid, node->dev ? NULL : node->root};
+}
+
+bool same_lock_file(const FdLockIdentity &a, const FdLockIdentity &b)
+{
+    return a.device == b.device && a.inode == b.inode && a.fsid == b.fsid && a.mount == b.mount;
+}
+
+void reclaim_file_locks(FileRecordLock *dead)
+{
+    while (dead)
+    {
+        FileRecordLock *next = dead->next;
+        free(dead);
+        dead = next;
+    }
+}
+
+void release_file_locks_locked(pcb_t owner, vfs_node_t node, FileRecordLock *&dead)
+{
+    FdLockIdentity file = node ? lock_identity(node) : FdLockIdentity{};
+    for (FileRecordLock **link = &file_locks; *link;)
+    {
+        FileRecordLock *entry = *link;
+        if (entry->owner != owner || (node && !same_lock_file(entry->file, file)))
+        {
+            link = &entry->next;
+            continue;
+        }
+        *link = entry->next;
+        entry->next = dead;
+        dead = entry;
+    }
+}
+
+bool lock_conflicts(const FileRecordLock &entry, pcb_t owner, const FdLockWait &request)
+{
+    return entry.owner != owner && same_lock_file(entry.file, request.file) &&
+           entry.start < request.end && request.start < entry.end && (entry.type == 1 || request.type == 1);
+}
+
+// Follow all pending process dependencies without allocation under the
+// registry lock. Exhausting the bounded graph reports ENOLCK, not success.
+int lock_deadlock_locked(pcb_t owner, const FdLockWait &request)
+{
+    pcb_t reached[64];
+    unsigned count = 0;
+    auto add_dependencies = [&](pcb_t waiter, const FdLockWait &pending) -> int
+    {
+        for (FileRecordLock *entry = file_locks; entry; entry = entry->next)
+        {
+            if (!lock_conflicts(*entry, waiter, pending)) continue;
+            if (entry->owner == owner) return -EDEADLK;
+            bool seen = false;
+            for (unsigned i = 0; i < count; ++i) seen |= reached[i] == entry->owner;
+            if (seen) continue;
+            if (count == 64) return -ENOLCK;
+            reached[count++] = entry->owner;
+        }
+        return 0;
+    };
+    int error = add_dependencies(owner, request);
+    for (unsigned cursor = 0; cursor < count && !error; ++cursor)
+        for (unsigned bucket = 0; bucket < kBuckets && !error; ++bucket)
+            for (FdOperationRecord *record = operations[bucket]; record && !error; record = record->next)
+                if (record->owner && record->owner->parent_group == reached[cursor] && record->lock_wait.active)
+                    error = add_dependencies(reached[cursor], record->lock_wait);
+    return error;
+}
+
+bool lock_descriptor_live_locked(pcb_t process, fd_file_handle *handle)
+{
+    lock_queue *table = process->file_open;
+    if (!table) return false;
+    bool found = false;
+    spin_lock(&table->lock);
+    for (lock_node *entry = table->head; entry; entry = entry->next)
+        if (entry->data == handle) { found = true; break; }
+    spin_unlock(&table->lock);
+    return found;
+}
+
+int normalize_file_lock(const LinuxFileLock &request, uint64_t base, FdLockWait &range)
+{
+    constexpr uint64_t max_offset = 0x7fffffffffffffffULL;
+    if (request.type < 0 || request.type > 2 || request.whence < SEEK_SET || request.whence > SEEK_END)
+        return -EINVAL;
+    if (base > max_offset) return -EOVERFLOW;
+    uint64_t amount = request.start < 0 ? uint64_t(-(request.start + 1)) + 1 : uint64_t(request.start);
+    if (request.start < 0 && amount > base) return -EINVAL;
+    if (request.start >= 0 && amount > max_offset - base) return -EOVERFLOW;
+    range.start = request.start < 0 ? base - amount : base + amount;
+    if (request.length < 0)
+    {
+        amount = uint64_t(-(request.length + 1)) + 1;
+        if (amount > range.start) return -EINVAL;
+        range.end = range.start;
+        range.start -= amount;
+    }
+    else if (request.length == 0) range.end = uint64_t(-1);
+    else
+    {
+        amount = uint64_t(request.length);
+        if (amount - 1 > max_offset - range.start) return -EOVERFLOW;
+        range.end = range.start + amount;
+        if (range.end == max_offset + 1) range.end = uint64_t(-1);
+    }
+    range.type = request.type;
+    range.active = true;
+    return 0;
+}
+
+void update_file_lock_locked(pcb_t owner, const FdLockWait &request, FileRecordLock *&prepared,
+                             FileRecordLock *&split, FileRecordLock *&dead)
+{
+    // Existing ranges of one owner never overlap. One replacement can split
+    // at most one old range, so both required nodes are prepared before lock.
+    for (FileRecordLock **link = &file_locks; *link;)
+    {
+        FileRecordLock *entry = *link;
+        if (entry->owner != owner || !same_lock_file(entry->file, request.file) ||
+            entry->start >= request.end || request.start >= entry->end)
+        {
+            link = &entry->next;
+            continue;
+        }
+        if (entry->start < request.start && entry->end > request.end)
+        {
+            *split = *entry;
+            split->start = request.end;
+            entry->end = request.start;
+            entry->next = split;
+            split = NULL;
+            break;
+        }
+        if (entry->start < request.start) { entry->end = request.start; link = &entry->next; }
+        else if (entry->end > request.end) { entry->start = request.end; link = &entry->next; }
+        else
+        {
+            *link = entry->next;
+            entry->next = dead;
+            dead = entry;
+        }
+    }
+    if (request.type == 2) return;
+    *prepared = {request.file, owner, request.start, request.end, request.type, file_locks};
+    file_locks = prepared;
+    FileRecordLock *merged = prepared;
+    prepared = NULL;
+    // Coalesce adjacent ranges of the same type, retaining other lock types.
+    for (FileRecordLock **link = &merged->next; *link;)
+    {
+        FileRecordLock *entry = *link;
+        if (entry->owner == owner && entry->type == merged->type && same_lock_file(entry->file, merged->file) &&
+            entry->start <= merged->end && merged->start <= entry->end)
+        {
+            if (entry->start < merged->start) merged->start = entry->start;
+            if (entry->end > merged->end) merged->end = entry->end;
+            *link = entry->next;
+            entry->next = dead;
+            dead = entry;
+            link = &merged->next;
+        }
+        else link = &entry->next;
+    }
+}
 
 unsigned bucket(fd_file_handle *handle)
 {
@@ -76,6 +284,7 @@ void reap_descriptions()
     while (dead)
     {
         FdDescription *next = dead->next_dead;
+        if (dead->linux_id_map) linux_id_map_file_close(dead->linux_id_map);
         free(dead);
         dead = next;
     }
@@ -98,9 +307,12 @@ int ensure_description(fd_file_handle *handle)
     if (!binding_locked(handle))
     {
         *description = {handle->offset, __atomic_load_n(&handle->flags, __ATOMIC_RELAXED) & ~uint64_t(O_CLOEXEC),
-                        1, NULL, false, NULL};
+                        1, NULL, false, NULL, NULL};
         unsigned index = bucket(handle);
-        *binding = {handle, description, bindings[index]};
+        bool retired = false;
+        for (FdOperationRecord *record = operations[index]; record; record = record->next)
+            if (record->handle == handle && record->retired) retired = true;
+        *binding = {handle, description, bindings[index], retired};
         bindings[index] = binding;
         binding = NULL;
         description = NULL;
@@ -201,6 +413,182 @@ fd_file_handle *remove_record_locked(FdOperationRecord *record)
 }
 }
 
+int fd_record_lock(FdOperationRecord *record, int command, LinuxFileLock &request, uint64_t base)
+{
+    if (!record || (command != F_GETLK && command != F_SETLK && command != F_SETLKW)) return -EINVAL;
+    fd_file_handle *handle = record->handle;
+    vfs_node_t node = handle->node;
+    if ((handle->flags & O_PATH) || !has_file_position(node) || (node->type & (file_dir | file_block)))
+        return -EBADF;
+    // Do not conflate unrelated legacy/anonymous nodes with inode zero.
+    if (!node->inode) return -EOPNOTSUPP;
+    FdLockWait range = {};
+    int error = normalize_file_lock(request, base, range);
+    if (error) return error;
+    if (command == F_GETLK && request.type == 2) return -EINVAL;
+    uint64_t flags;
+    error = fd_get_status_flags(record, flags);
+    if (error) return error;
+    if (command != F_GETLK && ((request.type == 0 && (flags & O_ACCMODE) == O_WRONLY) ||
+                              (request.type == 1 && (flags & O_ACCMODE) == O_RDONLY))) return -EBADF;
+    tcb_t task = get_current_task();
+    if (!task || !task->parent_group) return -ESRCH;
+    pcb_t owner = task->parent_group;
+    range.file = lock_identity(node);
+    auto *prepared = command != F_GETLK && request.type != 2 ?
+        static_cast<FileRecordLock *>(malloc(sizeof(FileRecordLock))) : NULL;
+    auto *split = command != F_GETLK ? static_cast<FileRecordLock *>(malloc(sizeof(FileRecordLock))) : NULL;
+    if (command != F_GETLK && (!split || (request.type != 2 && !prepared)))
+    {
+        free(prepared);
+        free(split);
+        return -ENOLCK;
+    }
+    for (;;)
+    {
+        TaskStatus task_status = __atomic_load_n(&task->status, __ATOMIC_ACQUIRE);
+        TaskStatus owner_status = __atomic_load_n(&owner->status, __ATOMIC_ACQUIRE);
+        bool interrupted = task_status == DEATH || task_status == OUT ||
+                           __atomic_load_n(&task->kernel_exit_pending, __ATOMIC_ACQUIRE) ||
+                           owner_status == DEATH || owner_status == ZOMBIE || owner_status == OUT;
+        bool signal_pending = signals_pending_quick(task);
+        FileRecordLock *dead = NULL;
+        spin_lock(&registry_lock);
+        record->lock_wait.active = false;
+        error = interrupted ? -EINTR : (!lock_descriptor_live_locked(owner, handle) ? -EBADF : 0);
+        FileRecordLock *conflict = NULL;
+        if (!error && range.type != 2)
+            for (FileRecordLock *entry = file_locks; entry; entry = entry->next)
+                if (lock_conflicts(*entry, owner, range) && (!conflict || entry->start < conflict->start))
+                    conflict = entry;
+        bool wait = false;
+        if (!error && command == F_GETLK)
+        {
+            if (!conflict) request.type = 2;
+            else
+            {
+                request.type = int16_t(conflict->type);
+                request.whence = SEEK_SET;
+                request.start = int64_t(conflict->start);
+                request.length = conflict->end == uint64_t(-1) ? 0 : int64_t(conflict->end - conflict->start);
+                request.pid = int32_t(conflict->owner->pid);
+            }
+        }
+        else if (!error && conflict)
+        {
+            error = command == F_SETLK ? -EAGAIN : (signal_pending ? -EINTR : lock_deadlock_locked(owner, range));
+            wait = !error;
+            if (wait) record->lock_wait = range;
+        }
+        else if (!error) update_file_lock_locked(owner, range, prepared, split, dead);
+        spin_unlock(&registry_lock);
+        reclaim_file_locks(dead);
+        if (!wait) break;
+        // The registry and all descriptor-table locks are released. A bounded
+        // sleep avoids busy waiting and also rechecks signals/close/process exit.
+        scheduler_sleep_ns(1000000ULL);
+    }
+    free(prepared);
+    free(split);
+    return error;
+}
+
+int fd_watch_create(FdOperationRecord *record, FdWatchTarget **target)
+{
+    if (!target) return -EINVAL;
+    *target = NULL;
+    if (!record) return -EBADF;
+    int error = ensure_description(record->handle);
+    if (error) return error;
+    auto *prepared = static_cast<FdWatchTarget *>(malloc(sizeof(FdWatchTarget)));
+    if (!prepared) return -ENOMEM;
+    spin_lock(&registry_lock);
+    FdBinding *binding = binding_locked(record->handle);
+    if (record->retired || !binding || binding->retired) error = -EBADF;
+    else
+    {
+        ++binding->description->references;
+        *prepared = {1, binding->description};
+        *target = prepared;
+    }
+    spin_unlock(&registry_lock);
+    if (error) free(prepared);
+    return error;
+}
+
+void fd_watch_retain(FdWatchTarget *target)
+{
+    if (target) __atomic_add_fetch(&target->references, size_t(1), __ATOMIC_RELAXED);
+}
+
+void fd_watch_release(FdWatchTarget *target)
+{
+    if (!target || __atomic_sub_fetch(&target->references, size_t(1), __ATOMIC_ACQ_REL)) return;
+    spin_lock(&registry_lock);
+    unref_description_locked(target->description);
+    spin_unlock(&registry_lock);
+    free(target);
+    reap_descriptions();
+}
+
+bool fd_watch_same(FdWatchTarget *first, FdWatchTarget *second)
+{
+    return first && second && first->description == second->description;
+}
+
+FdOperationRecord *fd_watch_acquire(FdWatchTarget *target, int &error)
+{
+    error = -EBADF;
+    if (!target) return NULL;
+    auto *prepared = static_cast<FdOperationRecord *>(malloc(sizeof(FdOperationRecord)));
+    if (!prepared) { error = -ENOMEM; return NULL; }
+    *prepared = {};
+    spin_lock(&registry_lock);
+    bool found = false;
+    for (unsigned index = 0; index < kBuckets && !found; ++index)
+        for (FdBinding *binding = bindings[index]; binding; binding = binding->next)
+        {
+            if (binding->retired || binding->description != target->description) continue;
+            // Acquisition and logical retirement share this lock. The caller
+            // may inspect the pinned vnode after unlock, even during close.
+            prepared->handle = binding->handle;
+            prepared->owner = get_current_task();
+            prepared->next = operations[index];
+            operations[index] = prepared;
+            found = true;
+            error = 0;
+            break;
+        }
+    spin_unlock(&registry_lock);
+    if (!found) { free(prepared); return NULL; }
+    return prepared;
+}
+
+int fd_bind_linux_id_map(fd_file_handle *handle, LinuxIdMapFile *map)
+{
+    if (!map) return -EINVAL;
+    int error = ensure_description(handle);
+    if (error) return error;
+    spin_lock(&registry_lock);
+    FdBinding *binding = binding_locked(handle);
+    if (binding->description->linux_id_map || binding->description->references != 1 || binding->retired)
+        error = -EBUSY;
+    else
+        binding->description->linux_id_map = map;
+    spin_unlock(&registry_lock);
+    return error;
+}
+
+const LinuxIdMapFile *fd_operation_linux_id_map(FdOperationRecord *record)
+{
+    if (!record) return NULL;
+    spin_lock(&registry_lock);
+    const FdBinding *binding = binding_locked(record->handle);
+    const LinuxIdMapFile *map = binding ? binding->description->linux_id_map : NULL;
+    spin_unlock(&registry_lock);
+    return map;
+}
+
 int fd_share_description(fd_file_handle *source, fd_file_handle *copy)
 {
     if (!copy || source == copy) return -EINVAL;
@@ -212,7 +600,7 @@ int fd_share_description(fd_file_handle *source, fd_file_handle *copy)
     FdDescription *description = binding_locked(source)->description;
     ++description->references;
     unsigned index = bucket(copy);
-    *prepared = {copy, description, bindings[index]};
+    *prepared = {copy, description, bindings[index], false};
     bindings[index] = prepared;
     copy->offset = description->offset;
     copy->flags = description->flags | (__atomic_load_n(&source->flags, __ATOMIC_RELAXED) & O_CLOEXEC);
@@ -227,6 +615,19 @@ int fd_get_status_flags(FdOperationRecord *record, uint64_t &flags)
     if (error) return error;
     spin_lock(&registry_lock);
     flags = binding_locked(record->handle)->description->flags;
+    spin_unlock(&registry_lock);
+    return 0;
+}
+
+int fd_observe_info(FdOperationRecord *record, uint64_t &position, uint64_t &flags)
+{
+    if (!record) return -EBADF;
+    fd_file_handle *handle = record->handle;
+    spin_lock(&registry_lock);
+    FdBinding *binding = binding_locked(handle);
+    const uint64_t local_flags = __atomic_load_n(&handle->flags, __ATOMIC_RELAXED);
+    position = binding ? binding->description->offset : handle->offset;
+    flags = binding ? binding->description->flags | (local_flags & O_CLOEXEC) : local_flags;
     spin_unlock(&registry_lock);
     return 0;
 }
@@ -338,6 +739,7 @@ static FdOperationRecord *acquire_prepared(pcb_t process, int fd, int &error, Fd
     record->owner = task;
     record->retired = false;
     record->positions = 0;
+    record->lock_wait = {};
     spin_lock(&registry_lock);
     lock_queue *table = process->file_open;
     if (task->status == DEATH || task->status == OUT || process->status == DEATH ||
@@ -502,7 +904,7 @@ int snapshot_file_table(pcb_t source, FdCloneItem *items, size_t capacity, size_
                 if (!handle || !handle->node) continue;
                 FdCloneItem &item = items[index++];
                 unsigned slot = bucket(handle);
-                *item.pin = {handle, get_current_task(), operations[slot], false, 0, {}};
+                *item.pin = {handle, get_current_task(), operations[slot], false, 0, {}, {}};
                 operations[slot] = item.pin;
                 item.number = node->index;
                 item.cloexec = __atomic_load_n(&handle->flags, __ATOMIC_RELAXED) & O_CLOEXEC;
@@ -587,6 +989,8 @@ int fd_retire_handle(fd_file_handle *handle)
     if (!handle) return -EBADF;
     bool pinned = false;
     spin_lock(&registry_lock);
+    FdBinding *binding = binding_locked(handle);
+    if (binding) binding->retired = true;
     for (FdOperationRecord *record = operations[bucket(handle)]; record; record = record->next)
     {
         if (record->handle != handle) continue;
@@ -594,6 +998,7 @@ int fd_retire_handle(fd_file_handle *handle)
         pinned = true;
     }
     spin_unlock(&registry_lock);
+    poll_notify_readiness();
     return pinned ? 0 : finish_handle(handle);
 }
 
@@ -607,6 +1012,7 @@ int fd_install_handle(pcb_t process, fd_file_handle *handle, int minimum, bool e
     auto *creator = publisher ? static_cast<FdOperationRecord *>(malloc(sizeof(FdOperationRecord))) : NULL;
     if (publisher && !creator) { free(node); return -ENOMEM; }
     lock_node *replaced = NULL;
+    FileRecordLock *dead_locks = NULL;
     int result = -EBADF;
     spin_lock(&registry_lock);
     lock_queue *table = process->file_open;
@@ -631,6 +1037,8 @@ int fd_install_handle(pcb_t process, fd_file_handle *handle, int minimum, bool e
         if (!used)
         {
             if (exact) replaced = detach_locked(table, id, id, false);
+            if (replaced)
+                release_file_locks_locked(process, static_cast<fd_file_handle *>(replaced->data)->node, dead_locks);
             handle->fd = id;
             node->data = handle;
             node->index = id;
@@ -645,7 +1053,7 @@ int fd_install_handle(pcb_t process, fd_file_handle *handle, int minimum, bool e
             if (creator)
             {
                 unsigned index = bucket(handle);
-                *creator = {handle, get_current_task(), operations[index], false, 0, {}};
+                *creator = {handle, get_current_task(), operations[index], false, 0, {}, {}};
                 operations[index] = creator;
                 *publisher = creator;
             }
@@ -655,6 +1063,7 @@ int fd_install_handle(pcb_t process, fd_file_handle *handle, int minimum, bool e
         spin_unlock(&table->lock);
     }
     spin_unlock(&registry_lock);
+    reclaim_file_locks(dead_locks);
     if (result < 0) { free(node); free(creator); }
     if (replaced) fd_retire_handle(detached_handle(replaced));
     return result;
@@ -663,15 +1072,20 @@ int fd_install_handle(pcb_t process, fd_file_handle *handle, int minimum, bool e
 fd_file_handle *fd_detach_matching(pcb_t process, size_t first, size_t last, bool cloexec)
 {
     lock_node *removed = NULL;
+    FileRecordLock *dead_locks = NULL;
     spin_lock(&registry_lock);
     lock_queue *table = process ? process->file_open : NULL;
     if (table)
     {
         spin_lock(&table->lock);
         removed = detach_locked(table, first, last, cloexec);
+        if (removed)
+            release_file_locks_locked(process, static_cast<fd_file_handle *>(removed->data)->node, dead_locks);
         spin_unlock(&table->lock);
     }
     spin_unlock(&registry_lock);
+    reclaim_file_locks(dead_locks);
+    if (removed) poll_notify_readiness();
     return detached_handle(removed);
 }
 
@@ -683,6 +1097,7 @@ fd_file_handle *fd_detach_descriptor(pcb_t process, size_t fd)
 fd_file_handle *fd_detach_descriptor_if(pcb_t process, size_t fd, fd_file_handle *expected)
 {
     lock_node *removed = NULL;
+    FileRecordLock *dead_locks = NULL;
     spin_lock(&registry_lock);
     lock_queue *table = process ? process->file_open : NULL;
     if (table)
@@ -692,11 +1107,14 @@ fd_file_handle *fd_detach_descriptor_if(pcb_t process, size_t fd, fd_file_handle
             if (entry->index == fd && entry->data == expected)
             {
                 removed = detach_locked(table, fd, fd, false);
+                release_file_locks_locked(process, expected->node, dead_locks);
                 break;
             }
         spin_unlock(&table->lock);
     }
     spin_unlock(&registry_lock);
+    reclaim_file_locks(dead_locks);
+    if (removed) poll_notify_readiness();
     return detached_handle(removed);
 }
 
@@ -706,6 +1124,7 @@ fd_file_handle *fd_detach_first(lock_queue *table)
     spin_lock(&table->lock);
     lock_node *removed = detach_locked(table, 0, size_t(-1), false);
     spin_unlock(&table->lock);
+    if (removed) poll_notify_readiness();
     return detached_handle(removed);
 }
 
@@ -727,10 +1146,14 @@ void fd_mark_cloexec(pcb_t process, size_t first, size_t last)
 
 lock_queue *fd_detach_process_table(pcb_t process)
 {
+    FileRecordLock *dead_locks = NULL;
     spin_lock(&registry_lock);
+    release_file_locks_locked(process, NULL, dead_locks);
     lock_queue *table = process->file_open;
     process->file_open = NULL;
     spin_unlock(&registry_lock);
+    reclaim_file_locks(dead_locks);
+    if (table) poll_notify_readiness();
     return table;
 }
 

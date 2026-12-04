@@ -13,6 +13,7 @@
 #include <block_access.h>
 #include <installer/jobs.h>
 #include <procfs.h>
+#include <task/linux_task_identity.h>
 #include <task/termination.h>
 
 extern bool no_interrupt; // 涓簍rue鏃朵唬琛ㄤ弗绂佸紑鍚腑鏂?
@@ -36,7 +37,8 @@ static pcb_t find_reapable_child(pcb_t parent)
         // its original parent has been collected. The kernel is its reaper;
         // leave zombies belonging to ordinary parents available to waitpid.
         if (child != NULL && (child->status == DEATH || (parent == kernel_group && child->status == ZOMBIE)) &&
-            !child->wait_owner &&
+            !child->wait_owner && (!linux_process_scope(child) ||
+                                  __atomic_load_n(&child->fd_cleanup_state, __ATOMIC_ACQUIRE) == 2) &&
             child->fd_cleanup_state != 3 && child->fd_cleanup_state != 4 && !process_is_current_on_any_cpu(child))
         {
             __atomic_store_n(&child->wait_owner, get_current_task(), __ATOMIC_RELEASE);

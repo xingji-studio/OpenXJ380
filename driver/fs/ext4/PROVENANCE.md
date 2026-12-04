@@ -44,6 +44,17 @@ first-party arithmetic optimization imports no implementation or dependency.
 Host mke2fs/debugfs/e2fsck programs run as independent verification processes;
 their implementations are neither linked into nor copied into this driver.
 
+The shared-file cache and writeback integration is original first-party code.
+It uses existing allocator, shared-frame, VMA and WriteSession interfaces;
+no external page-cache or filesystem implementation is copied or translated.
+Linux mmap/msync API behavior is checked against the man-pages documentation
+and an independently written freestanding Linux ELF oracle. The supported
+scope is in-range shared read/write mappings, coherent ordinary file I/O,
+captured descriptor rights and synchronous writeback. EOF fault restoration,
+full-page mapped truncation and asynchronous/invalidation sync remain explicit
+unsupported operations. The same ELF is run unchanged on Linux and XJ380;
+host debugfs/e2fsck additionally inspect stopped guest disks.
+
 `directory_hash.cpp` independently expresses legacy, half-MD4 and TEA directory
 hash arithmetic for signed and unsigned filename bytes. `directory_index.cpp`
 implements htree traversal, collision continuation, leaf/internal splitting,
@@ -261,3 +272,7 @@ filesystem recovery bit can be cleared. This is original first-party code
 based on the public journal format documentation above, with no imported
 implementation or dependency. Crash-prefix tests cover consecutive shorter
 transactions, sequence wrap, checksums, acknowledged home data and failed sync.
+
+The create adapter now reads the calling task's creation mask through the
+first-party task filesystem context API. Explicit VFS modes and the no-process
+default are preserved. This changes neither on-disk structures nor dependencies.

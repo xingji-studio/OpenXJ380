@@ -52,9 +52,11 @@ struct epoll_event {
     epoll_data_t data;
 } __attribute__((packed));
 
+struct FdWatchTarget;
 typedef struct epoll_watch {
     int                fd;
     struct epoll_event event;
+    FdWatchTarget     *target;
 } epoll_watch_t;
 
 typedef struct epoll_file {
@@ -65,5 +67,10 @@ struct pollfd *select_add(struct pollfd **comp, size_t *compIndex, size_t *compl
                           int events);
 bool           select_bitmap(const uint8_t *map, int index);
 void           select_bitmap_set(uint8_t *map, int index);
+// Capture before readiness scans; callback-only providers retain bounded polling.
+// Deadlines are absolute bootNanoTime values; ~0ULL means indefinite.
+uint32_t       poll_readiness_snapshot();
+void           poll_notify_readiness();
+void           poll_wait_readiness(uint32_t observed, uint64_t deadline, bool notifying);
 uint32_t       poll_to_epoll_comp(uint32_t poll_events);
 uint32_t       epoll_to_poll_comp(uint32_t epoll_events);

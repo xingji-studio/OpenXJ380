@@ -14,6 +14,11 @@
 #include <mm/vma.h>
 #include <syscall/signal.h>
 
+struct linux_seccomp_filter;
+struct LinuxCredential;
+struct LinuxPidIdentity;
+struct TaskFsContext;
+
 typedef struct registers
 {
     uint64_t ds;
@@ -158,6 +163,19 @@ struct process_control_block
     uint32_t kernel_operation_pins;
     uint8_t kernel_exit_request; // 0 none, 1 zombie exit, 2 deferred collection.
     int kernel_exit_code;
+    uint64_t cpu_runtime_ns; // Sum of charged thread execution; retained after individual threads retire.
+    // Append only: PID is immutable. POSIX group/session changes never rename a PCB.
+    size_t process_group_id;
+    size_t session_id;
+    bool identity_exec_committed; // Reset on fork; successful exec prevents parent setpgid.
+    uint64_t linux_session_principal; // Immutable after PCB publication; zero denotes no authenticated origin.
+    LinuxPidIdentity *linux_pid_identity; // Immutable, owned by the PCB; null means the initial namespace.
+    LinuxPidIdentity *linux_group_identity; // Owned reference; process-list lock protects replacement.
+    LinuxPidIdentity *linux_session_identity; // Owned reference; process-list lock protects replacement.
+    uint64_t linux_net_scope; // Immutable after publication; zero owns the initial network scope.
+    uint64_t linux_rlimit_data_current;
+    uint64_t linux_rlimit_data_max;
+    bool linux_rlimit_data_initialized;
 };
 #ifndef CONFIG_USER_ELF_HEADER_START
 #define CONFIG_USER_ELF_HEADER_START 0x0000300000000000UL
@@ -216,8 +234,8 @@ struct thread_control_block
     size_t  sas_ss_size;
     int     sas_ss_flags;
 
-    vfs_node_t cwd;
-    char      *str_cwd;
+    vfs_node_t cwd;     // Legacy kernel-task cwd. Applications use fs_context.
+    char      *str_cwd; // Kept for the existing TCB layout.
 
     char **argv; // 参数指针
     size_t argc; // 参数数量
@@ -250,6 +268,15 @@ struct thread_control_block
     uint32_t kernel_boundary_depth;
     bool kernel_operation_pinned;
     bool kernel_exit_pending;
+    uint64_t wait_saved_sigmask;
+    bool wait_restore_sigmask; // EINTR keeps the wait mask until signal-frame publication.
+    uint64_t cpu_runtime_ns; // CPU execution, independent of EEVDF placement and wall-clock sleep.
+    bool linux_no_new_privs; // Per-thread Linux ABI state, inherited by fork/clone and retained by exec.
+    linux_seccomp_filter *linux_seccomp; // Immutable classic-BPF chain; refcounted across fork/clone.
+    size_t linux_seccomp_filters; // Published count for procfs; readers do not retain the chain.
+    LinuxCredential *linux_credential; // Owned immutable Linux IDs; NULL uses live native role IDs.
+    TaskFsContext *fs_context; // Owned by this TCB; may be shared by CLONE_FS.
+    LinuxPidIdentity *linux_tid_identity; // Owned by a worker; null for a process leader or initial-namespace thread.
 };
 
 extern pcb_t kernel_group;
@@ -263,10 +290,16 @@ uint64_t task_user_fs_selector(tcb_t task);
 size_t   create_kernel_thread(void *_start, void *args, char *name, pcb_t pcb);
 size_t   create_user_thread(void *_start, void *args, int argc, char *name, pcb_t pcb, char *cwd);
 pcb_t    create_process_group(const char *name, pcb_t parent, page_directory_t *directory, char *cmdline);
+int      process_query_identity(int pid, bool session);
+int      process_set_group(int pid, int pgid);
+int      process_new_session();
+int32_t  linux_process_parent_pid(pcb_t process, const struct LinuxPidNamespace *observer);
+size_t   linux_find_global_process_group(const struct LinuxPidNamespace *observer, int32_t group);
 uint64_t process_fork(struct X64_REGS *reg, bool is_vfork, uint64_t user_stack, uint64_t clone_flags = 0,
-                      int *parent_tid = NULL, int *child_tid = NULL);
+                      int *parent_tid = NULL, int *child_tid = NULL, uint64_t tls = 0);
 uint64_t thread_clone(struct X64_REGS *reg, uint64_t flags, uint64_t stack, int *parent_tid, int *child_tid,
                       uint64_t tls);
+uint64_t process_unshare_user_namespace(uint64_t flags);
 void     process_setup();
 void     switch_to_user_mode();
 void get_thread_name_from_filepath(char *path, char *name);

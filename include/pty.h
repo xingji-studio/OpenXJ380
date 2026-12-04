@@ -30,7 +30,11 @@ typedef struct pty_handle {
     // Per-byte record markers keep EOF distinct from user data, including NUL.
     size_t              canonical_start;
     uint8_t             input_flags[PTY_BUFF_SIZE];
+    // Informational PTY speeds for Linux termios2's BOTHER mode.
+    uint32_t            input_speed;
+    uint32_t            output_speed;
 } pty_handle_t;
 
 void pty_init();
+size_t pty_read_nonblocking(vfs_node_t node, void *addr, size_t size);
 

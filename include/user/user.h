@@ -31,12 +31,13 @@ uint32_t user_gid(const UserInfo *user);
 UserInfo *task_effective_user();
 bool user_session_needs_oobe();
 int user_session_list(UserInfo *out, int max_count);
-int user_session_login(const char *username, const char *password);
-int user_session_create_first(const char *username, const char *password);
+int user_session_login(const char *username, const char *password, uint64_t *generation);
+int user_session_create_first(const char *username, const char *password, uint64_t *generation);
 void user_session_use_root();
 void user_session_use_login();
 bool user_session_is_ready();
 void user_session_set_ready(bool ready);
+int create_authenticated_session_process(const char *path);
 
 extern UserInfo  root_user;
 extern UserInfo *current_user;

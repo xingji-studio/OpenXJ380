@@ -2,6 +2,7 @@
 #include <user/auth.h>
 #include <user/auth_crypto.h>
 #include <user/auth_store.h>
+#include <user/environment.h>
 #include <user/permissions.h>
 #include <fs/ext4/ext4.h>
 #include <fs/vfs/vfs.h>
@@ -528,8 +529,11 @@ int user_auth_finish(const XAuthRequest *request, XAuthResult *result, unsigned 
     memset(result, 0, sizeof(*result));
     result->size = sizeof(*result);
     result->version = XAUTH_VERSION;
-    if (saved.operation == XAUTH_LOGIN) error = user_session_login(saved.username, plain.password);
-    else if (saved.operation == XAUTH_CREATE_FIRST) error = user_session_create_first(saved.username, plain.password);
+    uint64_t prepared_generation = 0;
+    if (saved.operation == XAUTH_LOGIN)
+        error = user_session_login(saved.username, plain.password, &prepared_generation);
+    else if (saved.operation == XAUTH_CREATE_FIRST)
+        error = user_session_create_first(saved.username, plain.password, &prepared_generation);
     else
     {
         Database db;
@@ -580,7 +584,8 @@ int user_auth_finish(const XAuthRequest *request, XAuthResult *result, unsigned 
         if (saved.operation == XAUTH_LOGIN || saved.operation == XAUTH_CREATE_FIRST)
         {
             if (user_auth_session_started) user_auth_session_started();
-            user_session_set_ready(true);
+            if (!permissions_session_finish_authentication(prepared_generation)) return -ESTALE;
+            environment_start_worker();
         }
         *operation = saved.operation;
     }

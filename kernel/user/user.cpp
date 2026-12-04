@@ -4,6 +4,7 @@
 #include <user/special_permissions.h>
 #include <user/process_launch.h>
 #include <user/environment.h>
+#include <user/elf_reader.h>
 #include <user/linux_trace.h>
 #include "../build_settings.h"
 #include <ahci/ahci.h>
@@ -25,6 +26,7 @@
 #include <ps2/keyboard.h>
 #include <rtc.h>
 #include <stdint.h>
+#include <syscall/native_launch_constraints.h>
 #include <syscall/syscall.h>
 #include <task/pcb.h>
 #include <task/process_preparation.h>
@@ -41,7 +43,6 @@ char *current_user_envp[100] = {
 };
 
 UserInfo *current_user = NULL;
-static uint32_t user_session_ready_flag = 0;
 
 UserInfo root_user = {
     .name = "Root",
@@ -148,26 +149,21 @@ static bool append_cmdline_arg(char *cmdline, size_t cmdline_size, char **cursor
     return true;
 }
 
-static void set_current_user_from_info(UserInfo *info)
+static uint64_t set_current_user_from_info(UserInfo *info)
 {
-    if (info == NULL) return;
+    if (info == NULL) return 0;
     if (current_user == NULL) current_user = (UserInfo *)malloc(sizeof(UserInfo));
-    if (current_user == NULL) return;
+    if (current_user == NULL) return 0;
     UserInfo snapshot = *info;
     memset(snapshot.password, 0, sizeof(snapshot.password));
     snapshot.envc = 2;
     snapshot.envp = current_user_envp;
-    permissions_session_publish(&snapshot);
-}
-
-bool user_session_is_ready()
-{
-    return __atomic_load_n(&user_session_ready_flag, __ATOMIC_ACQUIRE) != 0;
+    return permissions_session_publish(&snapshot);
 }
 
 void user_session_set_ready(bool ready)
 {
-    __atomic_store_n(&user_session_ready_flag, ready ? 1U : 0U, __ATOMIC_RELEASE);
+    permissions_session_set_ready(ready);
     if (ready) environment_start_worker();
 }
 
@@ -197,27 +193,30 @@ int user_session_list(UserInfo *out, int max_count)
     return user_auth_list(out, max_count);
 }
 
-static int activate_account(UserInfo *info)
+static int activate_account(UserInfo *info, uint64_t *generation)
 {
     user_session_set_ready(false);
-    set_current_user_from_info(info);
-    if (current_user == NULL || !init_user_profile(current_user->name)) return -EIO;
-    (void)special_permissions_load_user(current_user->name);
+    const uint64_t candidate = set_current_user_from_info(info);
+    if (!candidate || !init_user_profile(info->name)) return -EIO;
+    (void)special_permissions_load_user(info->name);
+    *generation = candidate;
     return 0;
 }
 
-int user_session_login(const char *username, const char *password)
+int user_session_login(const char *username, const char *password, uint64_t *generation)
 {
+    *generation = 0;
     UserInfo info = {};
     int error = user_auth_login(username, password, &info);
-    return error ? error : activate_account(&info);
+    return error ? error : activate_account(&info, generation);
 }
 
-int user_session_create_first(const char *username, const char *password)
+int user_session_create_first(const char *username, const char *password, uint64_t *generation)
 {
+    *generation = 0;
     UserInfo info = {};
     int error = user_auth_create_first(username, password, &info);
-    return error ? error : activate_account(&info);
+    return error ? error : activate_account(&info, generation);
 }
 
 void init_user()
@@ -353,33 +352,108 @@ static int read_vfs_file(vfs_node_t file, uint8_t **out, uint64_t *out_size)
     return 0;
 }
 
+static int read_elf_file_range(vfs_node_t file, uint64_t offset, void *output, size_t length)
+{
+    size_t got = vfs_read(file, (uint8_t *)output, offset, length);
+    if (got == length) return 0;
+    int error = permissions_file_error();
+    write_serial_fmt("ELF: read incomplete inode=%llu offset=%llu requested=%llu returned=%llu error=%d\n",
+                     (unsigned long long)file->inode, (unsigned long long)offset,
+                     (unsigned long long)length, (unsigned long long)got, error);
+    return error ? -error : -EIO;
+}
+
+struct ElfVfsSource
+{
+    vfs_node_t file;
+    uint64_t size;
+    uint8_t *cache = nullptr;
+    uint64_t cache_offset = 0;
+    size_t cached = 0;
+
+    explicit ElfVfsSource(const char *path) : file(path ? vfs_open(path) : nullptr), size(file ? file->size : 0) {}
+
+    ~ElfVfsSource()
+    {
+        free(cache);
+        if (file) vfs_close(file);
+    }
+
+    ElfVfsSource(const ElfVfsSource &) = delete;
+    ElfVfsSource &operator=(const ElfVfsSource &) = delete;
+
+    static int read(void *context, uint64_t offset, void *output, size_t length)
+    {
+        auto &source = *(ElfVfsSource *)context;
+        uint8_t *destination = (uint8_t *)output;
+        // Small metadata reads share one page. Segment/table transfers remain
+        // bounded, without putting a large buffer on the loader's kernel stack.
+        while (length)
+        {
+            size_t count = min(length, (size_t)65536);
+            if (length <= PAGE_SIZE)
+            {
+                if (!source.cache)
+                {
+                    source.cache = (uint8_t *)malloc(PAGE_SIZE);
+                    if (!source.cache) return -ENOMEM;
+                }
+                uint64_t base = offset & ~(PAGE_SIZE - 1);
+                if (!source.cached || source.cache_offset != base)
+                {
+                    source.cached = 0;
+                    size_t bytes = min((uint64_t)PAGE_SIZE, source.size - base);
+                    int error = read_elf_file_range(source.file, base, source.cache, bytes);
+                    if (error) return error;
+                    source.cache_offset = base;
+                    source.cached = bytes;
+                }
+                count = min(length, source.cached - (size_t)(offset - base));
+                memcpy(destination, source.cache + offset - base, count);
+            }
+            else
+            {
+                int error = read_elf_file_range(source.file, offset, destination, count);
+                if (error) return error;
+            }
+            offset += count;
+            destination += count;
+            length -= count;
+        }
+        return 0;
+    }
+};
+
 static bool elf_range_in_file(uint64_t offset, uint64_t size, uint64_t file_size)
 {
     return offset <= file_size && size <= file_size - offset;
 }
 
-static int find_elf_interpreter(uint8_t *buf, uint64_t file_size, char *interp, size_t interp_size)
+static int find_elf_interpreter(ElfImageReader &image, char *interp, size_t interp_size)
 {
-    if (buf == NULL || interp == NULL || interp_size == 0) return -EINVAL;
+    if (interp == NULL || interp_size == 0) return -EINVAL;
     interp[0] = '\0';
 
+    uint64_t file_size = image.size;
     if (file_size < sizeof(Elf64_Ehdr)) return -ENOEXEC;
-    Elf64_Ehdr *ehdr = (Elf64_Ehdr *)buf;
+    Elf64_Ehdr header;
+    if (!image.read(0, &header, sizeof(header))) return image.error;
+    const Elf64_Ehdr *ehdr = &header;
     if (ehdr->e_phentsize != sizeof(Elf64_Phdr) || ehdr->e_phnum == 0 || ehdr->e_phoff % 8 ||
         !elf_range_in_file(ehdr->e_phoff, (uint64_t)ehdr->e_phnum * ehdr->e_phentsize, file_size)) return -ENOEXEC;
 
-    Elf64_Phdr *phdrs = (Elf64_Phdr *)(buf + ehdr->e_phoff);
     for (int i = 0; i < ehdr->e_phnum; i++)
     {
-        if (phdrs[i].p_type != PT_INTERP) continue;
+        Elf64_Phdr program;
+        if (!image.read(ehdr->e_phoff + (uint64_t)i * sizeof(program), &program, sizeof(program))) return image.error;
+        if (program.p_type != PT_INTERP) continue;
         if (interp[0] != '\0') return -ENOEXEC;
-        if (phdrs[i].p_filesz == 0 || phdrs[i].p_filesz >= interp_size) return -ENAMETOOLONG;
-        if (!elf_range_in_file(phdrs[i].p_offset, phdrs[i].p_filesz, file_size)) return -ENOEXEC;
-        if (buf[phdrs[i].p_offset + phdrs[i].p_filesz - 1] != '\0' || phdrs[i].p_filesz < 2 ||
-            memchr(buf + phdrs[i].p_offset, '\0', phdrs[i].p_filesz - 1) != NULL) return -ENOEXEC;
-
-        memcpy(interp, buf + phdrs[i].p_offset, phdrs[i].p_filesz);
-        interp[phdrs[i].p_filesz] = '\0';
+        if (program.p_filesz == 0 || program.p_filesz >= interp_size) return -ENAMETOOLONG;
+        if (!elf_range_in_file(program.p_offset, program.p_filesz, file_size)) return -ENOEXEC;
+        if (!image.read(program.p_offset, interp, program.p_filesz)) return image.error;
+        if (interp[program.p_filesz - 1] != '\0' || program.p_filesz < 2 ||
+            memchr(interp, '\0', program.p_filesz - 1) != NULL) return -ENOEXEC;
+        interp[program.p_filesz] = '\0';
     }
 
     return 0;
@@ -404,14 +478,17 @@ static bool zero_user_elf_range(page_directory_t *directory, uint64_t address, u
     return true;
 }
 
-static int load_user_elf_image(uint8_t *buf, uint64_t file_size, pcb_t group, const char *name,
+static int load_user_elf_image(ElfImageReader &image, pcb_t group, const char *name,
                                uint64_t dyn_base, loaded_user_elf_t *out, bool native_image = false)
 {
-    if (buf == NULL || group == NULL || out == NULL) return -EINVAL;
+    if (group == NULL || out == NULL) return -EINVAL;
 
-    Elf64_Ehdr *ehdr = (Elf64_Ehdr *)buf;
-    if (!elf_range_in_file(0, sizeof(Elf64_Ehdr), file_size) ||
-        (*(uint32_t *)ehdr->e_ident != 0x464C457F) ||
+    uint64_t file_size = image.size;
+    if (file_size < sizeof(Elf64_Ehdr)) return -ENOEXEC;
+    Elf64_Ehdr header;
+    if (!image.read(0, &header, sizeof(header))) return image.error;
+    const Elf64_Ehdr *ehdr = &header;
+    if (memcmp(ehdr->e_ident, "\177ELF", 4) || ehdr->e_phoff % 8 ||
         ehdr->e_phentsize != sizeof(Elf64_Phdr) ||
         ehdr->e_phnum == 0 ||
         ehdr->e_phnum > file_size / sizeof(Elf64_Phdr) ||
@@ -420,10 +497,7 @@ static int load_user_elf_image(uint8_t *buf, uint64_t file_size, pcb_t group, co
         write_serial_fmt("ELF load reject %s: size=%llu magic=%02x %02x %02x %02x type=%u machine=%u phoff=%llu phnum=%u phentsize=%u\n",
                          name != NULL ? name : "(null)",
                          file_size,
-                         file_size > 0 ? buf[0] : 0,
-                         file_size > 1 ? buf[1] : 0,
-                         file_size > 2 ? buf[2] : 0,
-                         file_size > 3 ? buf[3] : 0,
+                         ehdr->e_ident[0], ehdr->e_ident[1], ehdr->e_ident[2], ehdr->e_ident[3],
                          elf_range_in_file(0, sizeof(Elf64_Ehdr), file_size) ? ehdr->e_type : 0,
                          elf_range_in_file(0, sizeof(Elf64_Ehdr), file_size) ? ehdr->e_machine : 0,
                          elf_range_in_file(0, sizeof(Elf64_Ehdr), file_size) ? ehdr->e_phoff : 0,
@@ -438,11 +512,27 @@ static int load_user_elf_image(uint8_t *buf, uint64_t file_size, pcb_t group, co
         return -ENOEXEC;
     }
 
-    Elf64_Phdr *phdrs = (Elf64_Phdr *)(buf + ehdr->e_phoff);
     if (native_image && (ehdr->e_ident[EI_CLASS] != ELFCLASS64 || ehdr->e_ident[EI_DATA] != ELFDATA2LSB ||
         ehdr->e_ident[EI_VERSION] != EV_CURRENT || ehdr->e_version != EV_CURRENT ||
         ehdr->e_machine != EM_X86_64 || ehdr->e_ehsize != sizeof(Elf64_Ehdr) || ehdr->e_phnum > 64))
         return -ENOEXEC;
+    // Retain the validated table across all mapping/copy/permission passes.
+    // Only ELF metadata and one transfer block are resident, not the full file.
+    struct LoadBuffers
+    {
+        Elf64_Phdr *programs = nullptr;
+        uint8_t *transfer = nullptr;
+        ~LoadBuffers()
+        {
+            free(transfer);
+            free(programs);
+        }
+    } buffers;
+    size_t table_size = (size_t)ehdr->e_phnum * sizeof(Elf64_Phdr);
+    buffers.programs = (Elf64_Phdr *)malloc(table_size);
+    if (!buffers.programs) return -ENOMEM;
+    if (!image.read(ehdr->e_phoff, buffers.programs, table_size)) return image.error;
+    const Elf64_Phdr *phdrs = buffers.programs;
     uint64_t load_bias = ehdr->e_type == ET_DYN ? dyn_base : 0;
     uint64_t load_start = ~0ULL;
     uint64_t load_end = 0;
@@ -493,41 +583,44 @@ static int load_user_elf_image(uint8_t *buf, uint64_t file_size, pcb_t group, co
         return -ENOEXEC;
     }
 
-    // Native images are prepared privately. Keep ownership until all copies,
-    // permissions and the VMA reservation succeed, so a partial load rolls back.
-    struct NativeMapping
+    static constexpr size_t ELF_TRANSFER_BYTES = 65536;
+    buffers.transfer = (uint8_t *)malloc(ELF_TRANSFER_BYTES);
+    if (!buffers.transfer) return -ENOMEM;
+
+    // The caller pins this private address space until loading completes. Stop
+    // at the first failed allocation/insertion, retaining ownership of only the
+    // new prefix until copying, permissions and the VMA reservation all succeed.
+    struct ImageMapping
     {
         pcb_t process;
         uint64_t start, end;
-        bool active, committed = false;
-        ~NativeMapping()
+        bool committed = false;
+        ~ImageMapping()
         {
-            if (active && !committed && end > start) unmap_page_range(process->pagedir, start, end - start);
+            if (!committed && end > start) unmap_page_range(process->pagedir, start, end - start);
         }
-    } mapping{group, load_start, load_start, native_image};
+    } mapping{group, load_start, load_start};
     if (native_image)
     {
         if (load_end - load_start > (64ULL << 20) ||
             vma_find_intersection(&group->vma_manager, load_start, load_end) != NULL) return -ENOEXEC;
         for (uint64_t address = load_start; address < load_end; address += PAGE_SIZE)
             if (translate_address(group->pagedir, address)) return -EEXIST;
-        for (uint64_t address = load_start; address < load_end; address += PAGE_SIZE)
-        {
-            uint64_t physical = alloc_frames(1);
-            if (!physical) return -ENOMEM;
-            if (!page_map_new_user_page(group->pagedir, address, physical,
-                                       PTE_PRESENT | PTE_WRITEABLE | PTE_USER | PTE_NO_EXECUTE | PTE_FRAME_ALLOCATED))
-            {
-                free_frames(physical, 1);
-                return -ENOMEM;
-            }
-            mapping.end = address + PAGE_SIZE;
-        }
     }
-    else
+    // Preserve the existing Linux permissions; native images become executable
+    // only in the permission pass below. Both paths own every inserted frame.
+    uint64_t initial_flags = PTE_PRESENT | PTE_WRITEABLE | PTE_USER | PTE_FRAME_ALLOCATED |
+                             (native_image ? PTE_NO_EXECUTE : 0);
+    for (uint64_t address = load_start; address < load_end; address += PAGE_SIZE)
     {
-        page_map_range_to_random(group->pagedir, load_start, load_end - load_start,
-                                PTE_PRESENT | PTE_WRITEABLE | PTE_USER);
+        uint64_t physical = alloc_frames(1);
+        if (!physical) return -ENOMEM;
+        if (!page_map_new_user_page(group->pagedir, address, physical, initial_flags))
+        {
+            free_frames(physical, 1);
+            return -ENOMEM;
+        }
+        mapping.end = address + PAGE_SIZE;
     }
     if (!zero_user_elf_range(group->pagedir, load_start, load_end - load_start)) return -ENOMEM;
 
@@ -545,8 +638,14 @@ static int load_user_elf_image(uint8_t *buf, uint64_t file_size, pcb_t group, co
         if (phdrs[i].p_type != PT_LOAD) continue;
 
         uint64_t seg_addr = load_bias + phdrs[i].p_vaddr;
-        if (!copy_to_user_pagedir(group->pagedir, (void *)seg_addr, buf + phdrs[i].p_offset, phdrs[i].p_filesz))
-            return -ENOMEM;
+        for (uint64_t done = 0; done < phdrs[i].p_filesz;)
+        {
+            size_t count = min(phdrs[i].p_filesz - done, (uint64_t)ELF_TRANSFER_BYTES);
+            if (!image.read(phdrs[i].p_offset + done, buffers.transfer, count)) return image.error;
+            if (!copy_to_user_pagedir(group->pagedir, (void *)(seg_addr + done), buffers.transfer, count))
+                return -ENOMEM;
+            done += count;
+        }
         if (phdrs[i].p_memsz > phdrs[i].p_filesz)
         {
             if (!zero_user_elf_range(group->pagedir, seg_addr + phdrs[i].p_filesz,
@@ -597,21 +696,16 @@ static int load_user_elf_image(uint8_t *buf, uint64_t file_size, pcb_t group, co
     }
 
     vma_t *elf_vma = vma_alloc();
-    if (native_image && elf_vma == NULL) return -ENOMEM;
-    if (elf_vma != NULL)
+    if (elf_vma == NULL) return -ENOMEM;
+    elf_vma->vm_start = load_start;
+    elf_vma->vm_end = load_end;
+    elf_vma->vm_flags |= VMA_READ | VMA_WRITE | VMA_EXEC;
+    elf_vma->vm_type = VMA_TYPE_ANON;
+    elf_vma->vm_name = strdup(name != NULL ? name : "elf");
+    if (elf_vma->vm_name == NULL || vma_insert(&group->vma_manager, elf_vma) != 0)
     {
-        elf_vma->vm_start = load_start;
-        elf_vma->vm_end = load_end;
-        elf_vma->vm_flags |= VMA_READ | VMA_WRITE | VMA_EXEC;
-        elf_vma->vm_type = VMA_TYPE_ANON;
-        elf_vma->vm_name = strdup(name != NULL ? name : "elf");
-        int inserted = vma_insert(&group->vma_manager, elf_vma);
-        if (native_image && (elf_vma->vm_name == NULL || inserted != 0))
-        {
-            if (inserted == 0) vma_remove(&group->vma_manager, elf_vma);
-            vma_free(elf_vma);
-            return -ENOMEM;
-        }
+        vma_free(elf_vma);
+        return -ENOMEM;
     }
 
     mapping.committed = true;
@@ -634,45 +728,35 @@ uint64_t parse_elf_file(char *path, pcb_t group)
         return NULL;
     }
 
-    vfs_node_t file = vfs_open(path);
-    if (file == NULL) return NULL;
-
-    uint8_t *buf = NULL;
-    uint64_t file_size = 0;
-    int ret = read_vfs_file(file, &buf, &file_size);
-    vfs_close(file);
-    if (ret < 0)
+    // Keep each vnode pinned through metadata validation and every segment
+    // read. The caller owns the unpublished address space until this succeeds.
+    ElfVfsSource source(path);
+    if (!source.file) return NULL;
+    uint64_t file_size = source.size;
+    if (file_size < 4) return (uint64_t)-ENOEXEC;
+    if (file_size > ~0ULL - (PAGE_SIZE - 1)) return (uint64_t)-EFBIG;
+    uint8_t magic[4];
+    int magic_error = read_elf_file_range(source.file, 0, magic, sizeof(magic));
+    if (magic_error)
     {
-        pr_warn("Parse ELF/EPF file failed.\n");
-        write_serial_fmt("Reason:   Cannot Read File: %s, ret=%d.\n", path, ret);
-        return (uint64_t)ret;
+        write_serial_fmt("Reason:   Cannot Read File: %s, ret=%d.\n", path, magic_error);
+        return (uint64_t)magic_error;
     }
-
-    if (file_size < 4)
+    bool is_epf = epf_has_magic(magic, sizeof(magic));
+    if (memcmp(magic, "\177ELF", 4) != 0 && !is_epf)
     {
-        free_file_image(buf, file_size);
-        write_serial_fmt("Parse ELF/EPF file failed. Reason: Truncated header: %s.\n", path);
-        return (uint64_t)-ENOEXEC;
-    }
-    // 验证ELF/EPF魔数 (0x7F,'E','L','F') (0x24, 'E', 'P', 'F')
-    bool is_epf = epf_has_magic(buf, file_size);
-    if (memcmp(buf, "\177ELF", 4) != 0 && !is_epf)
-    {
-        pr_warn("Parse ELF/EPF file failed.\n");
-        write_serial_fmt("Reason:   Bad Format path=%s size=%llu magic=%02x %02x %02x %02x.\n",
-                         path,
-                         file_size,
-                         file_size > 0 ? buf[0] : 0,
-                         file_size > 1 ? buf[1] : 0,
-                         file_size > 2 ? buf[2] : 0,
-                         file_size > 3 ? buf[3] : 0);
-        free_file_image(buf, file_size);
+        write_serial_fmt("Parse ELF/EPF file failed. Reason: Bad Format: %s.\n", path);
         return (uint64_t)-ENOEXEC;
     }
 
     // ELF/EPF 分流：EPF 使用自己的文件头、段表和 RVA 地址模型。
     if (is_epf)
     {
+        uint8_t *buf = nullptr;
+        uint64_t buffered_size = 0;
+        int ret = read_vfs_file(source.file, &buf, &buffered_size);
+        if (ret < 0) return (uint64_t)ret;
+        file_size = buffered_size;
         uint8_t *epf_interpreter = nullptr;
         uint64_t epf_interpreter_size = 0;
         int needs_interpreter = epf_get_interpreter(buf, file_size);
@@ -695,93 +779,64 @@ uint64_t parse_elf_file(char *path, pcb_t group)
         return entry;
     }
 
-    if (file_size < sizeof(Elf64_Ehdr))
-    {
-        free_file_image(buf, file_size);
-        return (uint64_t)-ENOEXEC;
-    }
-    Elf64_Ehdr ehdr = *(Elf64_Ehdr *)buf;
+    if (file_size < sizeof(Elf64_Ehdr)) return (uint64_t)-ENOEXEC;
+    ElfImageReader image(file_size, ElfVfsSource::read, &source);
+    Elf64_Ehdr ehdr;
+    if (!image.read(0, &ehdr, sizeof(ehdr))) return (uint64_t)image.error;
 
     char interp_path[256];
-    ret = find_elf_interpreter(buf, file_size, interp_path, sizeof(interp_path));
+    int ret = find_elf_interpreter(image, interp_path, sizeof(interp_path));
     if (ret < 0)
     {
-        free_file_image(buf, file_size);
         write_serial_fmt("Parse ELF file failed. Reason: Bad PT_INTERP in %s, ret=%d\n", path, ret);
         return (uint64_t)ret;
     }
 
-    uint8_t *interp_buf = NULL;
-    uint64_t interp_size = 0;
-    // A dedicated native interpreter uses the existing XAPI syscall ABI. Its
-    // own bootstrap validates the versioned XJ380 note in every loaded object.
+    // Keep exactly the same native interpreter/note/legacy-entry ABI rules.
     bool native_image = strcmp(interp_path, "/system/lib/ld-xj380-x86_64.so.1") == 0;
-    if (interp_path[0] != '\0')
+    bool native_entry = !native_image && environment_elf_native_entry(image);
+    if (image.error) return (uint64_t)image.error;
+    ElfVfsSource interpreter(interp_path[0] ? interp_path : nullptr);
+    if (interp_path[0] && !interpreter.file)
     {
-        vfs_node_t interp_file = vfs_open(interp_path);
-        if (interp_file == NULL)
-        {
-            free_file_image(buf, file_size);
-            write_serial_fmt("Parse ELF file failed. Reason: Interpreter not found: %s\n", interp_path);
-            return (uint64_t)-ENOENT;
-        }
-        ret = read_vfs_file(interp_file, &interp_buf, &interp_size);
-        vfs_close(interp_file);
-        if (ret < 0)
-        {
-            free_file_image(buf, file_size);
-            write_serial_fmt("Parse ELF file failed. Reason: Cannot read interpreter %s, ret=%d\n", interp_path, ret);
-            return (uint64_t)ret;
-        }
+        write_serial_fmt("Parse ELF file failed. Reason: Interpreter not found: %s\n", interp_path);
+        return (uint64_t)-ENOENT;
     }
+    ElfImageReader interp_image(interpreter.size, ElfVfsSource::read, &interpreter);
 
-    // The scheduler restores this loader's process CR3 after preemption, not
-    // the child's image. Map and populate the explicit target through HHDM;
-    // never borrow its CR3 across allocation, large copies or timer entries.
-    loaded_user_elf_t main_elf;
-    memset(&main_elf, 0, sizeof(main_elf));
-    ret = load_user_elf_image(buf, file_size, group, group->name, USER_DYN_MAIN_BASE, &main_elf, native_image);
-    loaded_user_elf_t interp_elf;
-    memset(&interp_elf, 0, sizeof(interp_elf));
-    if (ret == 0 && interp_buf != NULL)
-    {
-        ret = load_user_elf_image(interp_buf, interp_size, group, interp_path, USER_INTERP_BASE, &interp_elf, native_image);
-    }
-
+    // Map and populate the explicit target through HHDM; never borrow its CR3
+    // across allocation, VFS I/O, copies or timer entries.
+    loaded_user_elf_t main_elf = {}, interp_elf = {};
+    ret = load_user_elf_image(image, group, group->name, USER_DYN_MAIN_BASE, &main_elf, native_image);
+    if (ret == 0 && interpreter.file)
+        ret = load_user_elf_image(interp_image, group, interp_path, USER_INTERP_BASE, &interp_elf, native_image);
     if (ret < 0)
     {
-        free_file_image(interp_buf, interp_size);
-        free_file_image(buf, file_size);
-        write_serial_fmt("Parse ELF file failed. Reason: Cannot map ELF %s, ret=%d\n",
-                         interp_buf != NULL ? interp_path : path, ret);
+        write_serial_fmt("Parse ELF file failed. Reason: Cannot map ELF %s, ret=%d\n", path, ret);
         return (uint64_t)ret;
     }
 
-    group->linux_abi = !native_image && !environment_elf_native_entry(buf, file_size) &&
-                       (interp_buf != NULL || ehdr.e_ident[EI_OSABI] == ELFOSABI_LINUX);
+    group->linux_abi = !native_image && !native_entry &&
+                       (interpreter.file || ehdr.e_ident[EI_OSABI] == ELFOSABI_LINUX ||
+                        ehdr.e_ident[EI_OSABI] == ELFOSABI_NONE);
     group->load_start = main_elf.map_start;
     group->aux_phdr = main_elf.phdr;
     group->aux_phent = main_elf.phent;
     group->aux_phnum = main_elf.phnum;
-    group->aux_base = interp_buf != NULL ? interp_elf.load_bias : 0;
+    group->aux_base = interpreter.file ? interp_elf.load_bias : 0;
     group->aux_entry = main_elf.entry;
     group->aux_execfn = 0;
     group->elf_file = NULL;
     group->elf_size = file_size;
 
-    uint64_t entry = interp_buf != NULL ? interp_elf.entry : main_elf.entry;
-    if (interp_buf != NULL)
+    uint64_t entry = interpreter.file ? interp_elf.entry : main_elf.entry;
+    if (interpreter.file)
     {
         write_serial_fmt("ELF interpreter: %s base=0x%llx entry=0x%llx main_entry=0x%llx\n",
                          interp_path, interp_elf.load_bias, interp_elf.entry, main_elf.entry);
     }
-
-    free_file_image(interp_buf, interp_size);
-    free_file_image(buf, file_size);
-
-    // 设置程序入口点
     return entry;
-}//超进化吧，宝可梦
+}
 
 void getFileDirectory(const char *path, char *result)
 {
@@ -865,6 +920,13 @@ int create_user_process_from_file(char *path, pcb_t pcb, char *argv[])
     return create_user_process_with_options(path, pcb, argv, ProcessLaunchOptions{});
 }
 
+int create_authenticated_session_process(const char *path)
+{
+    ProcessLaunchOptions options;
+    options.credentials = XPCS_AUTHENTICATED_SESSION;
+    return create_user_process_with_options(const_cast<char *>(path), NULL, NULL, options);
+}
+
 int create_user_process_with_options(char *path, pcb_t pcb, char *argv[], const ProcessLaunchOptions &options)
 {
     // A picker result endpoint is owned by exactly one side, including every
@@ -874,6 +936,9 @@ int create_user_process_with_options(char *path, pcb_t pcb, char *argv[], const 
         vfs_node_t node;
         ~PendingWriter() { if (node) vfs_close(node); }
     } writer{options.result_writer};
+    // This loader starts a fresh native task and may use session credentials.
+    // Fork/exec is the launch path that preserves the caller's Linux state.
+    if (native_launch_task_is_restricted(get_current_task())) return -EPERM;
     if (path == NULL)
     {
         write_serial_fmt("Create User Process Failed. Reason: Empty Path.\n");
@@ -1083,7 +1148,8 @@ int create_user_process_with_options(char *path, pcb_t pcb, char *argv[], const 
         return -ENOMEM;
     }
     group->argc = argc;
-    char *cwd = script_directory[0] ? strdup(script_directory) : getCwd(path);
+    char *cwd = script_directory[0] ? strdup(script_directory) :
+                options.cwd ? strdup(options.cwd) : getCwd(path);
     if (cwd == NULL)
     {
         free_process_argv(thread_argv);

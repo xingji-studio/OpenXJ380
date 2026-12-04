@@ -20,6 +20,7 @@ typedef uint32_t socklen_t;
 
 #define SOCK_STREAM 1
 #define SOCK_DGRAM  2
+#define SOCK_SEQPACKET 5
 #define SOCK_RAW    3
 #define SOCK_TYPE_MASK 0xf
 #define SOCK_CLOEXEC 02000000
@@ -35,6 +36,8 @@ typedef uint32_t socklen_t;
 #define SO_RCVBUF 8
 #define SO_KEEPALIVE 9
 #define SO_LINGER 13
+#define SO_PASSCRED 16
+#define SO_PEERCRED 17
 #define SO_RCVLOWAT 18
 #define SO_SNDLOWAT 19
 #define SO_ACCEPTCONN 30
@@ -73,6 +76,21 @@ struct in6_addr {
 struct sockaddr {
     sa_family_t sa_family;
     char        sa_data[14];
+};
+
+// Linux x86-64 address storage also accommodates sockaddr_un (110 bytes).
+// Keep the existing provider callbacks and their public ABI unchanged.
+struct sockaddr_storage
+{
+    sa_family_t ss_family;
+    unsigned char padding[118];
+    uint64_t alignment;
+};
+
+struct socket_peercred
+{
+    int32_t pid;
+    uint32_t uid, gid;
 };
 
 struct sockaddr_nl {
@@ -180,6 +198,8 @@ int     socketfs_setup(void);
 // Consumes a valid provider implementation on success and failure.
 int     socketfs_alloc_fd_with_provider(void *impl, uint64_t flags, const socket_provider_t *provider);
 int     socket_open(int domain, int type, int protocol);
+int     socket_check_scope(vfs_node_t node);
+bool    socket_poll_notifications_supported(vfs_node_t node);
 int     socket_bind(int fd, const struct sockaddr *addr, socklen_t addrlen);
 int     socket_connect(int fd, const struct sockaddr *addr, socklen_t addrlen);
 int     socket_getsockname(int fd, struct sockaddr *addr, socklen_t *addrlen);

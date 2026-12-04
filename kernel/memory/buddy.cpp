@@ -8,6 +8,12 @@ extern FrameAllocator frame_allocator;
 
 Bitmap using_regions;
 
+// Only free-list heads carry an order. Access is serialized by the containing
+// zone's allocator lock. One byte per physical frame lets coalescing reject an
+// allocated buddy without scanning every unrelated free block in that order.
+static uint8_t *free_block_orders;
+static size_t   free_block_order_count;
+
 const char *zone_names[__MAX_NR_ZONES] = {
     "DMA",
     "DMA32", "Normal"};
@@ -76,6 +82,16 @@ static inline void block_list_set_next(uint64_t base, uint64_t next)
     *block_next_ptr(base) = next;
 }
 
+static inline uint64_t block_list_prev(uint64_t base)
+{
+    return block_next_ptr(base)[1];
+}
+
+static inline void block_list_set_prev(uint64_t base, uint64_t prev)
+{
+    block_next_ptr(base)[1] = prev;
+}
+
 static inline bool zone_contains_block(zone_t *zone, uint64_t base, size_t order)
 {
     if (!zone || !order_valid(order)) return false;
@@ -94,8 +110,12 @@ static inline bool zone_contains_block(zone_t *zone, uint64_t base, size_t order
 static inline void push_block(zone_t *zone, size_t order, uint64_t base)
 {
     size_t index = order_to_index(order);
-    block_list_set_next(base, zone->allocator.free_area[index]);
+    uint64_t head = zone->allocator.free_area[index];
+    block_list_set_next(base, head);
+    block_list_set_prev(base, 0);
+    if (head) block_list_set_prev(head, base);
     zone->allocator.free_area[index] = base;
+    free_block_orders[base / PAGE_SIZE] = uint8_t(order);
 }
 
 static inline uint64_t pop_block(zone_t *zone, size_t order)
@@ -106,34 +126,29 @@ static inline uint64_t pop_block(zone_t *zone, size_t order)
     if (head == 0) return 0;
 
     zone->allocator.free_area[index] = block_list_next(head);
+    if (zone->allocator.free_area[index]) block_list_set_prev(zone->allocator.free_area[index], 0);
     block_list_set_next(head, 0);
+    block_list_set_prev(head, 0);
+    free_block_orders[head / PAGE_SIZE] = 0;
     return head;
 }
 
 static bool remove_block(zone_t *zone, size_t order, uint64_t base)
 {
-    size_t   index = order_to_index(order);
-    uint64_t prev  = 0;
-    uint64_t curr  = zone->allocator.free_area[index];
+    size_t frame = base / PAGE_SIZE;
+    if (frame >= free_block_order_count || free_block_orders[frame] != order) return false;
 
-    while (curr != 0)
-    {
-        uint64_t next = block_list_next(curr);
-
-        if (curr == base)
-        {
-            if (prev == 0) { zone->allocator.free_area[index] = next; }
-            else { block_list_set_next(prev, next); }
-
-            block_list_set_next(curr, 0);
-            return true;
-        }
-
-        prev = curr;
-        curr = next;//太恶心了
-    }
-
-    return false;
+    // The links occupy memory already owned by a free block, never an allocated
+    // page. Removing a non-head buddy is bounded even under heavy fragmentation.
+    uint64_t prev = block_list_prev(base);
+    uint64_t next = block_list_next(base);
+    if (prev) block_list_set_next(prev, next);
+    else zone->allocator.free_area[order_to_index(order)] = next;
+    if (next) block_list_set_prev(next, prev);
+    block_list_set_next(base, 0);
+    block_list_set_prev(base, 0);
+    free_block_orders[frame] = 0;
+    return true;
 }
 
 enum zone_type phys_to_zone_type(uint64_t phys)
@@ -152,6 +167,23 @@ zone_t *get_zone(enum zone_type type)
 bool zone_has_memory(zone_t *zone)
 {
     return zone && zone->managed_pages > 0;
+}
+
+uint64_t buddy_free_page_count(void)
+{
+    uint64_t pages = 0;
+    // Zones are permanent after boot. Capture each live count under its own
+    // IRQ-saving allocator lock; never nest locks or format/allocate here.
+    // Concurrent changes in different zones mean this is not a global instant.
+    for (int index = 0; index < __MAX_NR_ZONES; ++index)
+    {
+        zone_t *zone = zones[index];
+        if (zone == NULL) continue;
+        spin_lock(&zone->allocator.lock);
+        pages += zone->free_pages;
+        spin_unlock(&zone->allocator.lock);
+    }
+    return pages;
 }
 
 uint64_t buddy_alloc_zone(zone_t *zone, size_t count)
@@ -257,6 +289,8 @@ void buddy_init(void)
 
     void *ptr = early_alloc((max_pfn + 7) / 8);
     bitmap_init(&using_regions, (uint8_t *)ptr, (max_pfn + 7) / 8);
+    free_block_order_count = max_pfn;
+    free_block_orders = (uint8_t *)early_alloc(max_pfn);
 }
 
 void add_memory_region(uint64_t start, uint64_t end, enum zone_type type)

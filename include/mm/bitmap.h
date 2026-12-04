@@ -8,6 +8,9 @@ typedef struct
     size_t   length;
 } Bitmap;
 
+// Byte accesses are atomic after initialization. A range operation can span
+// multiple accesses, so callers still synchronize scans that claim a range.
+
 /**
  * 初始化 Bitmap
  * @param bitmap Bitmap 结构体指针

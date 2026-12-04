@@ -2,7 +2,9 @@
 #define ALL_IMPLEMENTATION
 #include <cpu/lock.h>
 #include <errno.h>
+#include <fs/vfs/memfile.h>
 #include <fs/vfs/vfs.h>
+#include <mm/lazyalloc.h>
 #include <proto.hpp>
 
 typedef struct tmpfs_entry {
@@ -10,17 +12,26 @@ typedef struct tmpfs_entry {
     struct tmpfs_entry *parent;
     struct tmpfs_entry *next;
     char               *name;
-    uint8_t            *data;
-    size_t              size;
-    size_t              capacity;
+    void               *backing;
     bool                is_dir;
+    bool                unlinked;
     uint64_t            inode;
 } tmpfs_entry_t;
 
 static int           tmpfs_id       = 0;
 static uint64_t      tmpfs_next_ino = 2;
-static spin_t        tmpfs_lock     = SPIN_INIT;
 static tmpfs_entry_t *tmpfs_entries = NULL;
+static vfs_node_t     shm_root      = NULL;
+
+// Namespace changes and frame-backed I/O share the recursive, preemptible VM
+// gate. Allocation, mapping and final-close reclamation must never hold a spin
+// lock, including when a user-copy fault recurses into memory operations.
+class TmpfsScope
+{
+public:
+    TmpfsScope() { mm_op_lock_acquire(); }
+    ~TmpfsScope() { mm_op_lock_release(); }
+};
 
 static tmpfs_entry_t *tmpfs_find_by_node(vfs_node_t node)
 {
@@ -54,9 +65,26 @@ static tmpfs_entry_t *tmpfs_alloc_entry(vfs_node_t node, tmpfs_entry_t *parent, 
         return NULL;
     }
     entry->is_dir = is_dir;
+    if (!is_dir)
+    {
+        entry->backing = memfile_create_backing(node);
+        if (!entry->backing)
+        {
+            free(entry->name);
+            free(entry);
+            return NULL;
+        }
+    }
     entry->inode  = tmpfs_next_ino++;
     entry->next   = tmpfs_entries;
     tmpfs_entries = entry;
+    node->fsid  = tmpfs_id;
+    node->type  = (node->type & (file_delete | file_unlinked)) | (is_dir ? file_dir : file_none);
+    node->size  = 0;
+    node->inode = entry->inode;
+    node->blksz = PAGE_SIZE;
+    node->dev   = node->root != NULL ? node->root->dev : 0;
+    node->mode  = node->mode == 0 ? (is_dir ? 0777 : 0666) : node->mode;
     return entry;
 }
 
@@ -89,37 +117,30 @@ static char *tmpfs_basename_dup(const char *path)
 
 static void tmpfs_apply_stat(tmpfs_entry_t *entry, vfs_node_t node)
 {
-    node->fsid  = tmpfs_id;
-    node->type  = entry->is_dir ? file_dir : file_none;
-    node->size  = entry->is_dir ? 0 : entry->size;
-    node->inode = entry->inode;
-    node->blksz = PAGE_SIZE;
-    node->dev   = node->root != NULL ? node->root->dev : 0;
-    node->mode  = node->mode == 0 ? (entry->is_dir ? 0777 : 0666) : node->mode;
+    // Generic VFS owns delete/unlink publication. A later fstat on an open,
+    // unlinked name must not turn it back into a visible ordinary file.
+    if (!entry->is_dir) memfile_backing_callbacks()->stat(entry->backing, node);
 }
 
 static errno_t tmpfs_mount(const char *src, vfs_node_t node)
 {
     if ((uint64_t)src != TMPFS_REGISTER_ID) return VFS_STATUS_FAILED;
 
-    spin_lock(&tmpfs_lock);
+    TmpfsScope scope;
     tmpfs_entry_t *entry = tmpfs_alloc_entry(node, NULL, node->name != NULL ? node->name : "", true);
     if (entry == NULL) {
-        spin_unlock(&tmpfs_lock);
         return VFS_STATUS_FAILED;
     }
     node->handle = entry;
     node->fsid   = tmpfs_id;
     node->type   = file_dir;
-    node->inode  = 1;
     node->blksz  = PAGE_SIZE;
-    spin_unlock(&tmpfs_lock);
     return VFS_STATUS_SUCCESS;
 }
 
 static void tmpfs_open(void *parent, const char *name, vfs_node_t node)
 {
-    spin_lock(&tmpfs_lock);
+    TmpfsScope scope;
     tmpfs_entry_t *entry = tmpfs_find_by_node(node);
     if (entry == NULL) {
         tmpfs_entry_t *parent_entry = (tmpfs_entry_t *)parent;
@@ -130,143 +151,97 @@ static void tmpfs_open(void *parent, const char *name, vfs_node_t node)
         node->handle = entry;
         tmpfs_apply_stat(entry, node);
     }
-    spin_unlock(&tmpfs_lock);
 }
 
 static errno_t tmpfs_stat(void *file, vfs_node_t node)
 {
     if (file == NULL || node == NULL) return VFS_STATUS_FAILED;
-    spin_lock(&tmpfs_lock);
+    TmpfsScope scope;
     tmpfs_entry_t *entry = (tmpfs_entry_t *)file;
     tmpfs_apply_stat(entry, node);
-    spin_unlock(&tmpfs_lock);
     return EOK;
 }
 
 static errno_t tmpfs_mkdir(void *parent, const char *name, vfs_node_t node)
 {
-    spin_lock(&tmpfs_lock);
+    TmpfsScope scope;
     tmpfs_entry_t *parent_entry = (tmpfs_entry_t *)parent;
     if (parent_entry == NULL || !parent_entry->is_dir || tmpfs_find_child(parent_entry, name) != NULL) {
-        spin_unlock(&tmpfs_lock);
         return VFS_STATUS_FAILED;
     }
     tmpfs_entry_t *entry = tmpfs_alloc_entry(node, parent_entry, name, true);
     if (entry == NULL) {
-        spin_unlock(&tmpfs_lock);
         return VFS_STATUS_FAILED;
     }
     node->handle = entry;
     tmpfs_apply_stat(entry, node);
-    spin_unlock(&tmpfs_lock);
     return VFS_STATUS_SUCCESS;
 }
 
 static errno_t tmpfs_mkfile(void *parent, const char *name, vfs_node_t node)
 {
-    spin_lock(&tmpfs_lock);
+    TmpfsScope scope;
     tmpfs_entry_t *parent_entry = (tmpfs_entry_t *)parent;
     if (parent_entry == NULL || !parent_entry->is_dir || tmpfs_find_child(parent_entry, name) != NULL) {
-        spin_unlock(&tmpfs_lock);
         return VFS_STATUS_FAILED;
     }
     tmpfs_entry_t *entry = tmpfs_alloc_entry(node, parent_entry, name, false);
     if (entry == NULL) {
-        spin_unlock(&tmpfs_lock);
         return VFS_STATUS_FAILED;
     }
     node->handle = entry;
     tmpfs_apply_stat(entry, node);
-    spin_unlock(&tmpfs_lock);
     return VFS_STATUS_SUCCESS;
 }
 
 static size_t tmpfs_read(void *file, void *addr, size_t offset, size_t size)
 {
     if (file == NULL || addr == NULL) return VFS_STATUS_FAILED;
-    spin_lock(&tmpfs_lock);
+    TmpfsScope scope;
     tmpfs_entry_t *entry = (tmpfs_entry_t *)file;
-    if (entry->is_dir) {
-        spin_unlock(&tmpfs_lock);
-        return VFS_STATUS_FAILED;
-    }
-    if (offset >= entry->size) {
-        spin_unlock(&tmpfs_lock);
-        return 0;
-    }
-    size_t available = entry->size - offset;
-    if (size > available) size = available;
-    memcpy(addr, entry->data + offset, size);
-    spin_unlock(&tmpfs_lock);
-    return size;
-}
-
-static bool tmpfs_reserve(tmpfs_entry_t *entry, size_t want)
-{
-    if (want <= entry->capacity) return true;
-    size_t new_capacity = entry->capacity == 0 ? 4096 : entry->capacity;
-    while (new_capacity < want) {
-        if (new_capacity > ((size_t)-1) / 2) return false;
-        new_capacity *= 2;
-    }
-    // realloc failure leaves entry->data valid and unchanged; keep the old file contents.
-    uint8_t *new_data = (uint8_t *)realloc(entry->data, new_capacity);
-    if (new_data == NULL) return false;
-    if (new_capacity > entry->capacity) {
-        memset(new_data + entry->capacity, 0, new_capacity - entry->capacity);
-    }
-    entry->data     = new_data;
-    entry->capacity = new_capacity;
-    return true;
+    if (entry->is_dir) return VFS_STATUS_FAILED;
+    return memfile_backing_callbacks()->read(entry->backing, addr, offset, size);
 }
 
 static size_t tmpfs_write(void *file, const void *addr, size_t offset, size_t size)
 {
     if (file == NULL || addr == NULL) return VFS_STATUS_FAILED;
-    spin_lock(&tmpfs_lock);
+    TmpfsScope scope;
     tmpfs_entry_t *entry = (tmpfs_entry_t *)file;
-    if (entry->is_dir || offset > ((size_t)-1) - size || !tmpfs_reserve(entry, offset + size)) {
-        spin_unlock(&tmpfs_lock);
-        return VFS_STATUS_FAILED;
-    }
-    memcpy(entry->data + offset, addr, size);
-    if (offset + size > entry->size) entry->size = offset + size;
-    spin_unlock(&tmpfs_lock);
-    return size;
+    if (entry->is_dir) return VFS_STATUS_FAILED;
+    return memfile_backing_callbacks()->write(entry->backing, addr, offset, size);
 }
 
 static void tmpfs_resize(void *file, uint64_t size)
 {
-    spin_lock(&tmpfs_lock);
+    TmpfsScope scope;
     tmpfs_entry_t *entry = (tmpfs_entry_t *)file;
-    if (entry != NULL && !entry->is_dir && size <= (uint64_t)((size_t)-1) && tmpfs_reserve(entry, (size_t)size)) {
-        if ((size_t)size > entry->size) {
-            memset(entry->data + entry->size, 0, (size_t)size - entry->size);
-        }
-        entry->size = (size_t)size;
-    }
-    spin_unlock(&tmpfs_lock);
+    if (entry != NULL && !entry->is_dir) memfile_backing_callbacks()->resize(entry->backing, size);
+}
+
+static void *tmpfs_map(void *file, void *addr, size_t offset, size_t size, size_t prot, size_t flags)
+{
+    TmpfsScope scope;
+    auto *entry = static_cast<tmpfs_entry_t *>(file);
+    if (!entry || entry->is_dir) return reinterpret_cast<void *>(int64_t(-ENODEV));
+    return memfile_backing_callbacks()->map(entry->backing, addr, offset, size, prot, flags);
 }
 
 static errno_t tmpfs_delete(void *parent, vfs_node_t node)
 {
     (void)parent;
-    spin_lock(&tmpfs_lock);
+    TmpfsScope scope;
     tmpfs_entry_t *entry = tmpfs_find_by_node(node);
     if (entry == NULL) {
-        spin_unlock(&tmpfs_lock);
         return -ENOENT;
     }
     if (entry->is_dir && tmpfs_has_child(entry)) {
-        spin_unlock(&tmpfs_lock);
         return -ENOTEMPTY;
     }
     tmpfs_unlink_entry(entry);
-    free(entry->name);
-    free(entry->data);
-    free(entry);
-    node->handle = NULL;
-    spin_unlock(&tmpfs_lock);
+    // The VFS keeps the detached vnode and its former parent pinned until the
+    // last open description closes. PTE references then outlive this backing.
+    entry->unlinked = true;
     return VFS_STATUS_SUCCESS;
 }
 
@@ -278,22 +253,30 @@ static errno_t tmpfs_rename(void *current, const char *nw)
         free(new_name);
         return VFS_STATUS_FAILED;
     }
+    char *node_name = strdup(new_name);
+    if (!node_name) { free(new_name); return -ENOMEM; }
 
-    spin_lock(&tmpfs_lock);
+    TmpfsScope scope;
     tmpfs_entry_t *entry = (tmpfs_entry_t *)current;
+    if (entry->unlinked) { free(node_name); free(new_name); return -ENOENT; }
     tmpfs_entry_t *conflict = tmpfs_find_child(entry->parent, new_name);
     if (conflict != NULL && conflict != entry) {
-        spin_unlock(&tmpfs_lock);
+        free(node_name);
         free(new_name);
         return -EEXIST;
     }
     free(entry->name);
     entry->name = new_name;
+    char *retired_name = NULL;
     if (entry->node != NULL) {
-        free(entry->node->name);
-        entry->node->name = strdup(new_name);
+        vfs_child_lock();
+        retired_name = entry->node->name;
+        entry->node->name = node_name;
+        vfs_child_unlock();
+        node_name = NULL;
     }
-    spin_unlock(&tmpfs_lock);
+    free(retired_name);
+    free(node_name);
     return VFS_STATUS_SUCCESS;
 }
 
@@ -302,17 +285,19 @@ static int tmpfs_dummy()
     return -ENOSYS;
 }
 
-static void *tmpfs_map(void *, void *, size_t, size_t, size_t, size_t)
-{
-    // mmap callbacks return pointer-sized errors. Casting the int dummy to
-    // this callback type zero-extends -ENOSYS into a successful user address,
-    // corrupting the dynamic loader's mapping and subsequent cleanup range.
-    return reinterpret_cast<void *>(int64_t(-ENOSYS));
-}
-
 static void tmpfs_close(void *current)
 {
-    (void)current;
+    TmpfsScope scope;
+    auto *entry = static_cast<tmpfs_entry_t *>(current);
+    if (!entry || !entry->unlinked) return;
+    if (entry->backing) memfile_backing_callbacks()->close(entry->backing);
+    free(entry->name);
+    free(entry);
+}
+
+bool tmpfs_is_memory_file(vfs_node_t node)
+{
+    return tmpfs_id && node && node->fsid == tmpfs_id && !(node->type & file_dir);
 }
 
 static errno_t tmpfs_poll(void *file, size_t events)
@@ -351,13 +336,29 @@ static struct vfs_callback tmpfs_callbacks = {
 
 int tmpfs_setup(void)
 {
-    tmpfs_id = vfs_regist("tmpfs", &tmpfs_callbacks, TMPFS_REGISTER_ID, 0x01021994);
-    if (tmpfs_id == VFS_STATUS_FAILED) return -EIO;
+    int error = vfs_regist_checked("tmpfs", &tmpfs_callbacks, TMPFS_REGISTER_ID, 0x01021994, &tmpfs_id);
+    if (error) return error;
+    vfs_set_unlinked_lifetime(tmpfs_id, true);
 
-    vfs_mkdir("/tmp");
-    vfs_node_t tmp = vfs_open("/tmp");
-    if (tmp == NULL) return -ENOENT;
-    if (vfs_mount((const char *)TMPFS_REGISTER_ID, tmp) == VFS_STATUS_FAILED) return -EIO;
+    auto mount = [](const char *path, vfs_node_t *retained)
+    {
+        vfs_mkdir_mode(path, 01777, 0, 0);
+        vfs_node_t directory = vfs_open_no_follow(path);
+        if (!directory) return -ENOENT;
+        int status = vfs_mount(reinterpret_cast<const char *>(TMPFS_REGISTER_ID), directory);
+        if (status) status = -vfs_last_error();
+        if (retained && !status) *retained = directory;
+        else vfs_close(directory);
+        return status;
+    };
+    error = mount("/tmp", NULL);
+    if (error) return error;
+    error = mount("/dev/shm", &shm_root);
+    if (error) return error;
+    // /dev is devfs and hides the on-disk directory. Publish the permissions
+    // of the new in-memory mount even if a devfs entry already existed.
+    shm_root->mode = 01777;
+    shm_root->owner = shm_root->group = 0;
     return 0;
 }
 

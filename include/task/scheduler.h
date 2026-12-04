@@ -42,6 +42,8 @@ int scheduler_wake_task_cpu(tcb_t task);
 void scheduler_request_reschedule(unsigned cpu_index);
 void scheduler_tick();
 void scheduler_init_task(tcb_t task);
+// Samples the calling thread before reading its own or its process's accumulated execution.
+uint64_t scheduler_cpu_time_ns(bool process);
 
 // Terminal status plus absence from these references permits reclamation.
 // Includes a selected task and the previous interrupt's kernel-stack owner.

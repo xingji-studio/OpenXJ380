@@ -598,25 +598,6 @@ static ssize_t xj380_socket_sendto_impl(xj380_lwip_socket_t *socket,
     return (ssize_t)size;
 }
 
-static bool xj380_wait_network_ready()
-{
-    // Provider calls run in task context. Sleep outside the TCP/IP lock so
-    // DHCP and ordinary tasks can progress on a single CPU. A retry count
-    // would multiply scheduling delays; bound the whole wait by elapsed time.
-    const uint64_t timeout = 10000000000ULL;
-    uint64_t start = nanoTime();
-    while (!native_network_ready())
-    {
-        xj380_update_net_state();
-        if (native_network_ready()) return true;
-        uint64_t elapsed = nanoTime() - start;
-        if (elapsed >= timeout) return false;
-        uint64_t remaining = timeout - elapsed;
-        scheduler_sleep_ns(remaining < 10000000ULL ? remaining : 10000000ULL);
-    }
-    return true;
-}
-
 static int xj380_provider_create(int domain, int type, int protocol, void **out_socket)
 {
     if (netserver_trace_allowed())
@@ -626,7 +607,13 @@ static int xj380_provider_create(int domain, int type, int protocol, void **out_
     if (out_socket == NULL) {
         return -EINVAL;
     }
-    if (!xj380_wait_network_ready()) return -ENETDOWN;
+    // Creating an endpoint must not wait for a NIC, carrier, or DHCP lease.
+    // Chromium probes interfaces on its IPC thread, so repeated readiness
+    // waits can prevent it from processing the parent's connection ACK.
+    // The worker initializes lwIP only after a netdev appears. Report an
+    // unavailable stack promptly; after initialization allow sockets even
+    // while the interface has no address or link.
+    if (!__atomic_load_n(&g_stack_initialized, __ATOMIC_ACQUIRE)) return -ENETDOWN;
     if (type != SOCK_STREAM && type != SOCK_DGRAM) {
         return -EAFNOSUPPORT;
     }
@@ -1504,7 +1491,7 @@ static int xj380_setup_stack(void)
     g_dhcp_ready_logged = false;
     g_ipv4_method       = SOCKET_IPV4_METHOD_DHCP;
     g_last_dhcp_state   = 0xff;
-    g_stack_initialized = true;
+    __atomic_store_n(&g_stack_initialized, true, __ATOMIC_RELEASE);
     g_stack_ready = xj380_ipv4_ready();
     return 0;
 }

@@ -7,6 +7,10 @@
 #define VMA_SHARED 0x8
 #define VMA_ANON   0x10
 #define VMA_SHM    0x20
+#define VMA_MEMFILE 0x40 // Frame-backed file; growth remap needs retained file metadata.
+#define VMA_FILE_SHARED 0x80 // Coherent ordinary-file pages; no PROT_NONE/EOF fault restoration yet.
+#define VMA_FILE_SHARED_READ VMA_FILE_SHARED // Preserve the existing flag value and source compatibility.
+#define VMA_FILE_MAYWRITE 0x100 // Captured mapping rights, independent of later FD close or reuse.
 
 #include "krlibc.h"
 
@@ -29,6 +33,7 @@ typedef struct vma {
     char         *vm_name;   // VMA 名称
     struct vma   *vm_next;   // 链表下一个节点
     struct vma   *vm_prev;   // 链表前一个节点
+    struct vfs_node *vm_file; // Ordinary-file identity pin, independent of descriptor lifetime.
 } vma_t;
 
 // VMA管理器
@@ -40,6 +45,7 @@ typedef struct {
 
 vma_t *vma_alloc(void);
 void   vma_free(vma_t *vma);
+bool   vma_pin_file(vma_t *vma, struct vfs_node *node);
 vma_t *vma_find(vma_manager_t *mgr, unsigned long addr);
 vma_t *vma_find_intersection(vma_manager_t *mgr, unsigned long start, unsigned long end);
 int    vma_insert(vma_manager_t *mgr, vma_t *vma);

@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <fs/vfs/vfs.h>
 #include <krlibc.h>
+#include <net/linux_net_scope.h>
 #include <net/socket.h>
 
 enum {
@@ -541,6 +542,7 @@ static errno_t nmfs_stat(void *file, vfs_node_t node)
 
 static size_t nmfs_read(void *file, void *addr, size_t offset, size_t size)
 {
+    if (linux_net_scope_current()) return VFS_STATUS_FAILED;
     nmfs_handle_t *handle = (nmfs_handle_t *)file;
     if (handle == NULL || addr == NULL || handle->kind == NMFS_KIND_ROOT) {
         return VFS_STATUS_FAILED;
@@ -568,6 +570,7 @@ static size_t nmfs_read(void *file, void *addr, size_t offset, size_t size)
 
 static size_t nmfs_write(void *file, const void *addr, size_t offset, size_t size)
 {
+    if (linux_net_scope_current()) return VFS_STATUS_FAILED;
     (void)offset;
     nmfs_handle_t *handle = (nmfs_handle_t *)file;
     if (handle == NULL || addr == NULL || handle->kind == NMFS_KIND_ROOT) {

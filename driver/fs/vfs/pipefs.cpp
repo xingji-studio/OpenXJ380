@@ -5,6 +5,7 @@
 #include <fs/vfs/vfs.h>
 #include <errno.h>
 #include <ioctl.h>
+#include <syscall/signal.h>
 
 vfs_node_t pipefs_root = NULL;
 int        pipefs_id   = 0;
@@ -60,8 +61,14 @@ struct PipeWaiter
 {
     task_block_list_t node;
     size_t tid;
+    unsigned references;
 };
 extern lock_queue *pcb_group_queue;
+
+static void pipe_waiter_release(PipeWaiter *waiter)
+{
+    if (waiter && __atomic_sub_fetch(&waiter->references, 1U, __ATOMIC_ACQ_REL) == 0) free(waiter);
+}
 
 static void pipe_wake_live_waiter(tcb_t identity, size_t tid)
 {
@@ -101,7 +108,7 @@ static void pipe_wake_waiters(task_block_list_t *list)
         task_block_list_t *next = list->next;
         auto *waiter = reinterpret_cast<PipeWaiter *>(list);
         pipe_wake_live_waiter(waiter->node.thread, waiter->tid);
-        free(waiter);
+        pipe_waiter_release(waiter);
         list = next;
     }
 }
@@ -111,7 +118,7 @@ static PipeWaiter *pipe_prepare_waiter()
     tcb_t task = get_current_task();
     if (!task || task->task_level == TASK_IDLE_LEVEL) return NULL;
     auto *waiter = static_cast<PipeWaiter *>(malloc(sizeof(PipeWaiter)));
-    if (waiter) *waiter = {{NULL, task}, task->tid};
+    if (waiter) *waiter = {{NULL, task}, task->tid, 1};
     return waiter;
 }
 
@@ -126,7 +133,17 @@ static bool pipe_wait_on(pipe_info_t *pipe, task_block_list_t *head, PipeWaiter 
         return true;
     }
     tcb_t current = prepared->node.thread;
+    if (signals_pending_quick(current))
+    {
+        spin_unlock(&pipe->lock);
+        pipe_waiter_release(prepared);
+        return true;
+    }
     TaskStatus expected = __atomic_load_n(&current->status, __ATOMIC_ACQUIRE);
+    // The caller keeps one reference until withdrawal. A detached waker owns
+    // the list's reference, so it can finish after an unrelated wake lets this
+    // caller return. Neither side may free the other's still-live record.
+    __atomic_add_fetch(&prepared->references, 1U, __ATOMIC_RELAXED);
     prepared->node.next = head->next;
     head->next = &prepared->node;
     current->wakeup_time = 0;
@@ -136,15 +153,38 @@ static bool pipe_wait_on(pipe_info_t *pipe, task_block_list_t *head, PipeWaiter 
     {
         head->next = prepared->node.next;
         spin_unlock(&pipe->lock);
-        free(prepared);
+        pipe_waiter_release(prepared);
+        pipe_waiter_release(prepared);
         return false;
     }
     spin_unlock(&pipe->lock);
-    while (__atomic_load_n(&current->status, __ATOMIC_ACQUIRE) == WAIT) scheduler_yield();
+    while (__atomic_load_n(&current->status, __ATOMIC_ACQUIRE) == WAIT)
+    {
+        if (signals_pending_quick(current))
+        {
+            // A cancellation can race the WAIT store above. Use the ordinary
+            // run-queue wake path, outside the pipe lock, before withdrawing.
+            scheduler_wake_task(current);
+            break;
+        }
+        scheduler_yield();
+    }
     expected = START;
     (void)__atomic_compare_exchange_n(&current->status, &expected, RUNNING, false,
                                       __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
     TaskStatus status = __atomic_load_n(&current->status, __ATOMIC_ACQUIRE);
+    bool listed = false;
+    spin_lock(&pipe->lock);
+    task_block_list_t **link = &head->next;
+    while (*link && *link != &prepared->node) link = &(*link)->next;
+    if (*link)
+    {
+        *link = prepared->node.next;
+        listed = true;
+    }
+    spin_unlock(&pipe->lock);
+    if (listed) pipe_waiter_release(prepared);
+    pipe_waiter_release(prepared);
     return status != DEATH && status != OUT;
 }
 
@@ -169,6 +209,7 @@ int pipefs_try_write_packet(vfs_node_t node, const void *data, size_t size)
     }
     spin_unlock(&pipe->lock);
     pipe_wake_waiters(waiters);
+    if (result > 0) poll_notify_readiness();
     return result;
 }
 
@@ -199,14 +240,21 @@ size_t pipefs_read(void *file, void *addr, size_t offset, size_t size)
             task_block_list_t *waiters = pipe_detach_waiters(&pipe->blocking_write);
             spin_unlock(&pipe->lock);
             pipe_wake_waiters(waiters);
-            free(prepared);
+            poll_notify_readiness();
+            pipe_waiter_release(prepared);
             return count;
         }
         if (!pipe->write_fds)
         {
             spin_unlock(&pipe->lock);
-            free(prepared);
+            pipe_waiter_release(prepared);
             return 0;
+        }
+        if (signals_pending_quick(get_current_task()))
+        {
+            spin_unlock(&pipe->lock);
+            pipe_waiter_release(prepared);
+            return (size_t)-EINTR;
         }
         if (!prepared)
         {
@@ -233,7 +281,7 @@ size_t pipe_write_inner(void *file, const void *addr, size_t size)
         if (!pipe->read_fds)
         {
             spin_unlock(&pipe->lock);
-            free(prepared);
+            pipe_waiter_release(prepared);
             return (size_t)-EPIPE;
         }
         if (pipe->ptr <= PIPE_BUFF && PIPE_BUFF - pipe->ptr >= size)
@@ -243,8 +291,15 @@ size_t pipe_write_inner(void *file, const void *addr, size_t size)
             task_block_list_t *waiters = pipe_detach_waiters(&pipe->blocking_read);
             spin_unlock(&pipe->lock);
             pipe_wake_waiters(waiters);
-            free(prepared);
+            poll_notify_readiness();
+            pipe_waiter_release(prepared);
             return size;
+        }
+        if (signals_pending_quick(get_current_task()))
+        {
+            spin_unlock(&pipe->lock);
+            pipe_waiter_release(prepared);
+            return (size_t)-EINTR;
         }
         if (!prepared)
         {
@@ -342,6 +397,7 @@ bool pipefs_close(void *current) {
     spin_unlock(&pipe->lock);
 
     pipe_wake_waiters(waiters);
+    if (free_spec) poll_notify_readiness();
     if (free_spec) {
         free(spec);
     }

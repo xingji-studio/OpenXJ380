@@ -8,9 +8,32 @@
 // Kernel-private operation references. The public fd_file_handle layout and
 // filesystem/module callbacks remain unchanged.
 struct FdOperationRecord;
+struct FdWatchTarget;
+struct LinuxIdMapFile;
+// An observer retains identity, not an open descriptor. Polling obtains a
+// short-lived operation pin on any remaining duplicate of that description.
+int fd_watch_create(FdOperationRecord *record, FdWatchTarget **target);
+void fd_watch_retain(FdWatchTarget *target);
+void fd_watch_release(FdWatchTarget *target);
+bool fd_watch_same(FdWatchTarget *first, FdWatchTarget *second);
+FdOperationRecord *fd_watch_acquire(FdWatchTarget *target, int &error);
+// Linux x86-64 struct flock. Keep its padding explicit at the user boundary.
+struct LinuxFileLock
+{
+    int16_t type, whence;
+    uint32_t padding;
+    int64_t start, length;
+    int32_t pid;
+    uint32_t tail_padding;
+};
+static_assert(sizeof(LinuxFileLock) == 32, "Linux x86-64 flock ABI");
+int fd_record_lock(FdOperationRecord *record, int command, LinuxFileLock &request, uint64_t base);
 // Private open-file state; fd_file_handle remains the same public ABI.
 int fd_share_description(fd_file_handle *source, fd_file_handle *copy);
 int fd_get_status_flags(FdOperationRecord *record, uint64_t &flags);
+// Read the last committed shared file position and flags without taking its
+// position lease. Includes the selected descriptor's close-on-exec bit.
+int fd_observe_info(FdOperationRecord *record, uint64_t &position, uint64_t &flags);
 int fd_set_status_flags(FdOperationRecord *record, uint64_t mask, uint64_t flags);
 int fd_position_begin(FdOperationRecord *first, FdOperationRecord *second, bool update_first, bool update_second);
 void fd_position_end(FdOperationRecord *record);
@@ -31,6 +54,11 @@ bool fd_operation_is_retired(FdOperationRecord *record);
 // VFS callback or borrowed handle escapes either descriptor-table lock.
 int fd_snapshot_numbers(pcb_t process, size_t *numbers, size_t capacity, size_t &count);
 fd_file_handle *fd_operation_handle(FdOperationRecord *record);
+// The caller owns an unpublished handle. The description takes ownership of
+// the map only on success; duplicates share the binding.
+int fd_bind_linux_id_map(fd_file_handle *handle, LinuxIdMapFile *map);
+// The operation pin keeps the returned state alive.
+const LinuxIdMapFile *fd_operation_linux_id_map(FdOperationRecord *record);
 void fd_operation_release(FdOperationRecord *record);
 int fd_retire_handle(fd_file_handle *handle);
 // Publish a prepared handle; no caller may dereference it after success.
@@ -75,14 +103,28 @@ public:
         record_ = fd_operation_acquire_process(process, fd, error);
         return error;
     }
+    int acquire_watch(FdWatchTarget *target)
+    {
+        if (record_) return -EBUSY;
+        int error = 0;
+        record_ = fd_watch_acquire(target, error);
+        return error;
+    }
+    int watch(FdWatchTarget **target) const { return fd_watch_create(record_, target); }
     int install(pcb_t process, fd_file_handle *handle, int minimum, bool exact)
     {
         if (record_) return -EBUSY;
         return fd_install_handle(process, handle, minimum, exact, &record_);
     }
     fd_file_handle *get() const { return fd_operation_handle(record_); }
+    const LinuxIdMapFile *linux_id_map() const { return fd_operation_linux_id_map(record_); }
     int status_flags(uint64_t &flags) const { return fd_get_status_flags(record_, flags); }
+    int observe_info(uint64_t &position, uint64_t &flags) const { return fd_observe_info(record_, position, flags); }
     int set_status_flags(uint64_t mask, uint64_t flags) { return fd_set_status_flags(record_, mask, flags); }
+    int record_lock(int command, LinuxFileLock &request, uint64_t base)
+    {
+        return fd_record_lock(record_, command, request, base);
+    }
 };
 
 // Declare after the operation pin(s), so they outlive this scope. A pair is

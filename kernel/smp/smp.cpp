@@ -17,6 +17,9 @@
 #include <task/scheduler.h>
 
 XSK_SMP_INFO *xsi;
+// Published only after a completed firmware scan proves that no AP can run.
+// During AP startup cpu_count may still be one, so it is not a safe shortcut.
+static PROCESSOR_INFO *single_cpu_identity = NULL;
 
 #include "identity_aux.h"
 
@@ -269,6 +272,8 @@ bool start_ap(uint32_t cs_number, uint32_t lapic_id, PROCESSOR_INFO *cpuinf)
 PROCESSOR_INFO *get_current_cpu()
 {
     if (xsi == NULL) return NULL;
+    PROCESSOR_INFO *only_cpu = __atomic_load_n(&single_cpu_identity, __ATOMIC_ACQUIRE);
+    if (only_cpu != NULL) return only_cpu;
 
     if (PROCESSOR_INFO *cpu = current_cpu_from_aux()) return cpu;
 
@@ -517,5 +522,13 @@ void init_smp(uint64_t MADT0)
     prepare_cpu_identity_aux(get_current_cpu());
     finish_cpu_identity_aux_topology();
 
+    // A firmware topology containing only the BSP never needs a hardware
+    // identity query. In particular, do not infer this while APs are starting
+    // or when a larger firmware topology had an AP startup failure.
+    if (max_cpus == 1 && xsi->cpu_count == 1 && xsi->pcr_inf[0].scheduler_queue != NULL &&
+        xsi->pcr_inf[0].lapic_id == xsi->bsp_lapic_id)
+    {
+        __atomic_store_n(&single_cpu_identity, &xsi->pcr_inf[0], __ATOMIC_RELEASE);
+    }
     write_serial_fmt("SMP init with %d cpus\n", xsi->cpu_count);
 }

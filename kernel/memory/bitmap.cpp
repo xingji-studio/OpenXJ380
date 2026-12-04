@@ -13,7 +13,8 @@ bool bitmap_get(const Bitmap *bitmap, size_t index)
     if (index >= bitmap->length) return false;
     size_t word_index = index / 8;
     size_t bit_index  = index % 8;
-    return (bitmap->buffer[word_index] >> bit_index) & 1;
+    uint8_t value     = __atomic_load_n(&bitmap->buffer[word_index], __ATOMIC_RELAXED);
+    return (value >> bit_index) & 1;
 }
 
 void bitmap_set(Bitmap *bitmap, size_t index, bool value)
@@ -21,11 +22,12 @@ void bitmap_set(Bitmap *bitmap, size_t index, bool value)
     if (index >= bitmap->length) return;
     size_t word_index = index / 8;
     size_t bit_index  = index % 8;
-    if (value) { bitmap->buffer[word_index] |= ((size_t)1 << bit_index); }
+    uint8_t mask      = uint8_t(1U << bit_index);
+    // Neighboring physical pages can have different owners on different CPUs.
+    if (value)
+        __atomic_fetch_or(&bitmap->buffer[word_index], mask, __ATOMIC_RELAXED);
     else
-    {
-        bitmap->buffer[word_index] &= ~((size_t)1 << bit_index);
-    }
+        __atomic_fetch_and(&bitmap->buffer[word_index], uint8_t(~mask), __ATOMIC_RELAXED);
 }
 
 void bitmap_set_range(Bitmap *bitmap, size_t start, size_t end, bool value)
@@ -47,7 +49,7 @@ void bitmap_set_range(Bitmap *bitmap, size_t start, size_t end, bool value)
         uint8_t fill_value = value ? (uint8_t)-1 : 0;
         for (size_t i = start_word; i < end_word; i++)
         {
-            bitmap->buffer[i] = fill_value;
+            __atomic_store_n(&bitmap->buffer[i], fill_value, __ATOMIC_RELAXED);
         }
     }
 
@@ -65,7 +67,7 @@ size_t bitmap_find_range(const Bitmap *bitmap, size_t length, bool value)
 
     for (size_t byte_idx = 0; byte_idx < bitmap->length / 8; byte_idx++)
     {
-        size_t byte = bitmap->buffer[byte_idx];
+        size_t byte = __atomic_load_n(&bitmap->buffer[byte_idx], __ATOMIC_RELAXED);
 
         if (byte == !byte_match) { count = 0; }
         else if (byte == byte_match)
@@ -105,7 +107,7 @@ size_t bitmap_find_range_from(const Bitmap *bitmap, size_t length, bool value,
 
     for (size_t byte_idx = start_from / 8; byte_idx < bitmap->length / 8;
          byte_idx++) {
-        size_t byte = bitmap->buffer[byte_idx];
+        size_t byte = __atomic_load_n(&bitmap->buffer[byte_idx], __ATOMIC_RELAXED);
 
         if (byte == !byte_match) {
             count = 0;

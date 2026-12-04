@@ -1,29 +1,47 @@
 #include <user/permissions.h>
+#include <user/linux_credentials.h>
+#include <user/linux_id_map_input.h>
+#include <user/linux_user_namespace.h>
 #include <user/linux_trace.h>
 #include <input_method.h>
 #include <syscall/syscall.h>
 #include <syscall/fd_lifetime.h>
+#include <syscall/unix_message.h>
+#include <syscall/seccomp.h>
+#include <procfs.h>
 #include <proto.hpp>
 #include <fs/vfs/vfs.h>
+#include <fs/vfs/memfile.h>
+#include <graphics/render_file.h>
+#include <fs/vfs/tmpfs.h>
 #include <fs/fatfs/fatfs.h>
 #include <fs/ext4/ext4.h>
 #include <fs/iso9660/iso9660.h>
 #include <ioctl.h>
+#include <linux_termios2.h>
 #include <cpu/fsgsbase.h>
 #include <task/poll.h>
 #include <task/eventfd.h>
+#include <task/exit_status.h>
+#include <task/fs_context.h>
+#include <task/linux_task_identity.h>
 #include <mm/lazyalloc.h>
 #include <mm/frame.h>
+#include <mm/buddy.h>
+#include <mm/shared_frame.h>
 #include <mm/uaccess.h>
 #include <mm/hhdm.h>
 #include "../build_settings.h"
 #include <net/socket.h>
 #include <net/unixsock.h>
 #include <pipe.h>
+#include <pty.h>
 #include <rtc.h>
 #include <tty.h>
 #include <task/ipc.h>
 #include <task/futex.h>
+#include <task/termination.h>
+#include <task/scheduler.h>
 #include <task/eventfd.h>
 #include <task/inotify.h>
 #include <smp/smp.h>
@@ -40,6 +58,49 @@ static constexpr size_t USER_IOV_MAX         = 1024UL;
 static constexpr size_t USER_POLL_MAX        = FD_SETSIZE;
 
 static void epoll_close_node(vfs_node_t node);
+
+bool linux_scoped_fs_syscall_allowed(uint64_t number)
+{
+    // Only admit syscalls that use the retained root, or use no filesystem
+    // name. In particular, neither the legacy path mutators nor native entry
+    // points (including alternate exec paths) may run under a restricted root.
+    switch (number)
+    {
+    case SYS_OPEN: case SYS_OPENAT:
+    case SYS_STAT: case SYS_LSTAT: case SYS_NEWFSTATAT: case SYS_STATX:
+    case SYS_READLINK: case SYS_READLINKAT:
+    case SYS_CHROOT: case SYS_CHDIR: case SYS_FCHDIR: case SYS_GETCWD:
+    case SYS_GETDENTS: case SYS_GETDENTS64:
+    case SYS_READ: case SYS_PREAD64: case SYS_READV:
+    case SYS_WRITE: case SYS_PWRITE64: case SYS_WRITEV:
+    case SYS_CLOSE: case SYS_CLOSE_RANGE: case SYS_LSEEK: case SYS_FCNTL:
+    case SYS_DUP: case SYS_DUP2: case SYS_DUP3:
+    case SYS_FSTAT: case SYS_FSTATFS: case SYS_FSYNC: case SYS_FDATASYNC:
+    case SYS_GETPID: case SYS_GETTID: case SYS_GETPPID: case SYS_KILL: case SYS_UNAME:
+    case SYS_GETUID: case SYS_GETEUID: case SYS_GETGID: case SYS_GETEGID: case SYS_UMASK:
+    case SYS_GETRESUID: case SYS_GETRESGID: case SYS_CAPGET: case SYS_CAPSET:
+    case SYS_GETPRIORITY: case SYS_SETPRIORITY:
+    case SYS_SCHED_GETPARAM: case SYS_SCHED_GETSCHEDULER: case SYS_SCHED_GETAFFINITY:
+    case SYS_PRLIMIT64:
+    case SYS_GETTIMEOFDAY: case SYS_CLOCK_GETTIME: case SYS_CLOCK_GETRES:
+    case SYS_NANOSLEEP: case SYS_CLOCK_NANOSLEEP:
+    case SYS_RT_SIGACTION: case SYS_RT_SIGPROCMASK: case SYS_RT_SIGRETURN: case SYS_SIGALTSTACK:
+    case SYS_PRCTL: case SYS_ARCH_PRCTL: case SYS_SECCOMP:
+    case SYS_MMAP: case SYS_MPROTECT: case SYS_MUNMAP: case SYS_BRK:
+    case SYS_MREMAP: case SYS_MINCORE: case SYS_MADVISE:
+    case SYS_FUTEX: case SYS_SCHED_YIELD: case SYS_GETRANDOM:
+    case SYS_SET_TID_ADDRESS: case SYS_SET_ROBUST_LIST: case SYS_RSEQ:
+    case SYS_SOCKETPAIR: case SYS_SENDMSG: case SYS_RECVMSG: case SYS_SENDTO: case SYS_RECVFROM: case SYS_SHUTDOWN:
+    case SYS_PIPE: case SYS_PIPE2: case SYS_EVENTFD: case SYS_EVENTFD2:
+    case SYS_SELECT: case SYS_PSELECT6: case SYS_POLL: case SYS_PPOLL:
+    case SYS_EPOLL_CREATE: case SYS_EPOLL_CREATE1: case SYS_EPOLL_CTL: case SYS_EPOLL_WAIT: case SYS_EPOLL_PWAIT:
+    case SYS_FORK: case SYS_VFORK: case SYS_CLONE: case SYS_CLONE3:
+    case SYS_TGKILL: case SYS_WAIT4: case SYS_WAITID: case SYS_EXIT: case SYS_EXIT_GROUP:
+        return true;
+    default:
+        return false;
+    }
+}
 
 static bool checked_add_size(size_t a, size_t b, size_t *out)
 {
@@ -215,9 +276,13 @@ static uint64_t fill_stat_from_node(vfs_node_t node, struct stat *out)
                                    : (node->type & file_socket) ? S_IFSOCK
                                    : (node->type & file_pipe)   ? S_IFIFO
                                    : (node->type & file_none)   ? S_IFREG
-                                   : (node->type & file_stream) ? S_IFCHR
+                                   : (node->type & (file_stream | file_ptmx | file_pts)) ? S_IFCHR
                                                                 : S_IFREG);
     out->st_nlink   = 1;
+    uint64_t links = 1;
+    int link_error = procfs_stat_link_count(node, &links);
+    if (link_error) return uint64_t(link_error);
+    out->st_nlink = links;
     out->st_dev     = (long)node->dev;
     out->st_rdev    = (long)node->rdev;
     out->st_blksize = PAGE_SIZE;
@@ -248,8 +313,22 @@ static void stamp_node_owner(vfs_node_t node)
 static uint64_t stat_kernel_path(const char *path, struct stat *out)
 {
     if (path == NULL || out == NULL) return SYSCALL_FAULT_(EINVAL);
-    vfs_node_t node = vfs_open(path);
+    vfs_node_t node = vfs_open_no_follow(path);
     if (node == NULL) return SYSCALL_FAULT_(ENOENT);
+    FdOperation descriptor;
+    int followed = procfs_acquire_fd_link(node, descriptor);
+    if (followed)
+    {
+        uint64_t ret = followed < 0 ? uint64_t(followed) : fill_stat_from_node(descriptor.get()->node, out);
+        vfs_close(node);
+        return ret;
+    }
+    if (node->type & file_symlink)
+    {
+        vfs_close(node);
+        node = vfs_open(path);
+        if (node == NULL) return SYSCALL_FAULT_(ENOENT);
+    }
     uint64_t ret = fill_stat_from_node(node, out);
     vfs_close(node);
     return ret;
@@ -263,6 +342,91 @@ static uint64_t lstat_kernel_path(const char *path, struct stat *out)
     uint64_t ret = fill_stat_from_node(node, out);
     vfs_close(node);
     return ret;
+}
+
+static bool uses_path_descriptor(int dirfd, const char *path)
+{
+    return dirfd != AT_FDCWD && *path && *path != '/';
+}
+
+static int scoped_base_at(const FsPathSnapshot &paths, int dirfd, const char *path,
+                          FdOperation &descriptor, vfs_node_t &base)
+{
+    base = paths.cwd();
+    if (uses_path_descriptor(dirfd, path))
+    {
+        int error = descriptor.acquire(dirfd);
+        if (error) return error;
+        fd_file_handle *handle = descriptor.get();
+        if (!handle || !handle->node) return -EBADF;
+        base = handle->node;
+    }
+    return 0;
+}
+
+static vfs_node_t open_scoped_at(const FsPathSnapshot &paths, int dirfd, const char *path, bool follow)
+{
+    FdOperation descriptor;
+    vfs_node_t base;
+    int error = scoped_base_at(paths, dirfd, path, descriptor, base);
+    if (error)
+    {
+        permissions_set_file_error(-error);
+        return nullptr;
+    }
+    return vfs_open_scoped(paths.root(), base, path, follow);
+}
+
+static bool exact_directory_path(const char *path, const char *name)
+{
+    size_t length = strlen(name);
+    return !strncmp(path, name, length) && (!path[length] || (path[length] == '/' && !path[length + 1]));
+}
+
+static uint64_t stat_path_at(int dirfd, char *path, bool follow, struct stat *out)
+{
+    tcb_t task = get_current_task();
+    if (task_fs_is_restricted(task))
+    {
+        FsPathSnapshot paths;
+        int error = paths.acquire(task);
+        if (error) return SYSCALL_FAULT_(-error);
+        const char *name = path && *path ? path : ".";
+        FdOperation descriptor;
+        vfs_node_t base;
+        error = scoped_base_at(paths, dirfd, name, descriptor, base);
+        if (error) return SYSCALL_FAULT_(-error);
+
+        vfs_node_t node = nullptr;
+        if (follow && uses_path_descriptor(dirfd, name))
+        {
+            if (exact_directory_path(name, "self/task"))
+            {
+                int found = procfs_retain_self_directory(base, ProcfsSelfDirectory::Threads, node);
+                if (found < 0) return SYSCALL_FAULT_(-found);
+            }
+            else
+            {
+                // Follow only a terminal decimal FD for the calling
+                // process. A metadata pin cannot turn it into a VFS base.
+                FdOperation target;
+                int followed = procfs_acquire_self_descriptor(base, name, target);
+                if (followed < 0) return SYSCALL_FAULT_(-followed);
+                if (followed) return fill_stat_from_node(target.get()->node, out);
+            }
+        }
+        if (!node) node = vfs_open_scoped(paths.root(), base, name, follow);
+        if (!node) return SYSCALL_FAULT_(vfs_last_error());
+        uint64_t result = fill_stat_from_node(node, out);
+        vfs_close(node);
+        return result;
+    }
+    char empty[] = "";
+    char *resolved = at_resolve_pathname(dirfd, path ? path : empty);
+    if (!resolved) return SYSCALL_FAULT_(vfs_last_error());
+    uint64_t result = follow ? stat_kernel_path(resolved, out) : lstat_kernel_path(resolved, out);
+    free(resolved);
+    return result;
 }
 
 static bool busybox_debug_current_linux_abi()
@@ -348,6 +512,7 @@ static int64_t write_from_user_buffer(fd_file_handle *handle, const uint8_t *buf
     if (handle == NULL) return -EBADF;
     if (eventfd_is_node(handle->node)) return eventfd_write_user(handle, buffer, size);
     if (inotify_is_node(handle->node)) return -EBADF;
+    if (socket_mode && socket_unix_seqpacket(handle)) return unix_packet_send_buffer_user(handle, buffer, size, 0);
     if (size == 0) return 0;
     if (buffer == NULL) return -EFAULT;
 
@@ -439,6 +604,11 @@ static size_t ioctl_arg_size(int request)
     case SIOCGIFNAME:
     case SIOCGIFINDEX:
         return sizeof(socket_ifreq_t);
+    case linux_tcgets2:
+    case linux_tcsets2:
+    case linux_tcsetsw2:
+    case linux_tcsetsf2:
+        return sizeof(LinuxTermios2);
     case TCGETS:
     case TCSETS:
     case TCSETSW:
@@ -480,6 +650,7 @@ static bool ioctl_writes_user(int request)
     {
     case SIOCGIFNAME:
     case SIOCGIFINDEX:
+    case linux_tcgets2:
     case TCGETS:
     case FIONREAD:
     case TIOCGWINSZ:
@@ -506,6 +677,9 @@ static bool ioctl_reads_user(int request)
     {
     case SIOCGIFNAME:
     case SIOCGIFINDEX:
+    case linux_tcsets2:
+    case linux_tcsetsw2:
+    case linux_tcsetsf2:
     case TCSETS:
     case TCSETSW:
     case TCSETSF:
@@ -528,6 +702,7 @@ static int64_t read_to_user_buffer(fd_file_handle *handle, uint8_t *buffer, size
                                    size_t offset, bool update_offset)
 {
     if (handle == NULL || buffer == NULL) return -EINVAL;
+    if (socket_mode && socket_unix_seqpacket(handle)) return unix_packet_receive_buffer_user(handle, buffer, size, 0);
     if (size == 0) return 0;
 
     page_directory_t *pagedir = current_user_pagedir();
@@ -551,7 +726,10 @@ static int64_t read_to_user_buffer(fd_file_handle *handle, uint8_t *buffer, size
         }
         else
         {
-            size_t got = vfs_read(handle->node, bounce, offset + total, chunk);
+            bool nonblocking_pty = (handle->node->type & (file_ptmx | file_pts)) &&
+                                   (__atomic_load_n(&handle->flags, __ATOMIC_ACQUIRE) & O_NONBLOCK);
+            size_t got = nonblocking_pty ? pty_read_nonblocking(handle->node, bounce, chunk)
+                                        : vfs_read(handle->node, bounce, offset + total, chunk);
             if ((ssize_t)got < 0)
             {
                 free(bounce);
@@ -586,10 +764,13 @@ static int64_t pipe_read_to_user_buffer(fd_file_handle *handle, uint8_t *buffer,
     if (bounce == NULL) return -ENOMEM;
 
     size_t got = vfs_read(handle->node, bounce, 0, bounce_bytes);
-    if (got == (size_t)VFS_STATUS_FAILED)
+    if ((ssize_t)got < 0)
     {
+        // Pipe waits return negative errno values as well as the legacy VFS
+        // sentinel. Propagate either before treating the result as a length.
+        int64_t error = got == (size_t)VFS_STATUS_FAILED ? -vfs_last_error() : (int64_t)got;
         free(bounce);
-        return -vfs_last_error();
+        return error;
     }
 
     if (got != 0 && !copy_to_user_pagedir(current_user_pagedir(), buffer, bounce, got))
@@ -602,22 +783,28 @@ static int64_t pipe_read_to_user_buffer(fd_file_handle *handle, uint8_t *buffer,
     return (int64_t)got;
 }
 
-static bool wait4_pid_matches(pcb_t child, long pid)
+static bool wait4_pid_matches(pcb_t child, long pid, size_t current_group = 0,
+                              const LinuxPidNamespace *observer = nullptr)
 {
     if (child == NULL) return false;
-    return pid == -1 ? true : (long)child->pid == pid;
+    int32_t visible_pid = linux_process_pid(child, observer);
+    if (!visible_pid) return false;
+    if (pid == 0) return __atomic_load_n(&child->process_group_id, __ATOMIC_ACQUIRE) == current_group;
+    if (pid < -1) return __atomic_load_n(&child->process_group_id, __ATOMIC_ACQUIRE) == (size_t)-pid;
+    return pid == -1 || visible_pid == pid;
 }
 
-static bool wait4_has_child(pcb_t parent, long pid)
+static bool wait4_has_child(pcb_t parent, long pid, size_t current_group = 0)
 {
     if (parent == NULL || parent->child_pcb == NULL) return false;
 
     bool found = false;
+    auto *observer = linux_process_scope(parent);
     spin_lock(&parent->child_pcb->lock);
     queue_foreach(parent->child_pcb, node)
     {
         pcb_t child = (pcb_t)node->data;
-        if (wait4_pid_matches(child, pid))
+        if (wait4_pid_matches(child, pid, current_group, observer))
         {
             found = true;
             break;
@@ -628,17 +815,23 @@ static bool wait4_has_child(pcb_t parent, long pid)
     return found;
 }
 
-static pcb_t wait4_find_zombie_child(pcb_t parent, long pid)
+static pcb_t wait4_find_zombie_child(pcb_t parent, long pid, size_t current_group = 0)
 {
     if (parent == NULL || parent->child_pcb == NULL) return NULL;
 
     pcb_t found = NULL;
+    auto *observer = linux_process_scope(parent);
     spin_lock(&parent->child_pcb->lock);
     queue_foreach(parent->child_pcb, node)
     {
         pcb_t child = (pcb_t)node->data;
-        if (child != NULL && child->status == ZOMBIE && !__atomic_load_n(&child->wait_owner, __ATOMIC_ACQUIRE) &&
-            wait4_pid_matches(child, pid))
+        // Exit publication precedes quiescent descriptor cleanup. A successful
+        // wait must observe that cleanup (including record-lock release), not
+        // transfer the child to WAIT and strand or defer its unfinished drain.
+        if (child != NULL && child->status == ZOMBIE &&
+            __atomic_load_n(&child->fd_cleanup_state, __ATOMIC_ACQUIRE) == 2 &&
+            !__atomic_load_n(&child->wait_owner, __ATOMIC_ACQUIRE) &&
+            wait4_pid_matches(child, pid, current_group, observer))
         {
             // The parent child-list lock publishes one exclusive waiter.
             // WAIT is unschedulable and cannot be mistaken for another zombie.
@@ -682,20 +875,29 @@ static void wait4_discard_exit_message(pcb_t parent, int pid)
     if (message != NULL) free(message);
 }
 
+static void wait_release_child(pcb_t parent, pcb_t child)
+{
+    // Copy failures and WNOWAIT release the same exclusive lifetime claim.
+    // The child remains waitable; its exit message belongs to a future reap.
+    spin_lock(&parent->child_pcb->lock);
+    __atomic_store_n(&child->wait_owner, (tcb_t)NULL, __ATOMIC_RELEASE);
+    if (child->status == WAIT) __atomic_store_n(&child->status, ZOMBIE, __ATOMIC_RELEASE);
+    spin_unlock(&parent->child_pcb->lock);
+}
+
 static uint64_t wait4_reap_child(pcb_t parent, pcb_t child, int *status)
 {
     if (parent == NULL || child == NULL) return SYSCALL_FAULT_(ECHILD);
 
+    int32_t visible_pid = linux_process_pid(child, linux_process_scope(parent));
     uint64_t child_pid = child->pid;
     if (status != NULL)
     {
-        int wait_status = (child->exit_code & 0xff) << 8;
+        int wait_status = child->linux_abi ? process_linux_wait_status(child->exit_code) :
+            (child->exit_code & 0xff) << 8;
         if (!copy_to_user_pagedir(parent->pagedir, status, &wait_status, sizeof(wait_status)))
         {
-            spin_lock(&parent->child_pcb->lock);
-            __atomic_store_n(&child->wait_owner, (tcb_t)NULL, __ATOMIC_RELEASE);
-            if (child->status == WAIT) __atomic_store_n(&child->status, ZOMBIE, __ATOMIC_RELEASE);
-            spin_unlock(&parent->child_pcb->lock);
+            wait_release_child(parent, child);
             return SYSCALL_FAULT_(EFAULT);
         }
     }
@@ -712,7 +914,7 @@ static uint64_t wait4_reap_child(pcb_t parent, pcb_t child, int *status)
                          child->status);
     }
     process_complete_wait(child);
-    return child_pid;
+    return visible_pid;
 }
 
 sys_(exit, int exit_code)
@@ -734,76 +936,75 @@ sys_(exit, int exit_code)
     }
     else
     {
-        kill_proc(exit_process, exit_code, true);
+        kill_proc(exit_process, exit_process->linux_abi ? exit_code & 0xff : exit_code, true);
     }
-    open_interrupt;
-    scheduler_yield();
-    cpu_hlt;
+    // Return through the syscall boundary so termination can retire this task
+    // after the dispatcher unwinds every protected operation.
     return 0;
 }
 
-static uint64_t open_kernel_path(char *path0, uint64_t flags, uint64_t mode)
+static int prepare_linux_id_map_open(fd_file_handle *handle, tcb_t opener)
 {
-    char *normalized_path = strdup(path0);
-    if (normalized_path == NULL) return SYSCALL_FAULT_(ENOMEM);
+    LinuxCredential *target = NULL;
+    LinuxIdMapFileKind kind;
+    int result = procfs_acquire_linux_id_map_target(handle->node, kind, target);
+    if (result != 1) return result ? result : -ENODEV;
+    LinuxIdMapFile *map = NULL;
+    int error = linux_id_map_file_open(linux_credential_user_namespace(target), kind, opener->linux_credential, map);
+    linux_credential_release(target);
+    if (error) return error;
+    error = fd_bind_linux_id_map(handle, map);
+    if (error) linux_id_map_file_close(map);
+    return error;
+}
 
-    vfs_node_t node = vfs_open(path0);
-    if (node == NULL && permissions_file_error() &&
-        (!(flags & O_CREAT) || permissions_file_error() != ENOENT))
-    {
-        free(normalized_path);
-        return SYSCALL_FAULT_(vfs_last_error());
-    }
-    if (node && (flags & O_CREAT) && (flags & O_EXCL))
-    {
-        vfs_close(node);
-        free(normalized_path);
-        return SYSCALL_FAULT_(EEXIST);
-    }
-    if (node == NULL)
-    {
-        if (flags & O_CREAT)
-        {
-            pcb_t process = get_current_task()->parent_group;
-            uint16_t create_mode = (uint16_t)(mode & 07777 & ~(process ? process->umask : 0));
-            int created = (mode & O_DIRECTORY) ?
-                vfs_mkdir_mode(normalized_path, create_mode, current_uid(), current_gid()) :
-                vfs_mkfile_mode(normalized_path, create_mode, current_uid(), current_gid());
-            if (created != 0) goto err;
-            node = vfs_open(normalized_path);
-            if (node == NULL)
-                goto err;
-            else {
-                if (!ext4fs_owns_node(node))
-                {
-                    stamp_node_owner(node);
-                    if (create_mode) node->mode = create_mode;
-                }
-                goto next;
-            }
-        }
-        else
-        err:
-            free(normalized_path);
-        return SYSCALL_FAULT_(permissions_file_error() ? vfs_last_error() : ENOENT);
-    }
-next:
+// Takes ownership of the lookup reference, even on failure.
+static uint64_t install_open_node(vfs_node_t node, const char *path, uint64_t flags)
+{
+    tcb_t opener = get_current_task();
+    LinuxIdMapFileKind map_kind;
+    const bool map_node = procfs_is_linux_id_map_node(node, map_kind);
+    const bool map_write = map_node && !(flags & O_PATH);
     int access_mode = (flags & O_PATH) ? IME_FILE_STAT :
         (flags & O_ACCMODE) == O_WRONLY ? IME_FILE_WRITE :
         (flags & O_ACCMODE) == O_RDWR ? IME_FILE_READ_WRITE :
         (node->type & file_dir) ? IME_FILE_LIST : IME_FILE_READ;
-    if (!vfs_check_access(node, NULL, access_mode))
+    int map_open_error = 0;
+    if (map_node)
     {
-        int error = vfs_last_error();
+        if (flags & O_DIRECTORY) map_open_error = ENOTDIR;
+        else if (flags & (O_CREAT | O_TRUNC | O_APPEND)) map_open_error = EINVAL;
+        else if (map_write && (flags & O_ACCMODE) != O_WRONLY) map_open_error = EACCES;
+        else if (map_write && !opener->parent_group->linux_abi) map_open_error = EPERM;
+    }
+    if (map_open_error)
+    {
         vfs_close(node);
-        free(normalized_path);
+        return SYSCALL_FAULT_(map_open_error);
+    }
+    // The map operation modifies its pinned namespace, not the filesystem.
+    // Keep native file permissions and the generic procfs read-only checks.
+    permissions_clear_file_error();
+    bool allowed = map_write ? ime_vfs_access(node, NULL, IME_FILE_WRITE) :
+                              vfs_check_access(node, NULL, access_mode);
+    if (!allowed)
+    {
+        int error = map_write && !permissions_file_error() ? EACCES : vfs_last_error();
+        vfs_close(node);
         return SYSCALL_FAULT_(error);
     }
     vfs_update(node);
+    if (gfx_render_is_endpoint(node))
+    {
+        vfs_node_t opened = NULL;
+        int error = gfx_render_open_file(node, flags, &opened);
+        vfs_close(node);
+        if (error) return SYSCALL_FAULT_(-error);
+        node = opened;
+    }
     if (!(node->type & (file_dir | file_symlink)) && node->handle == NULL)
     {
         vfs_close(node);
-        free(normalized_path);
         return SYSCALL_FAULT_(ENODEV);
     }
     if ((flags & O_TRUNC) && !(node->type & file_dir))
@@ -811,44 +1012,130 @@ next:
         if (vfs_resize(node, 0) != VFS_STATUS_SUCCESS)
         {
             vfs_close(node);
-            free(normalized_path);
             return SYSCALL_FAULT_(EIO);
         }
     }
 
     fd_file_handle *fd_handle = (fd_file_handle *)calloc(1, sizeof(fd_file_handle));
-    if (!fd_handle) { vfs_close(node); free(normalized_path); return SYSCALL_FAULT_(ENOMEM); }
+    if (!fd_handle) { vfs_close(node); return SYSCALL_FAULT_(ENOMEM); }
     fd_handle->offset = flags & O_APPEND ? node->size : 0;
     fd_handle->node   = node;
     fd_handle->flags  = flags;
-    fd_handle->node->flags = flags;
-    int index = fd_install_handle(get_current_task()->parent_group, fd_handle, 0, false);
+    if (!map_node) fd_handle->node->flags = flags;
+    if (map_write)
+    {
+        int error = prepare_linux_id_map_open(fd_handle, opener);
+        if (error)
+        {
+            fd_retire_handle(fd_handle);
+            return SYSCALL_FAULT_(-error);
+        }
+    }
+    int index = fd_install_handle(opener->parent_group, fd_handle, 0, false);
     if (index < 0)
     {
-        write_serial_fmt("sys_open: open %s failed.\n", normalized_path);
+        write_serial_fmt("sys_open: open %s failed.\n", path);
         fd_retire_handle(fd_handle);
-        free(normalized_path);
         return SYSCALL_FAULT_(-index);
     }
-    free(normalized_path);
     return index;
 }
 
-sys_(open, char *path0, uint64_t flags, uint64_t mode)
+static uint64_t open_kernel_path(char *path, uint64_t flags, uint64_t mode)
 {
-    if (unlikely(path0 == NULL)) return SYSCALL_FAULT_(EINVAL);
+    vfs_node_t node = vfs_open(path);
+    if (node && (flags & O_CREAT) && (flags & O_EXCL))
+    {
+        vfs_close(node);
+        return SYSCALL_FAULT_(EEXIST);
+    }
+    if (!node && (flags & O_CREAT) && (!permissions_file_error() || permissions_file_error() == ENOENT))
+    {
+        uint16_t create_mode = uint16_t(mode & 07777 & ~task_fs_umask(get_current_task()));
+        int created = mode & O_DIRECTORY ?
+            vfs_mkdir_mode(path, create_mode, current_uid(), current_gid()) :
+            vfs_mkfile_mode(path, create_mode, current_uid(), current_gid());
+        if (!created)
+        {
+            node = vfs_open(path);
+            if (node && !ext4fs_owns_node(node))
+            {
+                stamp_node_owner(node);
+                if (create_mode) node->mode = create_mode;
+            }
+        }
+    }
+    return node ? install_open_node(node, path, flags) :
+                  SYSCALL_FAULT_(permissions_file_error() ? vfs_last_error() : ENOENT);
+}
 
+static uint64_t open_user_path_at(int dirfd, char *user_path, uint64_t flags, uint64_t mode)
+{
     char *kpath = NULL;
-    int ret = copy_string_from_user(&kpath, path0, USER_PATH_MAX);
+    int ret = copy_string_from_user(&kpath, user_path, USER_PATH_MAX);
     if (ret < 0) return SYSCALL_FAULT_((int)-ret);
 
-    char *resolved = vfs_cwd_path_build(kpath);
+    tcb_t task = get_current_task();
+    if (task_fs_is_restricted(task))
+    {
+        // Name-based creation and truncation do not yet have a scoped VFS
+        // transaction. Existing files are opened through their lookup pin.
+        if ((flags & (O_CREAT | O_TRUNC)) || (flags & O_TMPFILE) == O_TMPFILE)
+        {
+            free(kpath);
+            return SYSCALL_FAULT_(EOPNOTSUPP);
+        }
+        FsPathSnapshot paths;
+        int error = paths.acquire(task);
+        FdOperation descriptor;
+        vfs_node_t base, node = nullptr;
+        if (!error) error = scoped_base_at(paths, dirfd, kpath, descriptor, base);
+        if (!error && uses_path_descriptor(dirfd, kpath) && procfs_is_mount_root(base) &&
+            (flags & O_DIRECTORY) && !(flags & ~(O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)))
+        {
+            if (exact_directory_path(kpath, "."))
+            {
+                // Reopen the held procfs directory with an independent cursor.
+                // The caller's root still governs traversal and enumeration.
+                node = vfs_open_scoped(base, base, ".", false);
+                if (!node) error = -vfs_last_error();
+            }
+            else if (exact_directory_path(kpath, "self/fd"))
+            {
+                int found = procfs_retain_self_directory(base, ProcfsSelfDirectory::Descriptors, node);
+                if (found < 0) error = found;
+            }
+        }
+        if (!error && !node)
+        {
+            node = vfs_open_scoped(paths.root(), base, kpath, !(flags & O_NOFOLLOW));
+            if (!node) error = -vfs_last_error();
+        }
+        if (!error && (node->type & file_symlink) && !(flags & O_PATH)) error = -ELOOP;
+        if (!error && (flags & O_DIRECTORY) && !(node->type & file_dir)) error = -ENOTDIR;
+        uint64_t result;
+        if (error)
+        {
+            if (node) vfs_close(node);
+            result = SYSCALL_FAULT_(-error);
+        }
+        else result = install_open_node(node, kpath, flags);
+        free(kpath);
+        return result;
+    }
+
+    char *resolved = at_resolve_pathname(dirfd, kpath);
     free(kpath);
-    if (resolved == NULL) return SYSCALL_FAULT_(ENOMEM);
+    if (!resolved) return SYSCALL_FAULT_(permissions_file_error() ? vfs_last_error() : ENOENT);
 
     uint64_t open_ret = open_kernel_path(resolved, flags, mode);
     free(resolved);
     return open_ret;
+}
+
+sys_(open, char *path0, uint64_t flags, uint64_t mode)
+{
+    return open_user_path_at(AT_FDCWD, path0, flags, mode);
 }
 
 sys_(close, int fd)
@@ -876,6 +1163,32 @@ sys_(close_range, uint32_t first, uint32_t last, uint32_t flags)
     return 0;
 }
 
+static int write_linux_id_map(const FdOperation &operation, fd_file_handle *handle, const uint8_t *buffer, size_t size)
+{
+    const LinuxIdMapFile *map = operation.linux_id_map();
+    uint64_t flags = __atomic_load_n(&handle->flags, __ATOMIC_ACQUIRE);
+    if (!map || (flags & O_PATH) || (flags & O_ACCMODE) != O_WRONLY) return -EBADF;
+    if ((flags & O_APPEND) || handle->offset || !size || size >= LINUX_ID_MAP_INPUT_LIMIT) return -EINVAL;
+    tcb_t writer = get_current_task();
+    if (!writer->parent_group->linux_abi) return -EPERM;
+    permissions_clear_file_error();
+    if (!ime_vfs_access(handle->node, NULL, IME_FILE_WRITE))
+    {
+        int error = permissions_file_error();
+        return error ? -error : -EACCES;
+    }
+    char *input = static_cast<char *>(malloc(size));
+    if (!input) return -ENOMEM;
+    // One full user copy precedes parsing and commit. A partial user copy
+    // cannot change the map or the description's shared cursor.
+    int result = -EFAULT;
+    if (copy_from_user_pagedir(current_user_pagedir(), input, buffer, size))
+        result = linux_id_map_file_write(map, writer->linux_credential, handle->offset, input, size);
+    free(input);
+    if (result > 0) handle->offset += size_t(result);
+    return result;
+}
+
 sys_(write, int fd, uint8_t *buffer, size_t size)
 {
     pcb_t process = get_current_task()->parent_group;
@@ -900,6 +1213,13 @@ sys_(write, int fd, uint8_t *buffer, size_t size)
     if (operation_error) return SYSCALL_FAULT_(-operation_error);
     fd_file_handle *handle = operation.get();
     if (!handle) return SYSCALL_FAULT_(EBADF);
+    if (int error = vfs_check_caller_view(handle->node)) return SYSCALL_FAULT_(-error);
+    LinuxIdMapFileKind kind;
+    if (procfs_is_linux_id_map_node(handle->node, kind))
+    {
+        int ret = write_linux_id_map(operation, handle, buffer, size);
+        return ret < 0 ? SYSCALL_FAULT_(-ret) : uint64_t(ret);
+    }
     if (handle->node->type & file_socket)
     {
         int64_t ret = write_from_user_buffer(handle, buffer, size, true);
@@ -913,6 +1233,7 @@ sys_(write, int fd, uint8_t *buffer, size_t size)
 
 static uint64_t read_from_handle(fd_file_handle *handle, uint8_t *buffer, size_t size)
 {
+    if (int error = vfs_check_caller_view(handle->node)) return SYSCALL_FAULT_(-error);
     if (eventfd_is_node(handle->node)) return eventfd_read_user(handle, buffer, size);
     if (inotify_is_node(handle->node)) return inotify_read_user(handle, buffer, size);
     if (handle->node->type & file_socket)
@@ -937,7 +1258,7 @@ static uint64_t read_from_handle(fd_file_handle *handle, uint8_t *buffer, size_t
     {
         return SYSCALL_FAULT_(EWOULDBLOCK);
     }
-    if (handle->node->size != (uint64_t)-1)
+    if (handle->node->size != (uint64_t)-1 && !procfs_file_has_dynamic_size(handle->node))
     {
         if (handle->offset >= handle->node->size)
         {
@@ -983,20 +1304,33 @@ static bool socket_address_length_valid(const struct sockaddr *address, socklen_
 {
     // sockaddr_nl is 12 bytes, shorter than the generic Internet sockaddr.
     // Inspect the family only after the address has been copied from userspace.
-    size_t minimum = address->sa_family == AF_NETLINK ? sizeof(struct sockaddr_nl) : sizeof(struct sockaddr);
-    return length >= minimum && length <= sizeof(struct sockaddr_in6);
+    if (address->sa_family == AF_UNIX)
+        return length >= sizeof(sa_family_t) && length <= sizeof(struct sockaddr_un);
+    size_t minimum = address->sa_family == AF_NETLINK ? sizeof(struct sockaddr_nl) :
+                     address->sa_family == AF_INET6 ? sizeof(struct sockaddr_in6) : sizeof(struct sockaddr);
+    return length >= minimum && length <= sizeof(struct sockaddr_storage);
 }
 
 sys_(sendto, int fd, const void *buffer, size_t size, uint64_t flags, const struct sockaddr *addr, socklen_t addrlen)
 {
     if (fd < 0 || (buffer == NULL && size > 0)) return SYSCALL_FAULT_(EINVAL);
-    if (addr != NULL && (addrlen < sizeof(struct sockaddr_nl) || addrlen > sizeof(struct sockaddr_in6)))
+    FdOperation packet_pin;
+    int packet_error = packet_pin.acquire(fd);
+    if (packet_error) return SYSCALL_FAULT_(-packet_error);
+    if (socket_unix_seqpacket(packet_pin.get()))
+    {
+        if (addr && addrlen) return SYSCALL_FAULT_(EISCONN);
+        return uint64_t(unix_packet_send_buffer_user(packet_pin.get(), buffer, size, flags));
+    }
+    const bool stream = socket_unix_stream(packet_pin.get());
+    if (!stream && task_fs_is_restricted(get_current_task())) return SYSCALL_FAULT_(EPERM);
+    if (addr != NULL && (addrlen < sizeof(sa_family_t) || addrlen > sizeof(struct sockaddr_storage)))
         return SYSCALL_FAULT_(EINVAL);
 
     page_directory_t *pagedir = current_user_pagedir();
     if (pagedir == NULL) return SYSCALL_FAULT_(EFAULT);
 
-    struct sockaddr_in6 kaddr;
+    struct sockaddr_storage kaddr;
     const struct sockaddr *kaddr_ptr = NULL;
     if (addr != NULL)
     {
@@ -1004,6 +1338,12 @@ sys_(sendto, int fd, const void *buffer, size_t size, uint64_t flags, const stru
         if (!copy_from_user_pagedir(pagedir, &kaddr, addr, addrlen)) return SYSCALL_FAULT_(EFAULT);
         kaddr_ptr = (const struct sockaddr *)&kaddr;
         if (!socket_address_length_valid(kaddr_ptr, addrlen)) return SYSCALL_FAULT_(EINVAL);
+    }
+
+    if (stream)
+    {
+        if (addr && addrlen) return SYSCALL_FAULT_(EISCONN);
+        return uint64_t(unix_stream_send_buffer_user(packet_pin.get(), buffer, size, flags));
     }
 
     if (size == 0) return 0;
@@ -1044,7 +1384,21 @@ sys_(recvfrom, int fd, void *buffer, size_t size, uint64_t flags, struct sockadd
     page_directory_t *pagedir = current_user_pagedir();
     if (pagedir == NULL) return SYSCALL_FAULT_(EFAULT);
 
-    struct sockaddr_in6 kaddr;
+    FdOperation packet_pin;
+    int packet_error = packet_pin.acquire(fd);
+    if (packet_error) return SYSCALL_FAULT_(-packet_error);
+    bool packet = socket_unix_seqpacket(packet_pin.get());
+    if (packet || socket_unix_stream(packet_pin.get()))
+    {
+        int64_t received = packet ? unix_packet_receive_buffer_user(packet_pin.get(), buffer, size, flags) :
+                                    unix_stream_receive_buffer_user(packet_pin.get(), buffer, size, flags);
+        if (received < 0) return uint64_t(received);
+        socklen_t length = 0;
+        if (addr && !copy_to_user_pagedir(pagedir, addrlen, &length, sizeof(length))) return SYSCALL_FAULT_(EFAULT);
+        return uint64_t(received);
+    }
+    if (task_fs_is_restricted(get_current_task())) return SYSCALL_FAULT_(EPERM);
+    struct sockaddr_storage kaddr;
     socklen_t kaddrlen = sizeof(kaddr);
     socklen_t user_addr_capacity = 0;
     if (addrlen != NULL && !copy_from_user_pagedir(pagedir, &kaddrlen, addrlen, sizeof(kaddrlen)))
@@ -1094,13 +1448,21 @@ sys_(sendmsg, int fd, const struct msghdr *msg, uint64_t flags)
 
     struct msghdr kmsg;
     if (!copy_from_user_pagedir(pagedir, &kmsg, msg, sizeof(kmsg))) return SYSCALL_FAULT_(EFAULT);
+    FdOperation socket_pin;
+    int socket_error = socket_pin.acquire(fd);
+    if (socket_error) return SYSCALL_FAULT_(-socket_error);
+    if (socket_unix_stream(socket_pin.get()) || socket_unix_seqpacket(socket_pin.get()))
+        return uint64_t(unix_message_send_user(socket_pin.get(), kmsg, flags));
+    // Confined callers can use their connected Unix endpoints without any
+    // destination lookup through the global filesystem or socket provider.
+    if (task_fs_is_restricted(get_current_task())) return SYSCALL_FAULT_(EPERM);
     if (kmsg.msg_iovlen > USER_IOV_MAX) return SYSCALL_FAULT_(EINVAL);
     if (kmsg.msg_iovlen > 0 && kmsg.msg_iov == NULL) return SYSCALL_FAULT_(EINVAL);
     if (kmsg.msg_name != NULL &&
-        (kmsg.msg_namelen < sizeof(struct sockaddr_nl) || kmsg.msg_namelen > sizeof(struct sockaddr_in6)))
+        (kmsg.msg_namelen < sizeof(sa_family_t) || kmsg.msg_namelen > sizeof(struct sockaddr_storage)))
         return SYSCALL_FAULT_(EINVAL);
 
-    struct sockaddr_in6 kaddr;
+    struct sockaddr_storage kaddr;
     const struct sockaddr *kaddr_ptr = NULL;
     if (kmsg.msg_name != NULL)
     {
@@ -1212,6 +1574,12 @@ sys_(recvmsg, int fd, struct msghdr *msg, uint64_t flags)
 
     struct msghdr kmsg;
     if (!copy_from_user_pagedir(pagedir, &kmsg, msg, sizeof(kmsg))) return SYSCALL_FAULT_(EFAULT);
+    FdOperation socket_pin;
+    int socket_error = socket_pin.acquire(fd);
+    if (socket_error) return SYSCALL_FAULT_(-socket_error);
+    if (socket_unix_stream(socket_pin.get()) || socket_unix_seqpacket(socket_pin.get()))
+        return uint64_t(unix_message_receive_user(socket_pin.get(), kmsg, msg, flags));
+    if (task_fs_is_restricted(get_current_task())) return SYSCALL_FAULT_(EPERM);
     if (kmsg.msg_iovlen > USER_IOV_MAX) return SYSCALL_FAULT_(EINVAL);
     if (kmsg.msg_iovlen > 0 && kmsg.msg_iov == NULL) return SYSCALL_FAULT_(EINVAL);
 
@@ -1229,7 +1597,7 @@ sys_(recvmsg, int fd, struct msghdr *msg, uint64_t flags)
         }
     }
 
-    struct sockaddr_in6 kaddr;
+    struct sockaddr_storage kaddr;
     socklen_t kaddrlen = sizeof(kaddr);
     socklen_t user_addr_capacity = kmsg.msg_namelen;
     memset(&kaddr, 0, sizeof(kaddr));
@@ -1317,7 +1685,7 @@ sys_(setsockopt, int fd, int level, int optname, const void *optval, socklen_t o
 
     // Preserve the existing compatibility behavior for other options. In
     // particular, glibc DNS uses advisory options absent from this provider.
-    bool socket_option = level == SOL_SOCKET && optname == SO_REUSEADDR;
+    bool socket_option = level == SOL_SOCKET && (optname == SO_REUSEADDR || optname == SO_PASSCRED);
     bool tcp_option = level == IPPROTO_TCP && optname == TCP_NODELAY;
     if (!socket_option && !tcp_option) return 0;
     if (optlen < sizeof(int)) return SYSCALL_FAULT_(EINVAL);
@@ -1325,14 +1693,17 @@ sys_(setsockopt, int fd, int level, int optname, const void *optval, socklen_t o
     int value = 0;
     if (!copy_from_user_pagedir(current_user_pagedir(), &value, optval, sizeof(value)))
         return SYSCALL_FAULT_(EFAULT);
-    int result = socket_setsockopt(fd, level, optname, &value, sizeof(value));
+    // PASSCRED changes the already pinned endpoint. Do not resolve the numeric
+    // descriptor again after a concurrent close may have reused that slot.
+    int result = optname == SO_PASSCRED ? socket_unix_setsockopt(handle, level, optname, &value, sizeof(value)) :
+                                        socket_setsockopt(fd, level, optname, &value, sizeof(value));
     return result < 0 ? SYSCALL_FAULT_(-result) : 0;
 }
 
 sys_(getsockopt, int fd, int level, int optname, void *optval, socklen_t *optlen)
 {
     if (fd < 0) return SYSCALL_FAULT_(EBADF);
-    if (optval == NULL || optlen == NULL) return SYSCALL_FAULT_(EFAULT);
+    if (optlen == NULL) return SYSCALL_FAULT_(EFAULT);
 
     FdOperation descriptor_pin;
     int descriptor_error = descriptor_pin.acquire(fd);
@@ -1342,14 +1713,17 @@ sys_(getsockopt, int fd, int level, int optname, void *optval, socklen_t *optlen
     if (!(handle->node->type & file_socket)) return SYSCALL_FAULT_(ENOTSOCK);
 
     page_directory_t *pagedir = current_user_pagedir();
-    socklen_t koptlen = 0;
-    if (!copy_from_user_pagedir(pagedir, &koptlen, optlen, sizeof(koptlen))) return SYSCALL_FAULT_(EFAULT);
-
-    int value = 0;
-    if (koptlen < sizeof(value)) return SYSCALL_FAULT_(EINVAL);
-    int sock_ret = socket_getsockopt(fd, level, optname, &value, &koptlen);
+    socklen_t capacity = 0;
+    if (!copy_from_user_pagedir(pagedir, &capacity, optlen, sizeof(capacity))) return SYSCALL_FAULT_(EFAULT);
+    if (capacity && !optval) return SYSCALL_FAULT_(EFAULT);
+    // SO_PEERCRED is a record. Bound the provider's kernel storage separately
+    // from the user capacity and copy only the returned initialized bytes.
+    uint8_t value[256] = {};
+    socklen_t koptlen = MIN(capacity, socklen_t(sizeof(value)));
+    int sock_ret = socket_getsockopt(fd, level, optname, value, &koptlen);
     if (sock_ret < 0) return SYSCALL_FAULT_(-sock_ret);
-    if (!copy_to_user_pagedir(pagedir, optval, &value, sizeof(value))) return SYSCALL_FAULT_(EFAULT);
+    socklen_t copied = MIN(capacity, MIN(koptlen, socklen_t(sizeof(value))));
+    if (copied && !copy_to_user_pagedir(pagedir, optval, value, copied)) return SYSCALL_FAULT_(EFAULT);
     if (!copy_to_user_pagedir(pagedir, optlen, &koptlen, sizeof(koptlen))) return SYSCALL_FAULT_(EFAULT);
     return 0;
 }
@@ -1364,7 +1738,7 @@ static uint64_t socket_name_to_user(int fd, struct sockaddr *addr, socklen_t *ad
     if (!copy_from_user_pagedir(pagedir, &user_addr_capacity, addrlen, sizeof(user_addr_capacity)))
         return SYSCALL_FAULT_(EFAULT);
 
-    struct sockaddr_in6 kaddr;
+    struct sockaddr_storage kaddr;
     memset(&kaddr, 0, sizeof(kaddr));
     socklen_t kaddrlen = MIN(user_addr_capacity, (socklen_t)sizeof(kaddr));
 
@@ -1374,7 +1748,7 @@ static uint64_t socket_name_to_user(int fd, struct sockaddr *addr, socklen_t *ad
 
     if (addr != NULL)
     {
-        socklen_t copy_len = MIN(user_addr_capacity, kaddrlen);
+        socklen_t copy_len = MIN(user_addr_capacity, MIN(kaddrlen, socklen_t(sizeof(kaddr))));
         if (copy_len > 0 && !copy_to_user_pagedir(pagedir, addr, &kaddr, copy_len)) return SYSCALL_FAULT_(EFAULT);
     }
     if (!copy_to_user_pagedir(pagedir, addrlen, &kaddrlen, sizeof(kaddrlen))) return SYSCALL_FAULT_(EFAULT);
@@ -1420,8 +1794,17 @@ sys_(wait4, unsigned long pid_value, int *status, int options, void *rusage)
     (void)rusage;
     if (parent == NULL || parent->child_pcb == NULL) return SYSCALL_FAULT_(ECHILD);
     if ((options & ~(LINUX_WNOHANG | LINUX_WUNTRACED | LINUX_WCONTINUED)) != 0) return SYSCALL_FAULT_(EINVAL);
-    if (pid < -1 || pid == 0) return SYSCALL_FAULT_(EINVAL);
-    if (!wait4_has_child(parent, pid)) return SYSCALL_FAULT_(ECHILD);
+    // Capture group selection once at syscall entry, including concurrent
+    // setpgid by another thread. Child matching never follows a stale PCB.
+    size_t selected_group = __atomic_load_n(&parent->process_group_id, __ATOMIC_ACQUIRE);
+    if (auto *observer = linux_process_scope(parent); observer && pid < -1)
+    {
+        if (-pid > INT32_MAX) return SYSCALL_FAULT_(ECHILD);
+        selected_group = linux_find_global_process_group(observer, int32_t(-pid));
+        if (!selected_group) return SYSCALL_FAULT_(ECHILD);
+        pid = 0;
+    }
+    if (!wait4_has_child(parent, pid, selected_group)) return SYSCALL_FAULT_(ECHILD);
 
     if (trace)
     {
@@ -1434,61 +1817,131 @@ sys_(wait4, unsigned long pid_value, int *status, int options, void *rusage)
                          parent->ipc_queue != NULL ? (unsigned long long)parent->ipc_queue->size : 0ULL);
     }
 
-    pcb_t zombie = wait4_find_zombie_child(parent, pid);
+    pcb_t zombie = wait4_find_zombie_child(parent, pid, selected_group);
     if (zombie != NULL) return wait4_reap_child(parent, zombie, status);
     if (options & LINUX_WNOHANG) return 0;
 
     uint64_t spins = 0;
     while (true)
     {
-        zombie = wait4_find_zombie_child(parent, pid);
+        zombie = wait4_find_zombie_child(parent, pid, selected_group);
         if (zombie != NULL) return wait4_reap_child(parent, zombie, status);
 
-        if (!wait4_has_child(parent, pid)) return SYSCALL_FAULT_(ECHILD);
+        if (!wait4_has_child(parent, pid, selected_group)) return SYSCALL_FAULT_(ECHILD);
 
-        ipc_message_t message = wait4_pop_exit_message(parent, pid, false);
-        if (message == NULL)
+        if (trace && (spins == 1000 || spins == 10000 || spins == 100000))
         {
-            if (trace && (spins == 1000 || spins == 10000 || spins == 100000))
-            {
-                write_serial_fmt("[DEBUG-xbps-wait] waiting parent=%s wait_pid=%ld children=%llu ipc=%llu spins=%llu\n",
-                                 parent->name,
-                                 pid,
-                                 (unsigned long long)parent->child_pcb->size,
-                                 parent->ipc_queue != NULL ? (unsigned long long)parent->ipc_queue->size : 0ULL,
-                                 (unsigned long long)spins);
-            }
-            spins++;
+            write_serial_fmt("[DEBUG-xbps-wait] waiting parent=%s wait_pid=%ld children=%llu ipc=%llu spins=%llu\n",
+                             parent->name,
+                             pid,
+                             (unsigned long long)parent->child_pcb->size,
+                             parent->ipc_queue != NULL ? (unsigned long long)parent->ipc_queue->size : 0ULL,
+                             (unsigned long long)spins);
+        }
+        ++spins;
+        if (signals_pending_quick(get_current_task())) return SYSCALL_FAULT_(EINTR);
+        // The family list is authoritative. Native IPC records carry global
+        // IDs and cannot select a Linux child by its observer-relative PID.
+        // Sleep with no borrowed child pointer or lifetime gate held.
+        scheduler_sleep_ns(1000000ULL);
+    }
+}
+
+// Linux x86-64 siginfo has a 16-byte header and a 112-byte payload. The
+// native siginfo_t is a different ABI and must never be copied to Linux here.
+struct LinuxWaitSiginfo
+{
+    int32_t number, error, code, alignment;
+    int32_t pid;
+    uint32_t uid;
+    int32_t status;
+    uint8_t reserved[100];
+};
+static_assert(sizeof(LinuxWaitSiginfo) == 128, "Linux waitid siginfo size");
+static_assert(__builtin_offsetof(LinuxWaitSiginfo, pid) == 16, "Linux waitid child offset");
+static_assert(__builtin_offsetof(LinuxWaitSiginfo, status) == 24, "Linux waitid status offset");
+
+sys_(waitid, int idtype, int id, void *info, int options, struct rusage *usage)
+{
+    static constexpr int LINUX_WNOHANG    = 1;
+    static constexpr int LINUX_WSTOPPED   = 2;
+    static constexpr int LINUX_WEXITED    = 4;
+    static constexpr int LINUX_WCONTINUED = 8;
+    static constexpr int LINUX_WNOWAIT    = 0x01000000;
+    constexpr int events = LINUX_WEXITED | LINUX_WSTOPPED | LINUX_WCONTINUED;
+    if (!(options & events) || (options & ~(events | LINUX_WNOHANG | LINUX_WNOWAIT)))
+        return SYSCALL_FAULT_(EINVAL);
+    if (idtype < 0 || idtype > 2 || (idtype == 1 && id <= 0) || (idtype == 2 && id < 0))
+        return SYSCALL_FAULT_(EINVAL);
+    // Stop/continue transitions are not retained as parent wait events yet.
+    // Report that limit instead of consuming an exit for an unsupported event.
+    if (options & (LINUX_WSTOPPED | LINUX_WCONTINUED)) return SYSCALL_FAULT_(EOPNOTSUPP);
+
+    pcb_t parent = get_current_task()->parent_group;
+    if (!parent || !parent->child_pcb) return SYSCALL_FAULT_(ECHILD);
+    auto *observer = linux_process_scope(parent);
+    long pid = -1;
+    size_t selected_group = 0;
+    if (idtype == 1) pid = id;
+    if (idtype == 2)
+    {
+        // Using the explicit group parameter also handles PGID 1 without
+        // confusing wait4's -1 (all children) selector.
+        pid = 0;
+        selected_group = id ? linux_find_global_process_group(observer, id) :
+                              __atomic_load_n(&parent->process_group_id, __ATOMIC_ACQUIRE);
+        if (id && !selected_group) return SYSCALL_FAULT_(ECHILD);
+    }
+
+    for (;;)
+    {
+        // No PCB pointer survives a sleep. A selected zombie is pinned by the
+        // ordinary wait_owner claim, after descriptor cleanup has completed.
+        if (!wait4_has_child(parent, pid, selected_group)) return SYSCALL_FAULT_(ECHILD);
+        pcb_t child = wait4_find_zombie_child(parent, pid, selected_group);
+        LinuxWaitSiginfo result = {};
+        struct rusage child_usage = {};
+        if (child)
+        {
+            int status = child->linux_abi ? process_linux_wait_status(child->exit_code) :
+                (child->exit_code & 0xff) << 8;
+            result.number = SIGCHLD;
+            result.code = (status & 0x7f) ? 2 : 1; // CLD_KILLED / CLD_EXITED; no core dump is produced.
+            result.pid = linux_process_pid(child, observer);
+            result.uid = user_uid(&child->permission_user);
+            result.status = (status & 0x7f) ? status & 0x7f : (status >> 8) & 0xff;
+            // Match getrusage's current accounting: combined charged CPU time
+            // is reported as user time; untracked counters remain zero.
+            uint64_t runtime_ns = __atomic_load_n(&child->cpu_runtime_ns, __ATOMIC_ACQUIRE);
+            child_usage.ru_utime.tv_sec = (long)(runtime_ns / 1000000000ULL);
+            child_usage.ru_utime.tv_usec = (long)((runtime_ns % 1000000000ULL) / 1000ULL);
+        }
+        else if (!(options & LINUX_WNOHANG))
+        {
             if (signals_pending_quick(get_current_task())) return SYSCALL_FAULT_(EINTR);
-            // No child or IPC pointer is retained here. Polling with a runnable
-            // parent consumes a single CPU while its child is loading Node/V8.
-            // Sleep outside all lifetime locks and recheck the claimed-child
-            // protocol after the bounded deadline, including exit-before-sleep.
             scheduler_sleep_ns(1000000ULL);
             continue;
         }
 
-        int exit_code = (int)message->data[0] | ((int)message->data[1] << 8) | ((int)message->data[2] << 16) |
-                        ((int)message->data[3] << 24);
-        int child_pid = message->pid;
-        if (trace)
+        // User copies may fault or wait, so perform them outside spin locks.
+        // Preserve the child on failure, including a failure of the second copy.
+        bool copied = !usage || copy_to_user_pagedir(parent->pagedir, usage, &child_usage, sizeof(child_usage));
+        if (copied && info) copied = copy_to_user_pagedir(parent->pagedir, info, &result, sizeof(result));
+        if (!copied)
         {
-            write_serial_fmt("[DEBUG-xbps-wait] got-msg parent=%s wait_pid=%ld child_pid=%d exit=%d\n",
-                             parent->name,
-                             pid,
-                             child_pid,
-                             exit_code);
+            if (child) wait_release_child(parent, child);
+            return SYSCALL_FAULT_(EFAULT);
         }
-        free(message);
-
-        pcb_t child = wait4_find_zombie_child(parent, child_pid);
-        if (child == NULL)
+        if (child)
         {
-            if (!wait4_has_child(parent, pid)) return SYSCALL_FAULT_(ECHILD);
-            continue;
+            if (options & LINUX_WNOWAIT) wait_release_child(parent, child);
+            else
+            {
+                wait4_discard_exit_message(parent, (int)child->pid);
+                process_complete_wait(child);
+            }
         }
-
-        return wait4_reap_child(parent, child, status);
+        return 0;
     }
 }
 
@@ -1502,7 +1955,8 @@ sys_(getpid)
     if (unlikely(arg0 == UINT64_MAX || arg1 == UINT64_MAX || arg2 == UINT64_MAX || arg3 == UINT64_MAX ||
                  arg4 == UINT64_MAX))
         return 1;
-    return get_current_task()->parent_group->pid;
+    pcb_t process = get_current_task()->parent_group;
+    return linux_process_pid(process, linux_process_scope(process));
 }
 
 sys_(socket, int domain, int type, int protocol)
@@ -1549,10 +2003,11 @@ sys_(socketpair, int domain, int type, int protocol, int *sv)
 sys_(connect, int fd, const struct sockaddr *addr, socklen_t addrlen)
 {
     if (addr == NULL) return SYSCALL_FAULT_(EINVAL);
-    if (addrlen < sizeof(struct sockaddr) || addrlen > sizeof(struct sockaddr_in6)) return SYSCALL_FAULT_(EINVAL);
-    struct sockaddr_in6 kaddr;
+    if (addrlen < sizeof(sa_family_t) || addrlen > sizeof(struct sockaddr_storage)) return SYSCALL_FAULT_(EINVAL);
+    struct sockaddr_storage kaddr;
     memset(&kaddr, 0, sizeof(kaddr));
     if (!copy_from_user_pagedir(current_user_pagedir(), &kaddr, addr, addrlen)) return SYSCALL_FAULT_(EFAULT);
+    if (!socket_address_length_valid((const struct sockaddr *)&kaddr, addrlen)) return SYSCALL_FAULT_(EINVAL);
     int ret = socket_connect(fd, (const struct sockaddr *)&kaddr, addrlen);
     if (ret < 0) return SYSCALL_FAULT_(-ret);
     return ret;
@@ -1560,17 +2015,19 @@ sys_(connect, int fd, const struct sockaddr *addr, socklen_t addrlen)
 
 sys_(accept, int fd, struct sockaddr *addr, socklen_t *addrlen)
 {
-    socklen_t kaddrlen = sizeof(struct sockaddr_in6);
+    socklen_t kaddrlen = sizeof(struct sockaddr_storage);
     if (addrlen != NULL && !copy_from_user_pagedir(current_user_pagedir(), &kaddrlen, addrlen, sizeof(kaddrlen)))
         return SYSCALL_FAULT_(EFAULT);
     if (addr != NULL && addrlen == NULL) return SYSCALL_FAULT_(EINVAL);
-    if (kaddrlen > sizeof(struct sockaddr_in6)) kaddrlen = sizeof(struct sockaddr_in6);
+    if (kaddrlen > sizeof(struct sockaddr_storage)) kaddrlen = sizeof(struct sockaddr_storage);
+    socklen_t capacity = kaddrlen;
 
-    struct sockaddr_in6 kaddr;
+    struct sockaddr_storage kaddr;
     memset(&kaddr, 0, sizeof(kaddr));
     int ret = socket_accept(fd, addr ? (struct sockaddr *)&kaddr : NULL, addr ? &kaddrlen : NULL);
     if (ret < 0) return SYSCALL_FAULT_(-ret);
-    if (addr != NULL && !copy_to_user_pagedir(current_user_pagedir(), addr, &kaddr, kaddrlen))
+    if (addr != NULL && !copy_to_user_pagedir(current_user_pagedir(), addr, &kaddr,
+                                           MIN(capacity, MIN(kaddrlen, socklen_t(sizeof(kaddr))))))
         return SYSCALL_FAULT_(EFAULT);
     if (addrlen != NULL && !copy_to_user_pagedir(current_user_pagedir(), addrlen, &kaddrlen, sizeof(kaddrlen)))
         return SYSCALL_FAULT_(EFAULT);
@@ -1580,13 +2037,13 @@ sys_(accept, int fd, struct sockaddr *addr, socklen_t *addrlen)
 sys_(accept4, int fd, struct sockaddr *addr, socklen_t *addrlen, int flags)
 {
     if (flags & ~(SOCK_NONBLOCK | SOCK_CLOEXEC)) return SYSCALL_FAULT_(EINVAL);
-    socklen_t length = sizeof(struct sockaddr_in6);
+    socklen_t length = sizeof(struct sockaddr_storage);
     if (addr && !addrlen) return SYSCALL_FAULT_(EFAULT);
     if (addrlen && !copy_from_user_pagedir(current_user_pagedir(), &length, addrlen, sizeof(length)))
         return SYSCALL_FAULT_(EFAULT);
-    if (length > sizeof(struct sockaddr_in6)) length = sizeof(struct sockaddr_in6);
+    if (length > sizeof(struct sockaddr_storage)) length = sizeof(struct sockaddr_storage);
     size_t capacity = length;
-    struct sockaddr_in6 address = {};
+    struct sockaddr_storage address = {};
     int result = socket_accept4(fd, addr ? (struct sockaddr *)&address : NULL, addr ? &length : NULL, flags);
     if (result < 0) return SYSCALL_FAULT_(-result);
     if (addr)
@@ -1608,7 +2065,52 @@ sys_(accept4, int fd, struct sockaddr *addr, socklen_t *addrlen, int flags)
 static bool scheduler_query_is_current(int pid)
 {
     tcb_t task = get_current_task();
-    return task && (pid == 0 || pid == (int)task->tid || pid == (int)task->parent_group->pid);
+    auto *process = task ? task->parent_group : nullptr;
+    auto *scope = linux_process_scope(process);
+    return process && (pid == 0 || pid == linux_thread_tid(task, scope) || pid == linux_process_pid(process, scope));
+}
+
+static constexpr int LINUX_PRIO_PROCESS = 0;
+static constexpr int LINUX_PRIO_PGRP    = 1;
+static constexpr int LINUX_PRIO_USER    = 2;
+
+static bool linux_priority_process_matches_locked(pcb_t process, pcb_t caller,
+                                                  const LinuxPidNamespace *observer, int which, int who)
+{
+    if (process == NULL || process->status == DEATH || process->status == OUT || process->status == ZOMBIE)
+        return false;
+
+    switch (which)
+    {
+    case LINUX_PRIO_PROCESS:
+        return who == 0 ? process == caller : linux_process_pid(process, observer) == who;
+    case LINUX_PRIO_PGRP:
+    {
+        int32_t group = who == 0 ? linux_process_group(caller, observer) : who;
+        return group > 0 && linux_process_group(process, observer) == group;
+    }
+    case LINUX_PRIO_USER:
+    {
+        uint32_t uid = who == 0 ? current_uid() : static_cast<uint32_t>(who);
+        return user_uid(&process->permission_user) == uid;
+    }
+    default: return false;
+    }
+}
+
+static bool linux_priority_has_visible_target_locked(pcb_t caller, const LinuxPidNamespace *observer,
+                                                     int which, int who)
+{
+    if (which == LINUX_PRIO_PROCESS && who == 0)
+        return caller != NULL && caller->status != DEATH && caller->status != OUT && caller->status != ZOMBIE;
+
+    if (pcb_group_queue == NULL) return false;
+    queue_foreach(pcb_group_queue, node)
+    {
+        auto *process = static_cast<pcb_t>(node->data);
+        if (linux_priority_process_matches_locked(process, caller, observer, which, who)) return true;
+    }
+    return false;
 }
 
 sys_(sched_getparam, int pid, int *priority)
@@ -1627,6 +2129,46 @@ sys_(sched_getscheduler, int pid)
     return scheduler_query_is_current(pid) ? 0 : SYSCALL_FAULT_(ESRCH); // SCHED_OTHER.
 }
 
+sys_(getpriority, int which, int who)
+{
+    if (which < LINUX_PRIO_PROCESS || which > LINUX_PRIO_USER || who < 0) return SYSCALL_FAULT_(EINVAL);
+
+    tcb_t task = get_current_task();
+    pcb_t caller = task != NULL ? task->parent_group : NULL;
+    if (caller == NULL || pcb_group_queue == NULL) return SYSCALL_FAULT_(ESRCH);
+    const auto *observer = linux_process_scope(caller);
+
+    spin_lock(&pcb_group_queue->lock);
+    bool found = linux_priority_has_visible_target_locked(caller, observer, which, who);
+    spin_unlock(&pcb_group_queue->lock);
+    if (!found) return SYSCALL_FAULT_(ESRCH);
+
+    // XJ380 does not yet store a Linux nice value in the PCB. Keep the ABI
+    // stable with the default nice value (0), encoded as 20 by getpriority.
+    return 20;
+}
+
+sys_(setpriority, int which, int who, int nice_value)
+{
+    if (which < LINUX_PRIO_PROCESS || which > LINUX_PRIO_USER || who < 0 || nice_value < -20 || nice_value > 19)
+        return SYSCALL_FAULT_(EINVAL);
+
+    tcb_t task = get_current_task();
+    pcb_t caller = task != NULL ? task->parent_group : NULL;
+    if (caller == NULL || pcb_group_queue == NULL) return SYSCALL_FAULT_(ESRCH);
+    const auto *observer = linux_process_scope(caller);
+
+    spin_lock(&pcb_group_queue->lock);
+    bool found = linux_priority_has_visible_target_locked(caller, observer, which, who);
+    spin_unlock(&pcb_group_queue->lock);
+    if (!found) return SYSCALL_FAULT_(ESRCH);
+
+    // Accept the Linux ABI request while retaining the existing scheduler
+    // policy. A future PCB nice field can replace this compatibility no-op.
+    (void)nice_value;
+    return 0;
+}
+
 
 sys_(stat, char *fn, struct stat *buf)
 {
@@ -1636,13 +2178,9 @@ sys_(stat, char *fn, struct stat *buf)
     int ret = copy_string_from_user(&user_path, fn, USER_PATH_MAX);
     if (ret < 0) return SYSCALL_FAULT_((int)-ret);
 
-    char *path = vfs_cwd_path_build(user_path);
-    free(user_path);
-    if (path == NULL) return SYSCALL_FAULT_(ENOMEM);
-
     struct stat kstat;
-    uint64_t stat_ret = stat_kernel_path(path, &kstat);
-    free(path);
+    uint64_t stat_ret = *user_path ? stat_path_at(AT_FDCWD, user_path, true, &kstat) : SYSCALL_FAULT_(ENOENT);
+    free(user_path);
     if ((int64_t)stat_ret < 0) return stat_ret;
     return copy_stat_to_user(buf, &kstat);
 }
@@ -1673,23 +2211,151 @@ sys_(arch_prctl, uint64_t code, uint64_t addr)
 
 #define PR_SET_NAME 15
 #define PR_GET_NAME 16
+#define PR_GET_SECCOMP 21
+#define PR_SET_SECCOMP 22
+#define PR_SET_NO_NEW_PRIVS 38
+#define PR_GET_NO_NEW_PRIVS 39
+
+#define SECCOMP_SET_MODE_STRICT 0
+#define SECCOMP_SET_MODE_FILTER 1
+#define SECCOMP_GET_ACTION_AVAIL 2
+#define SECCOMP_FILTER_FLAG_TSYNC 1
+
+static uint64_t linux_seccomp_install(tcb_t task, uint64_t program_address, bool synchronize)
+{
+    if (task == NULL || task->parent_group == NULL) return SYSCALL_FAULT_(ESRCH);
+    if (program_address == 0) return SYSCALL_FAULT_(EFAULT);
+
+    linux_sock_fprog program = {};
+    page_directory_t *pagedir = current_user_pagedir();
+    if (pagedir == NULL || !copy_from_user_pagedir(pagedir, &program,
+                                                    reinterpret_cast<const void *>(program_address),
+                                                    sizeof(program)))
+    {
+        return SYSCALL_FAULT_(EFAULT);
+    }
+    if (program.len == 0 || program.len > 4096) return SYSCALL_FAULT_(EINVAL);
+    // Feature probes pass an unreadable descriptor before setting NNP. Read
+    // and validate the header first; only authorized callers can load BPF.
+    if (!__atomic_load_n(&task->linux_no_new_privs, __ATOMIC_ACQUIRE)) return SYSCALL_FAULT_(EACCES);
+    if (program.filter == NULL) return SYSCALL_FAULT_(EINVAL);
+
+    size_t bytes = size_t(program.len) * sizeof(linux_sock_filter);
+    auto *instructions = static_cast<linux_sock_filter *>(malloc(bytes));
+    if (instructions == NULL) return SYSCALL_FAULT_(ENOMEM);
+    if (!copy_from_user_pagedir(pagedir, instructions, program.filter, bytes))
+    {
+        free(instructions);
+        return SYSCALL_FAULT_(EFAULT);
+    }
+
+    int error = 0;
+    linux_seccomp_filter *filter = seccomp_filter_create(instructions, program.len, task->linux_seccomp, &error);
+    free(instructions);
+    if (filter == NULL) return static_cast<uint64_t>(error);
+
+    linux_seccomp_filter *previous = task->linux_seccomp;
+    if (synchronize)
+    {
+        pcb_t process = task->parent_group;
+        lock_queue *threads = process ? process->thread_queue : NULL;
+        if (threads == NULL)
+        {
+            seccomp_filter_unref(filter);
+            return SYSCALL_FAULT_(EOPNOTSUPP);
+        }
+
+        bool found = false, has_sibling = false;
+        spin_lock(&threads->lock);
+        queue_foreach(threads, node)
+        {
+            tcb_t thread = static_cast<tcb_t>(node->data);
+            if (thread == NULL) continue;
+            TaskStatus status = __atomic_load_n(&thread->status, __ATOMIC_ACQUIRE);
+            if (status == DEATH || status == OUT) continue;
+            if (thread == task) found = true;
+            else has_sibling = true;
+        }
+        if (found && !has_sibling)
+        {
+            task->linux_seccomp = filter;
+            __atomic_add_fetch(&task->linux_seccomp_filters, size_t(1), __ATOMIC_RELEASE);
+        }
+        spin_unlock(&threads->lock);
+        if (!found || has_sibling)
+        {
+            seccomp_filter_unref(filter);
+            return SYSCALL_FAULT_(EOPNOTSUPP);
+        }
+    }
+    else
+    {
+        task->linux_seccomp = filter;
+        __atomic_add_fetch(&task->linux_seccomp_filters, size_t(1), __ATOMIC_RELEASE);
+    }
+    seccomp_filter_unref(previous);
+    return 0;
+}
+
+sys_(seccomp, uint32_t operation, uint32_t flags, uint64_t arguments)
+{
+    tcb_t task = get_current_task();
+    if (operation == SECCOMP_SET_MODE_FILTER)
+    {
+        if (flags & ~SECCOMP_FILTER_FLAG_TSYNC) return SYSCALL_FAULT_(EOPNOTSUPP);
+        return linux_seccomp_install(task, arguments, (flags & SECCOMP_FILTER_FLAG_TSYNC) != 0);
+    }
+    if (operation == SECCOMP_GET_ACTION_AVAIL)
+    {
+        if (flags != 0) return SYSCALL_FAULT_(EINVAL);
+        uint32_t action = 0;
+        if (arguments == 0 ||
+            !copy_from_user_pagedir(current_user_pagedir(), &action,
+                                    reinterpret_cast<const void *>(arguments), sizeof(action)))
+            return SYSCALL_FAULT_(EFAULT);
+        return seccomp_action_available(action) ? 0 : SYSCALL_FAULT_(EOPNOTSUPP);
+    }
+    if (operation == SECCOMP_SET_MODE_STRICT) return SYSCALL_FAULT_(EOPNOTSUPP);
+    return SYSCALL_FAULT_(EINVAL);
+}
 
 sys_(prctl, int option, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
 {
-    (void)a3; (void)a4; (void)a5;
+    (void)a4; (void)a5;
     tcb_t task = get_current_task();
     switch (option) {
+    case PR_SET_NO_NEW_PRIVS:
+        if (task == NULL) return SYSCALL_FAULT_(ESRCH);
+        if (a2 != 1) return SYSCALL_FAULT_(EINVAL);
+        __atomic_store_n(&task->linux_no_new_privs, true, __ATOMIC_RELEASE);
+        return 0;
+    case PR_GET_NO_NEW_PRIVS:
+        if (task == NULL) return SYSCALL_FAULT_(ESRCH);
+        return __atomic_load_n(&task->linux_no_new_privs, __ATOMIC_ACQUIRE) ? 1 : 0;
+    case PR_GET_SECCOMP:
+        if (task == NULL) return SYSCALL_FAULT_(ESRCH);
+        return task->linux_seccomp != NULL ? 2 : 0;
+    case PR_SET_SECCOMP:
+        if (a2 == 1) return SYSCALL_FAULT_(EOPNOTSUPP);
+        if (a2 != 2) return SYSCALL_FAULT_(EINVAL);
+        return linux_seccomp_install(task, a3, false);
     case PR_SET_NAME:
         if (task == NULL) return SYSCALL_FAULT_(ESRCH);
         if (a2 == 0) return SYSCALL_FAULT_(EFAULT);
         {
             page_directory_t *pagedir = current_user_pagedir();
-            char name[32];
-            if (!copy_from_user_pagedir(pagedir, name, (void *)a2, sizeof(name) - 1))
-                return SYSCALL_FAULT_(EFAULT);
-            name[sizeof(name) - 1] = '\0';
+            char name[32] = {};
+            size_t limit = task->parent_group != NULL && task->parent_group->linux_abi ? 15 : sizeof(name) - 1;
+            size_t length = 0;
+            for (; length < limit; ++length)
+            {
+                if (!copy_from_user_pagedir(pagedir, name + length, (const char *)a2 + length, 1))
+                    return SYSCALL_FAULT_(EFAULT);
+                if (name[length] == '\0') break;
+            }
+            name[limit] = '\0';
             strncpy(task->name, name, sizeof(task->name) - 1);
-            if (task->parent_group != NULL)
+            if (task->parent_group != NULL && !task->parent_group->linux_abi)
                 strncpy(task->parent_group->name, name, sizeof(task->parent_group->name) - 1);
         }
         return 0;
@@ -1698,12 +2364,13 @@ sys_(prctl, int option, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
         if (a2 == 0) return SYSCALL_FAULT_(EFAULT);
         {
             page_directory_t *pagedir = current_user_pagedir();
-            if (!copy_to_user_pagedir(pagedir, (void *)a2, task->name, sizeof(task->name)))
+            size_t length = task->parent_group != NULL && task->parent_group->linux_abi ? 16 : sizeof(task->name);
+            if (!copy_to_user_pagedir(pagedir, (void *)a2, task->name, length))
                 return SYSCALL_FAULT_(EFAULT);
         }
         return 0;
     default:
-        return 0;
+        return SYSCALL_FAULT_(EINVAL);
     }
 }
 
@@ -1820,14 +2487,32 @@ sys_(ioctl, int fd, int options, void *arg2)
     fd_file_handle *handle = descriptor_pin.get();
     if (handle == NULL) return SYSCALL_FAULT_(EBADF);
 
+    // The terminal stores a global foreground group. Space-local group
+    // numbers must not be interpreted as global selectors on its behalf.
+    if (linux_process_scope(process) && (options == TIOCGPGRP || options == TIOCSPGRP || options == TIOCGSID))
+        return SYSCALL_FAULT_(EOPNOTSUPP);
+    if (socket_check_scope(handle->node) < 0) return SYSCALL_FAULT_(EACCES);
+
+    if (gfx_render_is_file(handle->node)) return gfx_render_ioctl(handle->node, uint32_t(options), arg2);
+
     size_t arg_size = ioctl_arg_size(options);
+    size_t user_arg_size = arg_size;
+    if (process != NULL && process->linux_abi &&
+        (options == TCGETS || options == TCSETS || options == TCSETSW || options == TCSETSF))
+    {
+        // Linux x86-64 TCGETS/TCSETS carry 19 control bytes (36 bytes total).
+        // Keep the native kernel buffer and ABI; never copy its extra bytes to
+        // a Linux caller, or read beyond a Linux caller's input structure.
+        static_assert(__builtin_offsetof(struct termios, c_cc) == 17 && NCCS >= 19, "termios prefix ABI");
+        user_arg_size = 36;
+    }
     void *karg = arg2;
     if (arg_size > 0)
     {
         if (arg2 == NULL) return SYSCALL_FAULT_(EFAULT);
         karg = calloc(1, arg_size);
         if (karg == NULL) return SYSCALL_FAULT_(ENOMEM);
-        if (ioctl_reads_user(options) && !copy_from_user_pagedir(current_user_pagedir(), karg, arg2, arg_size))
+        if (ioctl_reads_user(options) && !copy_from_user_pagedir(current_user_pagedir(), karg, arg2, user_arg_size))
         {
             free(karg);
             return SYSCALL_FAULT_(EFAULT);
@@ -1838,7 +2523,9 @@ sys_(ioctl, int fd, int options, void *arg2)
         karg = NULL;
     }
 
-    if ((handle->node->type & file_socket) && options == FIONBIO)
+    // libuv opens child stdout/stderr pipes with FIONBIO, just as it does
+    // sockets. O_NONBLOCK belongs to the pinned open-file description.
+    if (options == FIONBIO)
     {
         int nonblock = 0;
         if (karg == NULL)
@@ -1852,12 +2539,13 @@ sys_(ioctl, int fd, int options, void *arg2)
             if (arg_size > 0) free(karg);
             return SYSCALL_FAULT_(-flag_error);
         }
-        if (nonblock) {
-            handle->node->flags |= O_NONBLOCK;
-        } else {
-            handle->node->flags &= ~O_NONBLOCK;
+        int ret = 0;
+        if (handle->node->type & file_socket)
+        {
+            if (nonblock) handle->node->flags |= O_NONBLOCK;
+            else handle->node->flags &= ~O_NONBLOCK;
+            ret = socket_apply_flags(handle->node, handle->node->flags);
         }
-        int ret = socket_apply_flags(handle->node, handle->node->flags);
         if (arg_size > 0) free(karg);
         if (trace_xbps_task())
         {
@@ -1872,7 +2560,7 @@ sys_(ioctl, int fd, int options, void *arg2)
 
     int ret = vfs_ioctl(handle->node, options, karg);
     if (ret == EOK && arg_size > 0 && ioctl_writes_user(options) &&
-        !copy_to_user_pagedir(current_user_pagedir(), arg2, karg, arg_size))
+        !copy_to_user_pagedir(current_user_pagedir(), arg2, karg, user_arg_size))
     {
         free(karg);
         return SYSCALL_FAULT_(EFAULT);
@@ -1905,6 +2593,13 @@ sys_(writev, int fd, struct iovec *iov, int iovcnt)
     if (operation_error) return SYSCALL_FAULT_(-operation_error);
     fd_file_handle *handle = operation.get();
     if (handle == NULL) return SYSCALL_FAULT_(EBADF);
+    if (socket_unix_seqpacket(handle))
+    {
+        msghdr message = {};
+        message.msg_iov = iov;
+        message.msg_iovlen = size_t(iovcnt);
+        return uint64_t(unix_message_send_user(handle, message, 0));
+    }
     if (handle->node->type & file_socket)
     {
         size_t total = 0;
@@ -1956,6 +2651,13 @@ sys_(readv, int fd, struct iovec *iov, int iovcnt0)
     if (operation_error) return SYSCALL_FAULT_(-operation_error);
     fd_file_handle *handle = operation.get();
     if (handle == NULL) return SYSCALL_FAULT_(EBADF);
+    if (socket_unix_seqpacket(handle))
+    {
+        msghdr message = {};
+        message.msg_iov = iov;
+        message.msg_iovlen = iovcnt;
+        return uint64_t(unix_message_receive_user(handle, message, NULL, 0));
+    }
 
     size_t iov_bytes = 0;
     if (!checked_mul_size(iovcnt, sizeof(struct iovec), &iov_bytes)) return SYSCALL_FAULT_(EFAULT);
@@ -1988,15 +2690,13 @@ sys_(readv, int fd, struct iovec *iov, int iovcnt0)
     free(kiov);
     return total;
 }
-static bool mapped_page_intersects(page_directory_t *pagedir, uint64_t start, uint64_t length)
+static bool mapped_page_intersects(page_directory_t *pagedir, uint64_t start, uint64_t length,
+                                   uint64_t *occupied = NULL)
 {
     if (pagedir == NULL || length == 0) return true;
-
-    for (uint64_t offset = 0; offset < length; offset += PAGE_SIZE)
-    {
-        if (translate_address(pagedir, start + offset) != 0) return true;
-    }
-    return false;
+    if (length > uint64_t(-1) - start) return true;
+    uint64_t mapped = 0;
+    return page_table_next_mapped(pagedir, start, start + length, occupied ? occupied : &mapped);
 }
 
 static bool map_zero_user_range(page_directory_t *pagedir, uint64_t start, uint64_t length, uint64_t flags)
@@ -2015,18 +2715,18 @@ static bool map_zero_user_range(page_directory_t *pagedir, uint64_t start, uint6
     return true;
 }
 
-static bool user_range_available(pcb_t process, uint64_t start, uint64_t length)
+static bool user_range_available(pcb_t process, uint64_t start, uint64_t length, uint64_t *occupied = NULL)
 {
     if (process == NULL || process->pagedir == NULL) return false;
     if (check_user_overflow(start, length)) return false;
     if (vma_find_intersection(&process->vma_manager, start, start + length)) return false;
-    if (mapped_page_intersects(process->pagedir, start, length)) return false;
+    if (mapped_page_intersects(process->pagedir, start, length, occupied)) return false;
     return true;
 }
 
 static uint64_t find_user_mmap_range(pcb_t process, uint64_t hint, uint64_t length)
 {
-    if (process == NULL || length == 0) return 0;
+    if (process == NULL || process->pagedir == NULL || length == 0) return 0;
 
     uint64_t start_addr = hint >= PAGE_SIZE ? (hint & PAGE_MASK) : USER_MMAP_START;
     if (start_addr >= USER_BRK_START || length > USER_BRK_START - start_addr) return 0;
@@ -2042,9 +2742,13 @@ static uint64_t find_user_mmap_range(pcb_t process, uint64_t hint, uint64_t leng
             if (!align_up_u64(overlap->vm_end, PAGE_SIZE, &start_addr)) return 0;
             continue;
         }
-        if (user_range_available(process, start_addr, length)) return start_addr;
-        if (start_addr > limit - PAGE_SIZE) return 0;
-        start_addr += PAGE_SIZE;
+        uint64_t occupied = 0;
+        if (user_range_available(process, start_addr, length, &occupied)) return start_addr;
+        // Some native/loader pages have no VMA. Every candidate up to this
+        // conflicting page still overlaps it; retry after the page rather
+        // than scanning each preceding 4 KiB candidate of a TB-sized request.
+        if (occupied < start_addr || occupied > uint64_t(-1) - PAGE_SIZE) return 0;
+        start_addr = occupied + PAGE_SIZE;
     }
 
     return 0;
@@ -2194,8 +2898,63 @@ static bool heap_insert_range(pcb_t process, uint64_t start, uint64_t end)
     return true;
 }
 
+static uint64_t linux_data_bytes_in_range(pcb_t process, uint64_t start, uint64_t end)
+{
+    if (process == NULL || end <= start) return 0;
+
+    uint64_t total = 0;
+    for (vma_t *vma = process->vma_manager.vma_list; vma != NULL; vma = vma->vm_next)
+    {
+        if (!(vma->vm_flags & VMA_WRITE) || (vma->vm_flags & (VMA_SHARED | VMA_FILE_SHARED))) continue;
+        uint64_t overlap_start = vma->vm_start > start ? vma->vm_start : start;
+        uint64_t overlap_end = vma->vm_end < end ? vma->vm_end : end;
+        if (overlap_end <= overlap_start) continue;
+        uint64_t bytes = overlap_end - overlap_start;
+        if (bytes > UINT64_MAX - total) return UINT64_MAX;
+        total += bytes;
+    }
+    return total;
+}
+
+static bool linux_data_limit_allows(pcb_t process, uint64_t addition, uint64_t removal)
+{
+    if (process == NULL || !process->linux_rlimit_data_initialized ||
+        process->linux_rlimit_data_current == UINT64_MAX) return true;
+    if (addition <= removal) return true;
+
+    uint64_t used = linux_data_bytes_in_range(process, 0, UINT64_MAX);
+    if (removal > used) return false;
+    uint64_t retained = used - removal;
+    if (retained > process->linux_rlimit_data_current) return false;
+    return addition - removal <= process->linux_rlimit_data_current - retained;
+}
+
+static struct rlimit linux_data_limit_current(pcb_t process)
+{
+    if (process == NULL || !process->linux_rlimit_data_initialized)
+        return {UINT64_MAX, UINT64_MAX};
+    return {process->linux_rlimit_data_current, process->linux_rlimit_data_max};
+}
+
+static void linux_mprotect_diagnostic(pcb_t process, const char *reason, uint64_t start, uint64_t end,
+                                      uint64_t cursor, uint64_t previous_end, uint64_t next_start,
+                                      uint64_t data_addition, uint64_t data_used)
+{
+    if (process == NULL || !process->linux_abi) return;
+    uint64_t data_limit = process->linux_rlimit_data_initialized ? process->linux_rlimit_data_current : UINT64_MAX;
+    write_serial_fmt("[linux-mprotect] pid=%d reason=%s range=[0x%llx,0x%llx) cursor=0x%llx "
+                     "previous_end=0x%llx next_start=0x%llx data_addition=0x%llx data_used=0x%llx "
+                     "data_limit=0x%llx\n",
+                     process->pid, reason, (unsigned long long)start, (unsigned long long)end,
+                     (unsigned long long)cursor, (unsigned long long)previous_end,
+                     (unsigned long long)next_start, (unsigned long long)data_addition,
+                     (unsigned long long)data_used,
+                     (unsigned long long)data_limit);
+}
+
 uint64_t sys_brk(uint64_t brk) {
     pcb_t process = get_current_task()->parent_group;
+    MmOperationScope operation;
 
     // Linux 语义里 brk(0) 用来查询当前 program break，不能返回堆起点。
     if (!brk) {
@@ -2218,16 +2977,14 @@ uint64_t sys_brk(uint64_t brk) {
         return process->brk_current;
     if (brk > process->brk_start && !align_up_u64(brk, PAGE_SIZE, &new_map_end)) return process->brk_current;
 
-    mm_op_lock_acquire();
-
     if (new_map_end > old_map_end) {
         if (!heap_growth_range_available(process, old_map_end, new_map_end)) {
-            mm_op_lock_release();
             return process->brk_current;
         }
+        if (!linux_data_limit_allows(process, new_map_end - old_map_end, 0))
+            return process->brk_current;
 
         if (!heap_insert_range(process, old_map_end, new_map_end)) {
-            mm_op_lock_release();
             return process->brk_current;
         }
 
@@ -2235,7 +2992,6 @@ uint64_t sys_brk(uint64_t brk) {
                             PTE_USER | PTE_PRESENT | PTE_WRITEABLE | PTE_NO_EXECUTE, 0))
         {
             vma_unmap_range(&process->vma_manager, old_map_end, new_map_end);
-            mm_op_lock_release();
             return process->brk_current;
         }
     }
@@ -2246,8 +3002,6 @@ uint64_t sys_brk(uint64_t brk) {
     }
 
     process->brk_current = brk;
-
-    mm_op_lock_release();
 
     return process->brk_current;
 }
@@ -2289,6 +3043,14 @@ sys_(mmap, uint64_t addr, size_t length, uint64_t prot, uint64_t flags, int fd,
         file_handle = mapping_descriptor.get();
         if (file_handle == NULL || file_handle->node == NULL) return SYSCALL_FAULT_(EBADF);
         if (file_handle->node->type == file_dir) return SYSCALL_FAULT_(EACCES);
+        if (memfile_is_node(file_handle->node) || tmpfs_is_memory_file(file_handle->node) ||
+            (file_handle->node->type & ~(file_delete | file_unlinked)) == file_none)
+        {
+            if (file_handle->flags & O_PATH) return SYSCALL_FAULT_(EBADF);
+            if ((file_handle->flags & O_ACCMODE) == O_WRONLY ||
+                ((flags & MAP_SHARED) && (prot & PROT_WRITE) &&
+                 (file_handle->flags & O_ACCMODE) != O_RDWR)) return SYSCALL_FAULT_(EACCES);
+        }
     }
 
     mm_op_lock_acquire();
@@ -2309,6 +3071,15 @@ sys_(mmap, uint64_t addr, size_t length, uint64_t prot, uint64_t flags, int fd,
         end_addr = start_addr + aligned_len;
     }
 
+    uint64_t data_addition = (prot & PROT_WRITE) && !(flags & MAP_SHARED) ? aligned_len : 0;
+    uint64_t data_removal = (flags & MAP_FIXED) ?
+        linux_data_bytes_in_range(process, start_addr, end_addr) : 0;
+    if (!linux_data_limit_allows(process, data_addition, data_removal))
+    {
+        mm_op_lock_release();
+        return SYSCALL_FAULT_(ENOMEM);
+    }
+
     vma_t *vma = vma_alloc();
     if (!vma) {
         mm_op_lock_release();
@@ -2323,6 +3094,16 @@ sys_(mmap, uint64_t addr, size_t length, uint64_t prot, uint64_t flags, int fd,
     if (prot & PROT_WRITE) vma->vm_flags |= VMA_WRITE;
     if (prot & PROT_EXEC) vma->vm_flags |= VMA_EXEC;
     if (flags & MAP_SHARED) vma->vm_flags |= VMA_SHARED;
+    if (file_handle && (memfile_is_node(file_handle->node) || tmpfs_is_memory_file(file_handle->node) ||
+                        gfx_render_is_file(file_handle->node)))
+        vma->vm_flags |= VMA_MEMFILE;
+    else if (file_handle && (file_handle->node->type & ~(file_delete | file_unlinked)) == file_none &&
+             (flags & MAP_SHARED))
+    {
+        vma->vm_flags |= VMA_FILE_SHARED;
+        if ((file_handle->flags & O_ACCMODE) == O_RDWR && !vfs_is_readonly(file_handle->node))
+            vma->vm_flags |= VMA_FILE_MAYWRITE;
+    }
 
     if (flags & MAP_ANONYMOUS) {
         vma->vm_type   = VMA_TYPE_ANON;
@@ -2332,6 +3113,17 @@ sys_(mmap, uint64_t addr, size_t length, uint64_t prot, uint64_t flags, int fd,
         vma->vm_type   = VMA_TYPE_FILE;
         vma->vm_fd     = fd;
         vma->vm_offset = (int64_t)offset;
+    }
+    // Even eager private copies must retain the inode while mapped. glibc
+    // identifies already loaded DSOs by device/inode after closing their FD;
+    // reusing an unlinked JNA inode can otherwise alias a later jemalloc load.
+    if (file_handle && !(vma->vm_flags & VMA_MEMFILE) &&
+        (file_handle->node->type & ~(file_delete | file_unlinked)) == file_none &&
+        !vma_pin_file(vma, file_handle->node))
+    {
+        vma_free(vma);
+        mm_op_lock_release();
+        return SYSCALL_FAULT_(ENOMEM);
     }
 
     if (flags & MAP_FIXED) {
@@ -2382,7 +3174,6 @@ sys_(mmap, uint64_t addr, size_t length, uint64_t prot, uint64_t flags, int fd,
 
 sys_(madvise, uint64_t addr, size_t length, int advice)//掩饰一下啦
 {
-    (void)advice;
     if (length == 0) return 0;
     if ((addr & (PAGE_SIZE - 1)) != 0) return SYSCALL_FAULT_(EINVAL);
 
@@ -2390,11 +3181,179 @@ sys_(madvise, uint64_t addr, size_t length, int advice)//掩饰一下啦
     if (!align_up_u64(length, PAGE_SIZE, &aligned_len)) return SYSCALL_FAULT_(EINVAL);
     if (check_user_overflow(addr, aligned_len)) return SYSCALL_FAULT_(EINVAL);
 
+    constexpr int MADV_DONTNEED = 4;
+    if (advice != MADV_DONTNEED) return 0;
+
+    tcb_t task = get_current_task();
+    pcb_t process = task != NULL ? task->parent_group : NULL;
+    if (process == NULL || process->pagedir == NULL) return SYSCALL_FAULT_(EINVAL);
+
+    uint64_t end = addr + aligned_len;
+    vma_manager_t *mgr = &process->vma_manager;
+
+    mm_op_lock_acquire();
+
+    // Validate the whole request before changing page tables. File, shared,
+    // and shared-memory mappings need their own backing-store semantics.
+    uint64_t cursor = addr;
+    while (cursor < end)
+    {
+        vma_t *vma = vma_find(mgr, cursor);
+        if (vma == NULL)
+        {
+            mm_op_lock_release();
+            return SYSCALL_FAULT_(ENOMEM);
+        }
+        if (vma->vm_type != VMA_TYPE_ANON || !(vma->vm_flags & VMA_ANON) ||
+            (vma->vm_flags & VMA_SHARED))
+        {
+            mm_op_lock_release();
+            return SYSCALL_FAULT_(EINVAL);
+        }
+
+        uint64_t next = MIN((uint64_t)vma->vm_end, end);
+        if (next <= cursor)
+        {
+            mm_op_lock_release();
+            return SYSCALL_FAULT_(EINVAL);
+        }
+        cursor = next;
+    }
+
+    // unmap_page_range owns and frees only PTE_FRAME_ALLOCATED frames. Refuse
+    // unusual shared/huge entries instead of clearing someone else's mapping.
+    uint64_t page = addr;
+    while (page_table_next_mapped(process->pagedir, page, end, &page))
+    {
+        uint64_t page_flags = 0;
+        if (page_table_get_flags(process->pagedir, page, &page_flags) &&
+            ((page_flags & (PTE_USER | PTE_FRAME_ALLOCATED)) != (PTE_USER | PTE_FRAME_ALLOCATED) ||
+             (page_flags & PTE_HUGE)))
+        {
+            mm_op_lock_release();
+            return SYSCALL_FAULT_(EINVAL);
+        }
+        page += PAGE_SIZE;
+    }
+
+    // Recreate lazy reservations for resident pages before dropping their
+    // frames. This preserves the VMA's current protection and makes the next
+    // fault allocate a fresh zero-filled page. Unfaulted pages keep their
+    // existing reservation and are not added again.
+    cursor = addr;
+    while (cursor < end)
+    {
+        vma_t *vma = vma_find(mgr, cursor);
+        uint64_t vma_end = MIN((uint64_t)vma->vm_end, end);
+        uint64_t prot = 0;
+        if (vma->vm_flags & VMA_READ) prot |= PROT_READ;
+        if (vma->vm_flags & VMA_WRITE) prot |= PROT_WRITE;
+        if (vma->vm_flags & VMA_EXEC) prot |= PROT_EXEC;
+        uint64_t lazy_flags = prot_to_pte_flags(prot);
+        uint64_t run_start = 0;
+        uint64_t run_end = 0;
+        bool in_run = false;
+
+        page = cursor;
+        while (page_table_next_mapped(process->pagedir, page, vma_end, &page))
+        {
+            if (in_run && page != run_end)
+            {
+                if (!lazy_infoalloc(process, run_start, run_end - run_start, lazy_flags, 0))
+                {
+                    mm_op_lock_release();
+                    return SYSCALL_FAULT_(ENOMEM);
+                }
+                in_run = false;
+            }
+            if (!in_run)
+            {
+                run_start = page;
+                in_run = true;
+            }
+            run_end = page + PAGE_SIZE;
+            page += PAGE_SIZE;
+        }
+
+        if (in_run && !lazy_infoalloc(process, run_start, run_end - run_start, lazy_flags, 0))
+        {
+            mm_op_lock_release();
+            return SYSCALL_FAULT_(ENOMEM);
+        }
+        cursor = vma_end;
+    }
+
+    unmap_page_range(process->pagedir, addr, aligned_len);
+    mm_op_lock_release();
+    return 0;
+}
+
+sys_(msync, uint64_t addr, size_t length, int flags)
+{
+    constexpr int MS_ASYNC = 1, MS_INVALIDATE = 2, MS_SYNC = 4;
+    if ((addr & (PAGE_SIZE - 1)) || (flags & ~(MS_ASYNC | MS_INVALIDATE | MS_SYNC)) ||
+        ((flags & MS_ASYNC) && (flags & MS_SYNC))) return SYSCALL_FAULT_(EINVAL);
+    // No background dirty-page flusher or invalidation protocol is promised.
+    // Reject those modes explicitly instead of acknowledging unscheduled I/O.
+    if (flags != MS_SYNC) return SYSCALL_FAULT_(EOPNOTSUPP);
+    if (!length) return 0;
+    uint64_t aligned_len = 0;
+    if (!align_up_u64(length, PAGE_SIZE, &aligned_len) || check_user_overflow(addr, aligned_len))
+        return SYSCALL_FAULT_(ENOMEM);
+    pcb_t process = get_current_task()->parent_group;
+    vma_manager_t *mgr = &process->vma_manager;
+    uint64_t end = addr + aligned_len;
+    mm_op_lock_acquire();
+    // Validate complete VMA coverage before performing any storage operation.
+    uint64_t cursor = addr;
+    while (cursor < end)
+    {
+        vma_t *vma = vma_find(mgr, cursor);
+        if (!vma || vma->vm_end <= cursor)
+        {
+            mm_op_lock_release();
+            return SYSCALL_FAULT_(ENOMEM);
+        }
+        cursor = MIN(uint64_t(vma->vm_end), end);
+    }
+    cursor = addr;
+    while (cursor < end)
+    {
+        vma_t *vma = vma_find(mgr, cursor);
+        uint64_t next = MIN(uint64_t(vma->vm_end), end);
+        if (vma->vm_flags & VMA_FILE_SHARED)
+        {
+            for (uint64_t page = cursor; page < next; page += PAGE_SIZE)
+            {
+                uint64_t pte_flags = 0;
+                if (!page_table_get_flags(process->pagedir, page, &pte_flags) ||
+                    (pte_flags & (PTE_PRESENT | PTE_SHARED_FRAME)) != (PTE_PRESENT | PTE_SHARED_FRAME) ||
+                    (pte_flags & PTE_HUGE))
+                {
+                    mm_op_lock_release();
+                    return SYSCALL_FAULT_(EOPNOTSUPP);
+                }
+                // The VM mutex retains the PTE's frame while the callback
+                // takes the sleeping filesystem guard; no registry spin lock
+                // is held during VFS/block I/O, and no FD is consulted here.
+                uint64_t physical = translate_address(process->pagedir, page) & ~(PAGE_SIZE - 1);
+                int error = shared_frame_writeback(physical);
+                if (error)
+                {
+                    mm_op_lock_release();
+                    return SYSCALL_FAULT_(-error);
+                }
+            }
+        }
+        cursor = next;
+    }
+    mm_op_lock_release();
     return 0;
 }
 
 sys_(mprotect, uint64_t addr, size_t length, uint64_t prot)
 {
+    if ((addr & (PAGE_SIZE - 1)) || (prot & ~uint64_t(7))) return SYSCALL_FAULT_(EINVAL);
     if (length == 0) return 0;
 
     addr = addr & (~(PAGE_SIZE - 1));
@@ -2411,13 +3370,51 @@ sys_(mprotect, uint64_t addr, size_t length, uint64_t prot)
     mm_op_lock_acquire();
 
     uint64_t cursor = start;
+    uint64_t data_addition = 0;
     while (cursor < end) {
         vma_t *vma = vma_find(mgr, cursor);
         if (vma == NULL) {
+            uint64_t previous_end = 0;
+            uint64_t next_start = UINT64_MAX;
+            for (vma_t *candidate = mgr->vma_list; candidate != NULL; candidate = candidate->vm_next)
+            {
+                if (candidate->vm_end <= cursor) previous_end = candidate->vm_end;
+                else
+                {
+                    next_start = candidate->vm_start;
+                    break;
+                }
+            }
             mm_op_lock_release();
+            linux_mprotect_diagnostic(process, "unmapped", start, end, cursor,
+                                      previous_end, next_start, data_addition, 0);
             return SYSCALL_FAULT_(ENOMEM);
         }
+        if ((vma->vm_flags & VMA_FILE_SHARED) &&
+            (!prot || ((prot & PROT_WRITE) && !(vma->vm_flags & VMA_FILE_MAYWRITE))))
+        {
+            mm_op_lock_release();
+            return SYSCALL_FAULT_(!prot ? EOPNOTSUPP : EACCES);
+        }
+        if ((prot & PROT_WRITE) &&
+            !(vma->vm_flags & (VMA_SHARED | VMA_FILE_SHARED)) &&
+            !(vma->vm_flags & VMA_WRITE))
+        {
+            uint64_t segment_end = vma->vm_end < end ? vma->vm_end : end;
+            uint64_t bytes = segment_end - cursor;
+            if (bytes > UINT64_MAX - data_addition) data_addition = UINT64_MAX;
+            else data_addition += bytes;
+        }
         cursor = vma->vm_end < end ? vma->vm_end : end;
+    }
+    if (!linux_data_limit_allows(process, data_addition, 0))
+    {
+        uint64_t data_used = linux_data_bytes_in_range(process, 0, UINT64_MAX);
+        uint64_t data_limit = process->linux_rlimit_data_initialized ? process->linux_rlimit_data_current : UINT64_MAX;
+        mm_op_lock_release();
+        linux_mprotect_diagnostic(process, "data-limit", start, end, cursor,
+                                  data_limit, UINT64_MAX, data_addition, data_used);
+        return SYSCALL_FAULT_(ENOMEM);
     }
 
     cursor = start;
@@ -2426,11 +3423,27 @@ sys_(mprotect, uint64_t addr, size_t length, uint64_t prot)
         if (vma == NULL) break;
 
         if (vma->vm_start < start) {
-            vma_split(vma, start);
+            if (vma_split(vma, start) != 0)
+            {
+                uint64_t vma_start = vma->vm_start;
+                uint64_t vma_end = vma->vm_end;
+                mm_op_lock_release();
+                linux_mprotect_diagnostic(process, "split-start", start, end, cursor,
+                                          vma_start, vma_end, data_addition, 0);
+                return SYSCALL_FAULT_(ENOMEM);
+            }
             vma = vma_find(mgr, start);
         }
         if (vma != NULL && vma->vm_end > end) {
-            vma_split(vma, end);
+            if (vma_split(vma, end) != 0)
+            {
+                uint64_t vma_start = vma->vm_start;
+                uint64_t vma_end = vma->vm_end;
+                mm_op_lock_release();
+                linux_mprotect_diagnostic(process, "split-end", start, end, cursor,
+                                          vma_start, vma_end, data_addition, 0);
+                return SYSCALL_FAULT_(ENOMEM);
+            }
         }
         if (vma != NULL) {
             vma->vm_flags &= ~(VMA_READ | VMA_WRITE | VMA_EXEC);
@@ -2441,9 +3454,13 @@ sys_(mprotect, uint64_t addr, size_t length, uint64_t prot)
         }
     }
 
-    for (uint64_t page = start; page < end; page += PAGE_SIZE) {
-        if (translate_address(process->pagedir, page) != 0)
-            page_table_update_flags(process->pagedir, page, pte_flags);
+    // PROT_NONE leaves retain their original frames even without a present
+    // translation. Unfaulted pages still use their lazy reservation below.
+    uint64_t page = start;
+    while (page_table_next_mapped(process->pagedir, page, end, &page))
+    {
+        page_table_update_flags(process->pagedir, page, pte_flags);
+        page += PAGE_SIZE;
     }
     update_lazy_pte_flags(process, start, end, pte_flags);
 
@@ -2481,6 +3498,9 @@ sys_(munmap, uint64_t addr, size_t size) {
 
 sys_(mremap, uint64_t old_addr, uint64_t old_size, uint64_t new_size, uint64_t flags,
          uint64_t new_addr) {
+    // Serialize source lookup and every resize/move with mmap, unmap and the
+    // fork snapshot. Retaining a raw VMA pointer before this gate is unsafe.
+    MmOperationScope operation;
     old_addr = old_addr & (~(PAGE_SIZE - 1));
     new_addr = new_addr & (~(PAGE_SIZE - 1));
     if (!align_up_u64(old_size, PAGE_SIZE, &old_size) ||
@@ -2495,6 +3515,8 @@ sys_(mremap, uint64_t old_addr, uint64_t old_size, uint64_t new_size, uint64_t f
 
     vma_t *vma = vma_find(mgr, (unsigned long)old_addr);
     if (!vma || vma->vm_start != (unsigned long)old_addr) { return SYSCALL_FAULT_(EINVAL); }
+    if ((vma->vm_flags & (VMA_MEMFILE | VMA_FILE_SHARED_READ)) && new_size > vma->vm_end - vma->vm_start)
+        return SYSCALL_FAULT_(EOPNOTSUPP);
 
     // 如果新大小更小，直接截断
     if (new_size <= vma->vm_end - vma->vm_start) {
@@ -2509,13 +3531,13 @@ sys_(mremap, uint64_t old_addr, uint64_t old_size, uint64_t new_size, uint64_t f
     if (check_user_overflow(vma->vm_start, new_size)) return SYSCALL_FAULT_(ENOMEM);
     uint64_t new_end = vma->vm_start + new_size;
     if (!vma_find_intersection(mgr, vma->vm_end, new_end)) {
-        uint64_t pt_flags = PTE_USER | PTE_PRESENT | PTE_WRITEABLE;
-
-        if (vma->vm_flags & VMA_READ) pt_flags |= PTE_PRESENT;
-        if (vma->vm_flags & VMA_WRITE) pt_flags |= PTE_WRITEABLE;
-        if (!(vma->vm_flags & VMA_EXEC)) pt_flags |= PTE_NO_EXECUTE;
-
         uint64_t old_end = vma->vm_end;
+        bool private_writable = (vma->vm_flags & VMA_WRITE) &&
+                                !(vma->vm_flags & (VMA_SHARED | VMA_FILE_SHARED));
+        if (private_writable && !linux_data_limit_allows(get_current_task()->parent_group,
+                                                         new_end - old_end, 0))
+            return SYSCALL_FAULT_(ENOMEM);
+        uint64_t pt_flags = prot_to_pte_flags(vma->vm_flags & (VMA_READ | VMA_WRITE | VMA_EXEC));
         for (uint64_t page = old_end; page < new_end; page += PAGE_SIZE) {
             uint64_t frame = alloc_frames(1);
             if (frame == 0) {
@@ -2558,6 +3580,11 @@ sys_(mremap, uint64_t old_addr, uint64_t old_size, uint64_t new_size, uint64_t f
         new_vma->vm_fd = vma->vm_fd;
         new_vma->vm_offset = vma->vm_offset;
         new_vma->shm_id = vma->shm_id;
+        if (vma->vm_file && !vma_pin_file(new_vma, vma->vm_file))
+        {
+            vma_free(new_vma);
+            return SYSCALL_FAULT_(ENOMEM);
+        }
         new_vma->vm_name = vma->vm_name ? strdup(vma->vm_name) : NULL;
         if (vma->vm_name != NULL && new_vma->vm_name == NULL) {
             vma_free(new_vma);
@@ -2566,16 +3593,23 @@ sys_(mremap, uint64_t old_addr, uint64_t old_size, uint64_t new_size, uint64_t f
         new_vma->vm_start = start_addr;
         new_vma->vm_end   = start_addr + new_size;
 
+        bool private_writable = (new_vma->vm_flags & VMA_WRITE) &&
+                                !(new_vma->vm_flags & (VMA_SHARED | VMA_FILE_SHARED));
+        uint64_t data_addition = private_writable ? new_size : 0;
+        uint64_t data_removal = linux_data_bytes_in_range(get_current_task()->parent_group,
+                                                          old_addr, old_addr + old_size);
+        if (!linux_data_limit_allows(get_current_task()->parent_group, data_addition, data_removal))
+        {
+            vma_free(new_vma);
+            return SYSCALL_FAULT_(ENOMEM);
+        }
+
         if (vma_insert(mgr, new_vma) != 0) {
             vma_free(new_vma);
             return SYSCALL_FAULT_(ENOMEM);
         }
 
-        uint64_t pt_flags = PTE_USER | PTE_PRESENT | PTE_WRITEABLE;
-
-        if (new_vma->vm_flags & VMA_READ) pt_flags |= PTE_PRESENT;
-        if (new_vma->vm_flags & VMA_WRITE) pt_flags |= PTE_WRITEABLE;
-        if (!(new_vma->vm_flags & VMA_EXEC)) pt_flags |= PTE_NO_EXECUTE;
+        uint64_t pt_flags = prot_to_pte_flags(new_vma->vm_flags & (VMA_READ | VMA_WRITE | VMA_EXEC));
 
         uint64_t copy_size = MIN(old_size, new_size);
         for (uint64_t offset = 0; offset < new_size; offset += PAGE_SIZE) {
@@ -2607,17 +3641,26 @@ sys_(mremap, uint64_t old_addr, uint64_t old_size, uint64_t new_size, uint64_t f
 
 sys_(getcwd, char *buffer, size_t length)
 {
-    if (unlikely(buffer == NULL)) return SYSCALL_FAULT_(EINVAL);
-    if (unlikely(length == 0)) return 0;
-    if (!user_range_mapped(current_user_pagedir(), buffer, length)) return SYSCALL_FAULT_(EFAULT);
+    tcb_t task = get_current_task();
+    const bool linux_abi = task->parent_group && task->parent_group->linux_abi;
+    if (!buffer && !linux_abi) return SYSCALL_FAULT_(EINVAL);
+    if (!length) return linux_abi ? SYSCALL_FAULT_(ERANGE) : 0;
+    if (!buffer || (!linux_abi && !user_range_mapped(current_user_pagedir(), buffer, length)))
+        return SYSCALL_FAULT_(EFAULT);
 
-    tcb_t  process  = get_current_task();
-    char  *cwd      = vfs_get_fullpath(process->cwd);
-    if (unlikely(cwd == NULL)) return SYSCALL_FAULT_(ENOENT);
+    char *cwd = task_fs_cwd_path(task);
+    if (!cwd) return SYSCALL_FAULT_(vfs_last_error());
 
-    size_t cwd_leng = strlen(cwd);
-    size_t copy_len = cwd_leng;
-    if (copy_len >= length) copy_len = length - 1;
+    size_t copy_len = strlen(cwd);
+    if (copy_len >= length)
+    {
+        if (linux_abi)
+        {
+            free(cwd);
+            return SYSCALL_FAULT_(ERANGE);
+        }
+        copy_len = length - 1;
+    }
     if (!copy_to_user_pagedir(current_user_pagedir(), buffer, cwd, copy_len) ||
         !copy_to_user_pagedir(current_user_pagedir(), buffer + copy_len, "", 1))
     {
@@ -2625,68 +3668,75 @@ sys_(getcwd, char *buffer, size_t length)
         return SYSCALL_FAULT_(EFAULT);
     }
     free(cwd);
-    return copy_len;
+    return linux_abi ? copy_len + 1 : copy_len;
 }
 
-static uint64_t set_current_cwd(vfs_node_t node, char *normalized_path)
+static int check_scoped_anchor(const FsPathSnapshot &paths, vfs_node_t node)
+{
+    if (!paths.restricted()) return 0;
+    vfs_child_lock();
+    int error = vfs_check_ancestry_locked(paths.root(), node);
+    vfs_child_unlock();
+    return error;
+}
+
+static int check_directory_view(vfs_node_t node)
+{
+    tcb_t task = get_current_task();
+    if (!task_fs_is_restricted(task)) return 0;
+    FsPathSnapshot paths;
+    int error = paths.acquire(task);
+    if (error) return error;
+    error = check_scoped_anchor(paths, node);
+    return error == -EXDEV && procfs_is_self_descriptor_directory(node) ? 0 : error;
+}
+
+static uint64_t set_current_cwd(vfs_node_t node, vfs_node_t expected_root = nullptr)
 {
     if (!vfs_check_access(node, NULL, IME_FILE_LIST)) return SYSCALL_FAULT_(vfs_last_error());
-    if (node == NULL || normalized_path == NULL) return SYSCALL_FAULT_(EINVAL);
-    if (!(node->type & file_dir)) return SYSCALL_FAULT_(ENOTDIR);
-
-    tcb_t current = get_current_task();
-    if (current->cwd != NULL) vfs_close(current->cwd);
-    current->cwd = node;
-
-    if (current->str_cwd != NULL) free(current->str_cwd);
-    current->str_cwd = normalized_path;
-    return 0;
+    int result = task_fs_set_cwd(get_current_task(), node, expected_root);
+    return result ? SYSCALL_FAULT_(-result) : 0;
 }
 
 sys_(chdir, char *s)
 {
     if (unlikely(s == NULL)) return SYSCALL_FAULT_(EINVAL);
-    tcb_t current = get_current_task();
-
     char *user_path = NULL;
     int copy_ret = copy_string_from_user(&user_path, s, USER_PATH_MAX);
     if (copy_ret < 0) return SYSCALL_FAULT_((int)-copy_ret);
-
-    char *path;
-    char *bpath = NULL;
-    if (user_path[0] == '/') { path = strdup(user_path); }
-    else
+    if (!*user_path)
     {
-        bpath = vfs_get_fullpath(current->cwd);
-        path  = pathacat(bpath, user_path);
-    }
-    free(user_path);
-
-    if (unlikely(path == NULL))
-    {
-        free(bpath);
-        return SYSCALL_FAULT_(ENOMEM);
-    }
-
-    char *normalized_path = normalize_path(path);
-    free(path);
-    free(bpath);
-
-    if (unlikely(normalized_path == NULL)) { return SYSCALL_FAULT_(ENOMEM); }
-
-    vfs_node_t node;
-    if ((node = vfs_open(normalized_path)) == NULL)
-    {
-        free(normalized_path);
+        free(user_path);
         return SYSCALL_FAULT_(ENOENT);
     }
 
-    uint64_t ret = set_current_cwd(node, normalized_path);
-    if ((int64_t)ret < 0)
+    tcb_t task = get_current_task();
+    FsPathSnapshot paths;
+    vfs_node_t node = nullptr;
+    if (task_fs_is_restricted(task))
     {
-        vfs_close(node);
-        free(normalized_path);
+        int error = paths.acquire(task);
+        if (error)
+        {
+            free(user_path);
+            return SYSCALL_FAULT_(-error);
+        }
+        node = open_scoped_at(paths, AT_FDCWD, user_path, true);
     }
+    else
+    {
+        char *path = vfs_cwd_path_build(user_path);
+        if (path)
+        {
+            node = vfs_open(path);
+            free(path);
+        }
+    }
+    free(user_path);
+    if (!node) return SYSCALL_FAULT_(permissions_file_error() ? vfs_last_error() : ENOENT);
+
+    uint64_t ret = set_current_cwd(node, paths.root());
+    vfs_close(node);
     return ret;
 }
 
@@ -2704,24 +3754,15 @@ sys_(fchdir, int fd)
     if (handle == NULL || handle->node == NULL) return SYSCALL_FAULT_(EBADF);
     if (!(handle->node->type & file_dir)) return SYSCALL_FAULT_(ENOTDIR);
 
-    char *normalized_path = vfs_get_fullpath(handle->node);
-    if (unlikely(normalized_path == NULL)) return SYSCALL_FAULT_(ENOENT);
-
-    if (handle->node != rootdir)
+    tcb_t task = get_current_task();
+    FsPathSnapshot paths;
+    if (task_fs_is_restricted(task))
     {
-        vfs_child_lock();
-        bool overflow = handle->node->refcount == uint32_t(-1);
-        if (!overflow) ++handle->node->refcount;
-        vfs_child_unlock();
-        if (overflow) { free(normalized_path); return SYSCALL_FAULT_(EOVERFLOW); }
+        int error = paths.acquire(task);
+        if (!error) error = check_scoped_anchor(paths, handle->node);
+        if (error) return SYSCALL_FAULT_(-error);
     }
-    uint64_t ret = set_current_cwd(handle->node, normalized_path);
-    if ((int64_t)ret < 0)
-    {
-        vfs_close(handle->node);
-        free(normalized_path);
-    }
-    return ret;
+    return set_current_cwd(handle->node, paths.root());
 }
 
 sys_(exit_group, int exit_code)
@@ -2729,24 +3770,37 @@ sys_(exit_group, int exit_code)
     pcb_t exit_process = get_current_task()->parent_group;
     write_serial_fmt("task: Process %s exit with code %d.\n", exit_process->name, exit_code);
     close_interrupt;//applets 已经走到这个
-    kill_proc(exit_process, exit_code,
+    kill_proc(exit_process, exit_process->linux_abi ? exit_code & 0xff : exit_code,
               true); // 子进程调用，is_zombie = true，不能在child_pcb中删除当前进程
-    open_interrupt;
-    scheduler_yield();
-    cpu_hlt;
+    kernel_boundary_leave(get_current_task());
+    return 0;
 }
 
-static uint64_t poll_kernel_fds(struct pollfd *fds_user, size_t nfds, size_t timeout)
+static int epoll_poll_node(vfs_node_t node, uint32_t events, uint32_t *revents, bool *notifying);
+
+static bool poll_node_notifies(vfs_node_t node)
+{
+    extern int pipefs_id;
+    return eventfd_is_node(node) || inotify_is_node(node) ||
+           (pipefs_id && int(node->fsid) == pipefs_id && (node->type & file_pipe)) ||
+           socket_poll_notifications_supported(node);
+}
+
+static uint64_t poll_kernel_fds(struct pollfd *fds_user, size_t nfds, size_t timeout, bool nanoseconds = false)
 {
     int      ready      = 0;
-    uint64_t start_time = nanoTime();
-    uint64_t timeout_ns = timeout == (size_t)-1 ? (uint64_t)-1 : timeout * 1000000ULL;
+    uint64_t start_time = bootNanoTime();
+    uint64_t timeout_ns = timeout == size_t(-1) ? uint64_t(-1) : nanoseconds ? timeout :
+        timeout > (uint64_t(-1) - 1) / 1000000ULL ? uint64_t(-1) - 1 : timeout * 1000000ULL;
+    uint64_t deadline = timeout_ns > ~0ULL - start_time ? ~0ULL : start_time + timeout_ns;
     bool     sigexit    = false;
 
     extern vfs_callback_t fs_callbacks[256];
 
     while (true)
     {
+        uint32_t observed = poll_readiness_snapshot();
+        bool notifying = true;
         ready = 0;
         for (size_t i = 0; i < nfds; i++)
         {
@@ -2763,6 +3817,15 @@ static uint64_t poll_kernel_fds(struct pollfd *fds_user, size_t nfds, size_t tim
                 continue;
             }
             vfs_node_t      node   = handle->node;
+            if (node->type & file_epoll)
+            {
+                uint32_t revents = 0;
+                int error = epoll_poll_node(node, poll_to_epoll_comp(fds_user[i].events), &revents, &notifying);
+                if (error) return SYSCALL_FAULT_(-error);
+                fds_user[i].revents = (short)epoll_to_poll_comp(revents);
+                if (fds_user[i].revents) ++ready;
+                continue;
+            }
             if (fs_callbacks[node->fsid]->poll == (void *)empty)
             {
                 if (fds_user[i].events & POLLIN || fds_user[i].events & POLLOUT)
@@ -2772,6 +3835,7 @@ static uint64_t poll_kernel_fds(struct pollfd *fds_user, size_t nfds, size_t tim
                 }
                 continue;
             }
+            if (!poll_node_notifies(node)) notifying = false;
             int revents = (int)epoll_to_poll_comp(vfs_poll(node, poll_to_epoll_comp(fds_user[i].events)));
             if (revents > 0)
             {
@@ -2784,13 +3848,12 @@ static uint64_t poll_kernel_fds(struct pollfd *fds_user, size_t nfds, size_t tim
 
         if (ready > 0 || sigexit || timeout == 0) break;
 
-        uint64_t elapsed = nanoTime() - start_time;
+        uint64_t elapsed = bootNanoTime() - start_time;
         if (timeout != (size_t)-1 && elapsed >= timeout_ns) break;
-        // Callback-only VFS readiness cannot register a common event waiter.
-        // Release the CPU between level checks, with no FD/VFS pointer held;
-        // keep finite deadlines and recheck readiness after the final sleep.
+        // No borrowed FD/VFS pointer survives the wait. A notification racing
+        // this scan changes observed, so registration cannot sleep past it.
         open_interrupt;
-        scheduler_sleep_ns(timeout == (size_t)-1 ? 1000000ULL : MIN(1000000ULL, timeout_ns - elapsed));
+        poll_wait_readiness(observed, deadline, notifying);
     }
 
     close_interrupt;
@@ -2807,23 +3870,90 @@ static epoll_file_t *epoll_from_handle(fd_file_handle *handle)
 
 
 
-static int epoll_poll_fd(int fd, uint32_t events, uint32_t *revents)
+static int epoll_snapshot(epoll_file_t *ep, epoll_watch_t **output, size_t *count, bool rotate = false)
 {
-    if (revents == NULL) return -EINVAL;
+    *output = NULL;
+    *count = 0;
+    spin_lock(&ep->watches->lock);
+    size_t capacity = ep->watches->size;
+    spin_unlock(&ep->watches->lock);
+    if (capacity > (size_t)-1 / sizeof(epoll_watch_t)) return -ENOMEM;
+    auto *snapshot = capacity ? (epoll_watch_t *)malloc(capacity * sizeof(epoll_watch_t)) : NULL;
+    if (capacity && !snapshot) return -ENOMEM;
+    spin_lock(&ep->watches->lock);
+    lock_node *entry = rotate && ep->watches->rr_cursor ? ep->watches->rr_cursor : ep->watches->head;
+    for (size_t visited = 0; entry && *count < capacity && visited < ep->watches->size; ++visited)
+    {
+        auto *watch = (epoll_watch_t *)entry->data;
+        if (watch)
+        {
+            snapshot[*count] = *watch;
+            fd_watch_retain(watch->target);
+            ++*count;
+        }
+        entry = entry->next;
+        if (!entry && rotate) entry = ep->watches->head;
+    }
+    spin_unlock(&ep->watches->lock);
+    *output = snapshot;
+    return 0;
+}
+
+static void epoll_release_snapshot(epoll_watch_t *snapshot, size_t count)
+{
+    for (size_t index = 0; index < count; ++index) fd_watch_release(snapshot[index].target);
+    free(snapshot);
+}
+
+static void epoll_advance_cursor(epoll_file_t *ep, const epoll_watch_t &delivered)
+{
+    // The snapshot pins the target, not a mutable list node. Re-find the watch
+    // after callbacks/user copies; DEL may already have repaired the cursor.
+    spin_lock(&ep->watches->lock);
+    queue_foreach(ep->watches, entry)
+    {
+        auto *watch = (epoll_watch_t *)entry->data;
+        if (watch && watch->fd == delivered.fd && fd_watch_same(watch->target, delivered.target))
+        {
+            ep->watches->rr_cursor = entry->next ? entry->next : ep->watches->head;
+            break;
+        }
+    }
+    spin_unlock(&ep->watches->lock);
+}
+
+static int epoll_poll_tree(vfs_node_t node, uint32_t events, uint32_t *revents,
+                           epoll_file_t **ancestors, size_t depth, bool *notifying)
+{
     *revents = 0;
-    if (fd < 0) return -EBADF;
-
-    pcb_t process = get_current_task()->parent_group;
-    if (process == NULL || process->file_open == NULL) return -EBADF;
-
-    FdOperation descriptor;
-    int error = descriptor.acquire(fd);
-    if (error) return error;
-    fd_file_handle *handle = descriptor.get();
-    if (handle == NULL || handle->node == NULL) return -EBADF;
-
+    if (node->type & file_epoll)
+    {
+        if (!(events & (EPOLLIN | EPOLLRDNORM))) return 0;
+        auto *ep = (epoll_file_t *)node->handle;
+        if (!ep || depth == 64) return -ELOOP;
+        for (size_t i = 0; i < depth; ++i) if (ancestors[i] == ep) return -ELOOP;
+        ancestors[depth] = ep;
+        epoll_watch_t *snapshot;
+        size_t count;
+        int error = epoll_snapshot(ep, &snapshot, &count);
+        if (error) return error;
+        for (size_t i = 0; i < count && !*revents; ++i)
+        {
+            FdOperation observed;
+            error = observed.acquire_watch(snapshot[i].target);
+            if (error == -EBADF) { error = 0; continue; }
+            if (error) break;
+            uint32_t ready = 0;
+            error = epoll_poll_tree(observed.get()->node, snapshot[i].event.events, &ready,
+                                    ancestors, depth + 1, notifying);
+            if (error) break;
+            ready &= snapshot[i].event.events | EPOLLERR | EPOLLHUP;
+            if (ready) *revents = EPOLLIN;
+        }
+        epoll_release_snapshot(snapshot, count);
+        return error;
+    }
     extern vfs_callback_t fs_callbacks[256];
-    vfs_node_t node = handle->node;
     if (fs_callbacks[node->fsid]->poll == (void *)empty)
     {
         if (events & (EPOLLIN | EPOLLOUT | EPOLLRDNORM | EPOLLWRNORM))
@@ -2834,11 +3964,44 @@ static int epoll_poll_fd(int fd, uint32_t events, uint32_t *revents)
         return 0;
     }
 
+    if (notifying && !poll_node_notifies(node)) *notifying = false;
     uint32_t wanted = events;
     if (events & EPOLLRDNORM) wanted |= EPOLLIN;
     if (events & EPOLLWRNORM) wanted |= EPOLLOUT;
     *revents = vfs_poll(node, wanted);
     return 0;
+}
+
+static int epoll_poll_node(vfs_node_t node, uint32_t events, uint32_t *revents, bool *notifying = NULL)
+{
+    epoll_file_t *ancestors[64];
+    return epoll_poll_tree(node, events, revents, ancestors, 0, notifying);
+}
+
+// Only graph mutations are serialized. Provider callbacks and user memory
+// copies never execute under a watch-list spin lock. The short graph walk
+// retains each child with an independent operation pin across recursion.
+static mutex_t epoll_graph_mutex = {SPIN_INIT, MUTEX_UNLOCKED, NULL, NULL, 0, false};
+
+static int epoll_graph_check(epoll_file_t *from, epoll_file_t *destination, size_t depth)
+{
+    if (from == destination || depth == 64) return -ELOOP;
+    epoll_watch_t *snapshot;
+    size_t count;
+    int error = epoll_snapshot(from, &snapshot, &count);
+    if (error) return error;
+    for (size_t i = 0; i < count; ++i)
+    {
+        FdOperation observed;
+        error = observed.acquire_watch(snapshot[i].target);
+        if (error == -EBADF) { error = 0; continue; }
+        if (error) break;
+        epoll_file_t *child = epoll_from_handle(observed.get());
+        if (child) error = epoll_graph_check(child, destination, depth + 1);
+        if (error) break;
+    }
+    epoll_release_snapshot(snapshot, count);
+    return error;
 }
 
 static void epoll_free_file(epoll_file_t *ep)
@@ -2850,6 +4013,7 @@ static void epoll_free_file(epoll_file_t *ep)
         {
             epoll_watch_t *watch = (epoll_watch_t *)queue_dequeue(ep->watches);
             if (watch == NULL) break;
+            fd_watch_release(watch->target);
             free(watch);
         }
         queue_destroy(ep->watches);
@@ -2986,13 +4150,31 @@ sys_(epoll_ctl, int epfd, int op, int fd, struct epoll_event *event)
         (!event || !copy_from_user_pagedir(current_user_pagedir(), &requested, event, sizeof(requested))))
         return SYSCALL_FAULT_(EFAULT);
 
+    epoll_file_t *target_ep = epoll_from_handle(target.get());
+    if (target_ep == ep) return SYSCALL_FAULT_(EINVAL);
+    FdWatchTarget *observed = NULL;
+    error = target.watch(&observed);
+    if (error) return SYSCALL_FAULT_(-error);
+
     auto *prepared = op == EPOLL_CTL_ADD ? (epoll_watch_t *)calloc(1, sizeof(epoll_watch_t)) : NULL;
     auto *entry = op == EPOLL_CTL_ADD ? (lock_node *)calloc(1, sizeof(lock_node)) : NULL;
     if (op == EPOLL_CTL_ADD && (!prepared || !entry))
     {
         free(prepared);
         free(entry);
+        fd_watch_release(observed);
         return SYSCALL_FAULT_(ENOMEM);
+    }
+    error = mutex_lock(&epoll_graph_mutex);
+    bool graph_locked = !error;
+    if (!error && op == EPOLL_CTL_ADD && target_ep) error = epoll_graph_check(target_ep, ep, 0);
+    if (error)
+    {
+        if (graph_locked) mutex_unlock(&epoll_graph_mutex);
+        free(prepared);
+        free(entry);
+        fd_watch_release(observed);
+        return SYSCALL_FAULT_(-error);
     }
     lock_queue *queue = ep->watches;
     lock_node *removed = NULL;
@@ -3001,7 +4183,7 @@ sys_(epoll_ctl, int epfd, int op, int fd, struct epoll_event *event)
     for (lock_node *node = queue->head; node; node = node->next)
     {
         auto *watch = (epoll_watch_t *)node->data;
-        if (watch && watch->fd == fd) { found = node; break; }
+        if (watch && watch->fd == fd && fd_watch_same(watch->target, observed)) { found = node; break; }
     }
     error = 0;
     if (op == EPOLL_CTL_ADD)
@@ -3012,6 +4194,8 @@ sys_(epoll_ctl, int epfd, int op, int fd, struct epoll_event *event)
         {
             prepared->fd = fd;
             prepared->event = requested;
+            prepared->target = observed;
+            observed = NULL;
             entry->data = prepared;
             entry->index = queue->next_index++;
             entry->prev = queue->tail;
@@ -3037,9 +4221,17 @@ sys_(epoll_ctl, int epfd, int op, int fd, struct epoll_event *event)
         removed = found;
     }
     spin_unlock(&queue->lock);
-    if (removed) { free(removed->data); free(removed); }
+    mutex_unlock(&epoll_graph_mutex);
+    if (removed)
+    {
+        fd_watch_release(((epoll_watch_t *)removed->data)->target);
+        free(removed->data);
+        free(removed);
+    }
     free(prepared);
     free(entry);
+    fd_watch_release(observed);
+    if (!error) poll_notify_readiness();
     return error ? SYSCALL_FAULT_(error) : 0;
 }
 
@@ -3052,54 +4244,57 @@ sys_(epoll_wait, int epfd, struct epoll_event *events, int maxevents, int timeou
     if (!ep) return SYSCALL_FAULT_(EINVAL);
     if (!events) return SYSCALL_FAULT_(EFAULT);
     if (maxevents <= 0 || maxevents > 0x7fffffff / (int)sizeof(struct epoll_event)) return SYSCALL_FAULT_(EINVAL);
-    uint64_t start = nanoTime();
+    uint64_t start = bootNanoTime();
     uint64_t duration = timeout < 0 ? (uint64_t)-1 : (uint64_t)timeout * 1000000ULL;
+    uint64_t deadline = duration > ~0ULL - start ? ~0ULL : start + duration;
     while (true)
     {
-        spin_lock(&ep->watches->lock);
-        size_t capacity = ep->watches->size;
-        spin_unlock(&ep->watches->lock);
-        if (capacity > (size_t)-1 / sizeof(epoll_watch_t)) return SYSCALL_FAULT_(ENOMEM);
-        auto *snapshot = capacity ? (epoll_watch_t *)malloc(capacity * sizeof(epoll_watch_t)) : NULL;
-        if (capacity && !snapshot) return SYSCALL_FAULT_(ENOMEM);
-        size_t count = 0;
-        // Keep only values across unlock. VFS callbacks, FD acquisition and
-        // user copies may allocate, fault or wait and must not hold this lock.
-        spin_lock(&ep->watches->lock);
-        queue_foreach(ep->watches, entry)
-        {
-            if (count == capacity) break;
-            auto *watch = (epoll_watch_t *)entry->data;
-            if (watch) snapshot[count++] = *watch;
-        }
-        spin_unlock(&ep->watches->lock);
+        uint32_t observed_generation = poll_readiness_snapshot();
+        bool notifying = true;
+        epoll_watch_t *snapshot;
+        size_t count;
+        error = epoll_snapshot(ep, &snapshot, &count, true);
+        if (error) return SYSCALL_FAULT_(-error);
         int ready = 0;
+        size_t last_ready = 0;
+        auto finish_snapshot = [&]()
+        {
+            // Only successful deliveries consume positions. Nested readiness
+            // scans and a failed first user copy leave round-robin order alone.
+            if (ready) epoll_advance_cursor(ep, snapshot[last_ready]);
+            epoll_release_snapshot(snapshot, count);
+        };
         for (size_t index = 0; index < count && ready < maxevents; ++index)
         {
             uint32_t revents = 0;
             epoll_watch_t &watch = snapshot[index];
-            int result = epoll_poll_fd(watch.fd, watch.event.events, &revents);
+            FdOperation observed;
+            int result = observed.acquire_watch(watch.target);
             if (result == -EBADF) continue;
-            if (result < 0) revents = EPOLLERR;
+            if (!result) result = epoll_poll_node(observed.get()->node, watch.event.events, &revents, &notifying);
+            if (result < 0)
+            {
+                finish_snapshot();
+                return ready ? (uint64_t)ready : SYSCALL_FAULT_(-result);
+            }
             revents &= watch.event.events | EPOLLERR | EPOLLHUP | EPOLLRDHUP;
             if (!revents) continue;
             struct epoll_event out = watch.event;
             out.events = revents;
             if (!copy_to_user_pagedir(current_user_pagedir(), &events[ready], &out, sizeof(out)))
             {
-                free(snapshot);
+                finish_snapshot();
                 return ready ? (uint64_t)ready : SYSCALL_FAULT_(EFAULT);
             }
+            last_ready = index;
             ++ready;
         }
-        free(snapshot);
+        finish_snapshot();
         if (ready || timeout == 0) return ready;
         if (signals_pending_quick(get_current_task())) return SYSCALL_FAULT_(EINTR);
-        uint64_t elapsed = nanoTime() - start;
+        uint64_t elapsed = bootNanoTime() - start;
         if (timeout >= 0 && elapsed >= duration) return 0;
-        // Existing VFS providers expose readiness polling. A bounded sleep
-        // avoids spinning a CPU while retaining their current callback ABI.
-        scheduler_sleep_ns(timeout < 0 ? 1000000ULL : MIN(1000000ULL, duration - elapsed));
+        poll_wait_readiness(observed_generation, deadline, notifying);
     }
 }
 
@@ -3110,12 +4305,9 @@ sys_(epoll_pwait, int epfd, struct epoll_event *events, int maxevents, int timeo
     return sys_epoll_wait(epfd, events, maxevents, timeout, 0, 0, regs);
 }
 
-sys_(poll, struct pollfd *fds_user, size_t nfds, size_t timeout)
+static uint64_t poll_user_fds(struct pollfd *fds_user, size_t nfds, size_t wait, bool nanoseconds = false)
 {
-    // Linux poll takes a signed 32-bit millisecond timeout; all negatives mean
-    // an indefinite wait. Empty descriptor sets still wait for time or signal.
-    size_t wait = (int32_t)timeout < 0 ? (size_t)-1 : (size_t)(uint32_t)timeout;
-    if (nfds == 0) return poll_kernel_fds(NULL, 0, wait);
+    if (nfds == 0) return poll_kernel_fds(NULL, 0, wait, nanoseconds);
     if (fds_user == NULL) return SYSCALL_FAULT_(EINVAL);
     if (nfds > USER_POLL_MAX) return SYSCALL_FAULT_(EINVAL);
 
@@ -3129,7 +4321,7 @@ sys_(poll, struct pollfd *fds_user, size_t nfds, size_t timeout)
         return SYSCALL_FAULT_(EFAULT);
     }
 
-    uint64_t ret = poll_kernel_fds(fds, nfds, wait);
+    uint64_t ret = poll_kernel_fds(fds, nfds, wait, nanoseconds);
     if ((int64_t)ret >= 0 && !copy_to_user_pagedir(current_user_pagedir(), fds_user, fds, fds_bytes))
     {
         free(fds);
@@ -3138,6 +4330,49 @@ sys_(poll, struct pollfd *fds_user, size_t nfds, size_t timeout)
 
     free(fds);
     return ret;
+}
+
+sys_(poll, struct pollfd *fds_user, size_t nfds, size_t timeout)
+{
+    // Linux poll takes a signed 32-bit millisecond timeout.
+    size_t wait = int32_t(timeout) < 0 ? size_t(-1) : size_t(uint32_t(timeout));
+    return poll_user_fds(fds_user, nfds, wait);
+}
+
+sys_(ppoll, struct pollfd *fds_user, size_t nfds, struct timespec *timeout, sigset_t *mask, size_t mask_bytes)
+{
+    timespec requested = {};
+    uint64_t duration = uint64_t(-1);
+    if (timeout)
+    {
+        if (!copy_from_user_pagedir(current_user_pagedir(), &requested, timeout, sizeof(requested)))
+            return SYSCALL_FAULT_(EFAULT);
+        if (requested.tv_sec < 0 || requested.tv_nsec < 0 || requested.tv_nsec >= 1000000000)
+            return SYSCALL_FAULT_(EINVAL);
+        duration = uint64_t(requested.tv_sec) > (uint64_t(-1) - 1 - requested.tv_nsec) / 1000000000 ?
+            uint64_t(-1) - 1 : uint64_t(requested.tv_sec) * 1000000000 + requested.tv_nsec;
+    }
+    sigset_t original_mask = 0, requested_mask = 0;
+    if (mask)
+    {
+        if (mask_bytes != sizeof(sigset_t)) return SYSCALL_FAULT_(EINVAL);
+        if (!copy_from_user_pagedir(current_user_pagedir(), &requested_mask, mask, sizeof(requested_mask)))
+            return SYSCALL_FAULT_(EFAULT);
+        int status = signal_setmask(SIG_SETMASK, &requested_mask, &original_mask);
+        if (status) return uint64_t(status);
+    }
+    uint64_t started = nanoTime();
+    uint64_t result = poll_user_fds(fds_user, nfds, duration, true);
+    if (timeout && (int64_t(result) >= 0 || int64_t(result) == -EINTR))
+    {
+        uint64_t elapsed = nanoTime() - started;
+        uint64_t remaining = elapsed < duration ? duration - elapsed : 0;
+        timespec left = {int64_t(remaining / 1000000000), int64_t(remaining % 1000000000)};
+        if (!copy_to_user_pagedir(current_user_pagedir(), timeout, &left, sizeof(left)))
+            result = SYSCALL_FAULT_(EFAULT);
+    }
+    if (mask) signal_finish_wait(original_mask, int64_t(result) == -EINTR);
+    return result;
 }
 
 static bool scheduler_affinity_target_exists(int tid)
@@ -3166,9 +4401,14 @@ sys_(sched_getaffinity, int pid, size_t cpusetsize, void *mask)
     tcb_t task = get_current_task();
     if (pid < 0 || !task || !task->parent_group) return SYSCALL_FAULT_(ESRCH);
 
-    // glibc queries the current worker's affinity to obtain its stack bounds.
-    if (!scheduler_query_is_current(pid) && !scheduler_affinity_target_exists(pid))
-        return SYSCALL_FAULT_(ESRCH);
+    // glibc queries the current worker's affinity while obtaining its stack
+    // bounds. A filesystem-restricted task may only query its own identity.
+    if (!scheduler_query_is_current(pid))
+    {
+        if (task_fs_is_restricted(task) || linux_process_scope(task->parent_group) ||
+            !scheduler_affinity_target_exists(pid))
+            return SYSCALL_FAULT_(ESRCH);
+    }
 
     size_t processors = get_cpu_num();
     size_t bytes = ((processors + 63) / 64) * sizeof(uint64_t);
@@ -3210,23 +4450,12 @@ sys_(rt_sigaction, int sig, sigaction_t *action, sigaction_t *oldaction, size_t 
 
 sys_(kill, int pid, int sig)
 {
-    pcb_t target = NULL;
-    if (pid > 0) target = found_pcb(pid);
-    else if (pid == 0) target = get_current_task()->parent_group;
-    else return SYSCALL_FAULT_(ENOSYS);
-
-    if (target == NULL) return SYSCALL_FAULT_(ESRCH);
-    int ret = signal_send_process(target, sig);
-    return ret < 0 ? (uint64_t)ret : (uint64_t)ret;
+    return signal_kill(get_current_task()->parent_group, pid, sig);
 }
 
 sys_(tgkill, int tgid, int tid, int sig)
 {
-    pcb_t target = found_pcb(tgid);
-    if (target == NULL) return SYSCALL_FAULT_(ESRCH);
-    if (tid <= 0 || found_thread(target, tid) == NULL) return SYSCALL_FAULT_(ESRCH);
-
-    return signal_send_thread(target, tid, sig);
+    return signal_linux_tgkill(get_current_task()->parent_group, tgid, tid, sig);
 }
 
 extern fd_file_handle *fd_dup(fd_file_handle *src);
@@ -3278,7 +4507,8 @@ static int fd_dup_from(fd_file_handle *handle, int minfd, bool cloexec)
 
 sys_(fcntl, int fd, int cmd, uint64_t arg)
 {
-    if (fd < 0 || cmd < 0) return SYSCALL_FAULT_(EINVAL);
+    if (fd < 0) return SYSCALL_FAULT_(EBADF);
+    if (cmd < 0) return SYSCALL_FAULT_(EINVAL);
     FdOperation operation;
     int operation_error = operation.acquire(fd);
     if (operation_error) return SYSCALL_FAULT_(-operation_error);
@@ -3287,6 +4517,11 @@ sys_(fcntl, int fd, int cmd, uint64_t arg)
 
     switch (cmd)
     {
+    case 1033: // Linux F_ADD_SEALS.
+        if ((handle->flags & O_ACCMODE) != O_RDWR) return SYSCALL_FAULT_(EPERM);
+        return memfile_seals(handle->node, cmd, arg);
+    case 1034: // Linux F_GET_SEALS.
+        return memfile_seals(handle->node, cmd, arg);
     case F_GETFD: return (__atomic_load_n(&handle->flags, __ATOMIC_ACQUIRE) & O_CLOEXEC) ? FD_CLOEXEC : 0;
     case F_SETFD:
         if (arg & FD_CLOEXEC) __atomic_fetch_or(&handle->flags, uint64_t(O_CLOEXEC), __ATOMIC_RELEASE);
@@ -3304,6 +4539,7 @@ sys_(fcntl, int fd, int cmd, uint64_t arg)
     }
     case F_SETFL:
     {
+        if (socket_check_scope(handle->node) < 0) return SYSCALL_FAULT_(EACCES);
         uint64_t valid_flags = O_APPEND | O_DIRECT | O_NOATIME | O_NONBLOCK;
         int error = operation.set_status_flags(valid_flags, arg);
         if (error) return SYSCALL_FAULT_(-error);
@@ -3321,10 +4557,33 @@ sys_(fcntl, int fd, int cmd, uint64_t arg)
     case F_GETLK:
     case F_SETLK:
     case F_SETLKW:
+    {
+        LinuxFileLock request = {};
+        void *user = reinterpret_cast<void *>(arg);
+        if (!copy_from_user_pagedir(current_user_pagedir(), &request, user, sizeof(request)))
+            return SYSCALL_FAULT_(EFAULT);
+        uint64_t base = 0;
+        if (request.whence == SEEK_CUR)
+        {
+            FdPositionScope position;
+            int error = position.acquire(operation, NULL, false);
+            if (error) return SYSCALL_FAULT_(-error);
+            base = handle->offset;
+        }
+        else if (request.whence == SEEK_END)
+        {
+            vfs_update(handle->node);
+            base = handle->node->size;
+        }
+        int error = operation.record_lock(cmd, request, base);
+        if (error) return SYSCALL_FAULT_(-error);
+        if (cmd == F_GETLK && !copy_to_user_pagedir(current_user_pagedir(), user, &request, sizeof(request)))
+            return SYSCALL_FAULT_(EFAULT);
         return 0;
+    }
     default: break;
     }
-    return 0;
+    return SYSCALL_FAULT_(EINVAL);
 }
 
 sys_(fork)
@@ -3350,12 +4609,12 @@ sys_(clone3, struct clone_args *cl_args, size_t size)
 
     // pidfd is unused without CLONE_PIDFD; glibc also supplies parent_tid in
     // this field for clone fallback. Do not reject that otherwise valid call.
-    if (args.flags & (0x00001000ULL | 0x200000000ULL)) return SYSCALL_FAULT_(ENOSYS);
+    // CLONE_NEWTIME uses the high bit of the legacy signal byte, but
+    // clone3 supplies exit_signal separately. Leave TIME and PIDFD disabled.
+    if (args.flags & (0x80ULL | 0x00001000ULL | 0x200000000ULL)) return SYSCALL_FAULT_(ENOSYS);
     if (args.set_tid_size) return SYSCALL_FAULT_(ENOSYS);
-
-    uint64_t flags = args.flags;
-    if (args.exit_signal != 0 && (flags & 0xFF) == 0)
-        flags |= (args.exit_signal & 0xFF);
+    if ((args.flags & 0xff) || args.exit_signal > 64) return SYSCALL_FAULT_(EINVAL);
+    uint64_t flags = args.flags | args.exit_signal;
 
     uint64_t stack = args.stack;
     if (stack)
@@ -3371,9 +4630,15 @@ sys_(clone3, struct clone_args *cl_args, size_t size)
     return thread_clone(regs, flags, stack, parent_tid, child_tid, tls);
 }
 
+sys_(unshare, uint64_t flags)
+{
+    return process_unshare_user_namespace(flags);
+}
+
 sys_(get_tid)
 {
-    return get_current_task()->tid;
+    tcb_t task = get_current_task();
+    return linux_thread_tid(task, linux_process_scope(task->parent_group));
 }
 
 sys_(set_tid_address, int *tidptr)
@@ -3383,7 +4648,7 @@ sys_(set_tid_address, int *tidptr)
 
     task->clear_child_tid = (uint64_t)tidptr;
     task->tid_directory   = task->parent_group != NULL ? task->parent_group->pagedir : NULL;
-    return task->tid;
+    return linux_thread_tid(task, linux_process_scope(task->parent_group));
 }
 
 sys_(futex, uint32_t *uaddr, int op, uint32_t val, const struct timespec *timeout, uint32_t *uaddr2, uint32_t val3)
@@ -3467,51 +4732,56 @@ sys_(gettimeofday, struct timeval *tv, void *tz)
     return 0;
 }
 
+sys_(getrusage, int who, struct rusage *usage)
+{
+    // Linux uses 0 for the calling process, 1 for the calling thread and
+    // -1 for children. The latter is currently empty because retired child
+    // CPU totals are not retained after wait4 collection.
+    if (usage == NULL) return SYSCALL_FAULT_(EFAULT);
+    if (who != 0 && who != 1 && who != -1) return SYSCALL_FAULT_(EINVAL);
+
+    uint64_t runtime_ns = 0;
+    if (who != -1) runtime_ns = scheduler_cpu_time_ns(who == 0);
+    struct rusage result;
+    memset(&result, 0, sizeof(result));
+    result.ru_utime.tv_sec = (long)(runtime_ns / 1000000000ULL);
+    result.ru_utime.tv_usec = (long)((runtime_ns % 1000000000ULL) / 1000ULL);
+    if (!copy_to_user_pagedir(current_user_pagedir(), usage, &result, sizeof(result)))
+        return SYSCALL_FAULT_(EFAULT);
+    return 0;
+}
+
 sys_(clock_gettime, uint64_t arg0, struct timespec *ts)
 {
-    struct timespec kts;
-    memset(&kts, 0, sizeof(kts));
-
+    uint64_t nano;
     switch (arg0)
     {
     case 1:
     case 6:
-    case 4: {
-        uint64_t nano = bootNanoTime();
-        kts.tv_sec    = nano / 1000000000ULL;
-        kts.tv_nsec   = nano % 1000000000ULL;
-        if (ts != NULL && !copy_to_user_pagedir(current_user_pagedir(), ts, &kts, sizeof(kts)))
-            return SYSCALL_FAULT_(EFAULT);
-        return 0;
-    }
+    case 4:
+    case 7: nano = bootNanoTime(); break;
     case 0:
-    case 5: {
-        uint64_t now_ns = realtime_ns();
-        kts.tv_sec  = now_ns / 1000000000ULL;
-        kts.tv_nsec = now_ns % 1000000000ULL;
-        if (ts != NULL && !copy_to_user_pagedir(current_user_pagedir(), ts, &kts, sizeof(kts)))
-            return SYSCALL_FAULT_(EFAULT);
-        return 0;
+    case 5: nano = realtime_ns(); break;
+    case 2:
+    case 3: nano = scheduler_cpu_time_ns(arg0 == 2); break;
+    default: return SYSCALL_FAULT_(EINVAL);
     }
-    case 7: {
-        uint64_t nano = bootNanoTime();
-        kts.tv_sec    = nano / 1000000000ULL;
-        kts.tv_nsec   = nano % 1000000000ULL;
-        if (ts != NULL && !copy_to_user_pagedir(current_user_pagedir(), ts, &kts, sizeof(kts)))
-            return SYSCALL_FAULT_(EFAULT);
-        return 0;
-    }
-    default: write_serial_fmt("clock not supported(%d)\n", arg0); return SYSCALL_FAULT_(EINVAL);
-    }
+    struct timespec kts;
+    kts.tv_sec = nano / 1000000000ULL;
+    kts.tv_nsec = nano % 1000000000ULL;
+    if (!ts || !copy_to_user_pagedir(current_user_pagedir(), ts, &kts, sizeof(kts)))
+        return SYSCALL_FAULT_(EFAULT);
+    return 0;
 }
 
 sys_(clock_getres)
 {
+    if (arg0 > 7) return SYSCALL_FAULT_(EINVAL);
     struct timespec *ts = (struct timespec *)arg1;
-    if (ts == NULL) return SYSCALL_FAULT_(EINVAL);
+    if (ts == NULL) return 0;
     struct timespec kts;
     memset(&kts, 0, sizeof(kts));
-    kts.tv_nsec = 1000000;
+    kts.tv_nsec = arg0 == 2 || arg0 == 3 ? 1 : 1000000;
     if (!copy_to_user_pagedir(current_user_pagedir(), ts, &kts, sizeof(kts))) return SYSCALL_FAULT_(EFAULT);
     return 0;
 }
@@ -3552,8 +4822,9 @@ sys_(mkdir, char *name, uint64_t mode)
         free(npath);
         return SYSCALL_FAULT_(EEXIST);
     }
-    pcb_t process = get_current_task()->parent_group;
-    uint16_t create_mode = (uint16_t)(mode & 07777 & ~(process ? process->umask : 0));
+    tcb_t task = get_current_task();
+    pcb_t process = task->parent_group;
+    uint16_t create_mode = (uint16_t)(mode & 07777 & ~task_fs_umask(task));
     errno_t created = process && process->linux_abi ?
                       vfs_mkdir_leaf_mode(npath, create_mode, current_uid(), current_gid()) :
                       vfs_mkdir_mode(npath, create_mode, current_uid(), current_gid());
@@ -3579,8 +4850,8 @@ sys_(mkdir, char *name, uint64_t mode)
 sys_(bind, int fd, const struct sockaddr *addr, socklen_t addrlen)
 {
     if (addr == NULL) return SYSCALL_FAULT_(EINVAL);
-    if (addrlen < sizeof(struct sockaddr_nl) || addrlen > sizeof(struct sockaddr_in6)) return SYSCALL_FAULT_(EINVAL);
-    struct sockaddr_in6 kaddr;
+    if (addrlen < sizeof(sa_family_t) || addrlen > sizeof(struct sockaddr_storage)) return SYSCALL_FAULT_(EINVAL);
+    struct sockaddr_storage kaddr;
     memset(&kaddr, 0, sizeof(kaddr));
     if (!copy_from_user_pagedir(current_user_pagedir(), &kaddr, addr, addrlen)) return SYSCALL_FAULT_(EFAULT);
     if (!socket_address_length_valid((const struct sockaddr *)&kaddr, addrlen)) return SYSCALL_FAULT_(EINVAL);
@@ -3601,12 +4872,17 @@ sys_(lseek, int fd, int64_t offset, size_t whence)
     FdOperation descriptor_pin;
     int descriptor_error = descriptor_pin.acquire(fd);
     if (descriptor_error) return SYSCALL_FAULT_(-descriptor_error);
+    if (gfx_prime_is_file(descriptor_pin.get()->node))
+        return gfx_prime_seek(descriptor_pin.get()->node, offset, whence);
     FdPositionScope position;
     descriptor_error = position.acquire(descriptor_pin);
     if (descriptor_error) return SYSCALL_FAULT_(-descriptor_error);
     fd_file_handle *handle = descriptor_pin.get();
     if (unlikely(handle == NULL)) return SYSCALL_FAULT_(EBADF);
+    if (int error = vfs_check_caller_view(handle->node)) return SYSCALL_FAULT_(-error);
     if (handle->node->type & (file_socket | file_pipe)) return SYSCALL_FAULT_(ESPIPE);
+    if (whence != SEEK_SET && whence != SEEK_CUR && procfs_file_has_dynamic_size(handle->node))
+        return SYSCALL_FAULT_(EINVAL);
 
     uint64_t new_offset = 0;
     switch (whence)
@@ -3639,12 +4915,7 @@ sys_(lseek, int fd, int64_t offset, size_t whence)
 
 sys_(umask, uint64_t mask)
 {
-    pcb_t process = get_current_task()->parent_group;
-    if (process == NULL) return 0;
-
-    uint16_t old_mask = process->umask & 0777;
-    process->umask = (uint16_t)(mask & 0777);
-    return old_mask;
+    return task_fs_exchange_umask(get_current_task(), (uint16_t)mask);
 }
 
 static uint64_t select_common(int nfds, uint8_t *read, uint8_t *write, uint8_t *except,
@@ -3857,6 +5128,70 @@ sys_(pselect6, uint64_t nfds, fd_set *readfds, fd_set *writefds, fd_set *exceptf
 }
 
 
+struct linux_dirent64 {
+    uint64_t       d_ino;
+    int64_t        d_off;
+    unsigned short d_reclen;
+    unsigned char  d_type;
+    char           d_name[1];
+} __attribute__((packed));
+
+static uint64_t procfs_read_numeric_directory(fd_file_handle *handle, void *dents, size_t size,
+                                             bool native, bool &handled)
+{
+    ProcfsDirectoryEntry *entries = NULL;
+    size_t count = 0;
+    int result = procfs_numeric_directory_snapshot(handle->node, &entries, &count);
+    handled = result != 0;
+    if (result <= 0) return uint64_t(result);
+    size_t written = 0;
+    uint64_t returned = 0;
+    for (size_t index = 0; index < count; ++index)
+    {
+        const ProcfsDirectoryEntry &entry = entries[index];
+        if (entry.cookie <= handle->offset) continue;
+        size_t length = strlen(entry.name);
+        size_t reclen = native ? sizeof(struct dirent) : (offsetof(linux_dirent64, d_name) + length + 8) & ~size_t(7);
+        if (reclen > size - written)
+        {
+            returned = written ? written : SYSCALL_FAULT_(EINVAL);
+            break;
+        }
+        char record[sizeof(struct dirent)];
+        memset(record, 0, sizeof(record));
+        if (native)
+        {
+            auto *output = reinterpret_cast<struct dirent *>(record);
+            output->d_ino = entry.inode;
+            output->d_off = entry.cookie;
+            output->d_reclen = reclen;
+            output->d_type = entry.type;
+            strncpy(output->d_name, entry.name, sizeof(output->d_name) - 1);
+        }
+        else
+        {
+            auto *output = reinterpret_cast<linux_dirent64 *>(record);
+            output->d_ino = entry.inode;
+            output->d_off = entry.cookie;
+            output->d_reclen = reclen;
+            output->d_type = entry.type;
+            strncpy(output->d_name, entry.name, length);
+        }
+        // Snapshotting, allocation and copying user pages all occur outside
+        // the directory spin lock; only complete records advance the cookie.
+        if (!copy_to_user_pagedir(current_user_pagedir(), static_cast<uint8_t *>(dents) + written, record, reclen))
+        {
+            returned = written ? written : SYSCALL_FAULT_(EFAULT);
+            break;
+        }
+        written += reclen;
+        returned = written;
+        handle->offset = entry.cookie;
+    }
+    free(entries);
+    return returned;
+}
+
 sys_(getdents, int fd, struct dirent *dents, size_t size)
 {
     if (size == 0) return 0;
@@ -3873,7 +5208,17 @@ sys_(getdents, int fd, struct dirent *dents, size_t size)
     fd_file_handle *handle = descriptor_pin.get();
     if (unlikely(handle == NULL)) { return SYSCALL_FAULT_(EBADF); }
     if (handle->node->type != file_dir) { return SYSCALL_FAULT_(ENOTDIR); }
+    if (int error = check_directory_view(handle->node)) return SYSCALL_FAULT_(-error);
     if (!vfs_check_access(handle->node, NULL, IME_FILE_LIST)) return SYSCALL_FAULT_(vfs_last_error());
+    // Dynamic directories are opened before their new descriptor is installed.
+    // Refresh before consuming the cursor so /proc/self/fd includes this fd,
+    // and an intervening stat cannot insert it behind an existing read cursor.
+    // The position scope is preemptible; refresh may allocate and take VFS locks.
+    vfs_update(handle->node);
+    if (permissions_file_error()) return SYSCALL_FAULT_(permissions_file_error());
+    bool numeric_directory;
+    uint64_t numeric_result = procfs_read_numeric_directory(handle, dents, size, true, numeric_directory);
+    if (numeric_directory) return numeric_result;
     size_t   max_dents_num = size / sizeof(struct dirent);
     size_t   read_count    = 0;
     uint64_t offset        = 0;
@@ -3909,14 +5254,6 @@ sys_(getdents, int fd, struct dirent *dents, size_t size)
     return read_count * sizeof(struct dirent);
 }
 
-struct linux_dirent64 {
-    uint64_t       d_ino;
-    int64_t        d_off;
-    unsigned short d_reclen;
-    unsigned char  d_type;
-    char           d_name[1];
-} __attribute__((packed));
-
 sys_(getdents64, int fd, void *dents, size_t size)
 {
     if (size == 0) return 0;
@@ -3933,8 +5270,15 @@ sys_(getdents64, int fd, void *dents, size_t size)
     fd_file_handle *handle = descriptor_pin.get();
     if (unlikely(handle == NULL)) { return SYSCALL_FAULT_(EBADF); }
     if (handle->node->type != file_dir) { return SYSCALL_FAULT_(ENOTDIR); }
+    if (int error = check_directory_view(handle->node)) return SYSCALL_FAULT_(-error);
     if (!vfs_check_access(handle->node, NULL, IME_FILE_LIST)) return SYSCALL_FAULT_(vfs_last_error());
 
+    // Match getdents: publish current dynamic children before reading offsets.
+    vfs_update(handle->node);
+    if (permissions_file_error()) return SYSCALL_FAULT_(permissions_file_error());
+    bool numeric_directory;
+    uint64_t numeric_result = procfs_read_numeric_directory(handle, dents, size, false, numeric_directory);
+    if (numeric_directory) return numeric_result;
     size_t written = 0;
     size_t offset = 0;
     vfs_child_lock();
@@ -4018,20 +5362,9 @@ sys_(newfstatat, int dirfd, char *pathname, struct stat *buf, uint64_t flags)
         }
     }
 
-    char *resolved = at_resolve_pathname(dirfd, kpath != NULL ? kpath : (char *)"");
-    free(kpath);
-    if (resolved == NULL)
-    {
-        int error = vfs_last_error();
-        return SYSCALL_FAULT_(error > 0 ? error : ENOENT);
-    }
-
     struct stat kstat;
-    uint64_t ret = (flags & AT_SYMLINK_NOFOLLOW) ?
-                   lstat_kernel_path(resolved, &kstat) :
-                   stat_kernel_path(resolved, &kstat);
-
-    free(resolved);
+    uint64_t ret = stat_path_at(dirfd, kpath, !(flags & AT_SYMLINK_NOFOLLOW), &kstat);
+    free(kpath);
     if ((int64_t)ret < 0) return ret;
     return copy_stat_to_user(buf, &kstat);
 }
@@ -4072,12 +5405,8 @@ sys_(statx, int dirfd, char *pathname, uint64_t flags, uint64_t mask, struct sta
     }
     else
     {
-        char *resolved = at_resolve_pathname(dirfd, path ? path : (char *)"");
+        ret = stat_path_at(dirfd, path, !(flags & AT_SYMLINK_NOFOLLOW), &simple);
         free(path);
-        if (!resolved) return SYSCALL_FAULT_(vfs_last_error() ? vfs_last_error() : ENOENT);
-        ret = flags & AT_SYMLINK_NOFOLLOW ? lstat_kernel_path(resolved, &simple) :
-                                          stat_kernel_path(resolved, &simple);
-        free(resolved);
     }
     if ((int64_t)ret < 0) return ret;
 
@@ -4182,11 +5511,12 @@ sys_(unlink)
     if (npath == NULL) return SYSCALL_FAULT_(ENOMEM);
     vfs_node_t node  = vfs_open_no_follow(npath);
     if (node == NULL) { free(npath); return SYSCALL_FAULT_(ENOENT); }
-    if (node->type != file_none && node->type != file_symlink)
+    if (node->type == file_dir)
     {
         vfs_close(node);
         free(npath);
-        return SYSCALL_FAULT_(ENOTDIR);
+        // Linux reports EISDIR so libc remove() can retry with rmdir().
+        return SYSCALL_FAULT_(EISDIR);
     }
     size_t ret = vfs_delete_owned(node) == VFS_STATUS_SUCCESS ? 0 : SYSCALL_FAULT_(vfs_last_error());
     free(npath);
@@ -4219,8 +5549,11 @@ sys_(rmdir)
 
 sys_(unlinkat)
 {
+    constexpr int at_removedir = 0x200;
     int   dirfd = (int)arg0;
     char *name  = (char *)arg1;
+    int   flags = (int)arg2;
+    if (flags & ~at_removedir) return SYSCALL_FAULT_(EINVAL);
     if (name == NULL) return SYSCALL_FAULT_(EINVAL);
     char *path = NULL;
     int path_ret = resolve_user_path_at(dirfd, name, &path);
@@ -4233,11 +5566,12 @@ sys_(unlinkat)
         free(path);
         return SYSCALL_FAULT_(ENOENT);
     }
-    if (node->type != file_none && node->type != file_symlink)
+    bool remove_directory = (flags & at_removedir) != 0;
+    if (remove_directory ? node->type != file_dir : node->type == file_dir)
     {
         vfs_close(node);
         free(path);
-        return SYSCALL_FAULT_(ENOTDIR);
+        return SYSCALL_FAULT_(remove_directory ? ENOTDIR : EISDIR);
     }
 
     uint64_t ret = vfs_delete_owned(node) == VFS_STATUS_SUCCESS ? 0 : SYSCALL_FAULT_(vfs_last_error());
@@ -4274,6 +5608,13 @@ sys_(access, char *filename)
     if (busybox_debug_current_linux_abi())
     {
         write_serial_fmt("[busybox-debug] access path=%s ret=%lld\n", path, (long long)stat_ret);
+    }
+    if (!strncmp(path, "/proc/self/ns/", sizeof("/proc/self/ns/") - 1))
+    {
+        tcb_t task = get_current_task();
+        if (task && task->parent_group && !strcmp(task->parent_group->name, "code"))
+            try_write_serial_fmt("[linux-ns-access] pid=%llu path=%s ret=%lld\n",
+                                 task->parent_group->pid, path, (long long)stat_ret);
     }
     free(path);
     return stat_ret;
@@ -4335,20 +5676,7 @@ sys_(faccessat2)
 
 sys_(openat)
 {
-    int      dirfd = arg0;
-    char    *name  = (char *)arg1;
-    uint64_t flags = arg2;
-    uint64_t mode  = arg3;
-
-    char *path = NULL;
-    int path_ret = resolve_user_path_at(dirfd, name, &path);
-    if (path_ret < 0) return SYSCALL_FAULT_((int)-path_ret);
-
-    uint64_t ret = open_kernel_path(path, flags, mode);
-
-    free(path);
-
-    return ret;
+    return open_user_path_at(int(arg0), (char *)arg1, arg2, arg3);
 }
 
 sys_(mkdirat, int dirfd, char *pathname, uint64_t mode)
@@ -4365,8 +5693,9 @@ sys_(mkdirat, int dirfd, char *pathname, uint64_t mode)
         return SYSCALL_FAULT_(EEXIST);
     }
 
-    pcb_t process = get_current_task()->parent_group;
-    uint16_t create_mode = (uint16_t)(mode & 07777 & ~(process ? process->umask : 0));
+    tcb_t task = get_current_task();
+    pcb_t process = task->parent_group;
+    uint16_t create_mode = (uint16_t)(mode & 07777 & ~task_fs_umask(task));
     errno_t ret = process && process->linux_abi ?
                   vfs_mkdir_leaf_mode(resolved, create_mode, current_uid(), current_gid()) : vfs_mkdir(resolved);
     free(resolved);
@@ -4477,10 +5806,12 @@ sys_(pread, int fd, uint8_t *buffer, size_t size, uint64_t offset)
     if (operation_error) return SYSCALL_FAULT_(-operation_error);
     fd_file_handle *handle = operation.get();
     if (handle == NULL || handle->node == NULL) return SYSCALL_FAULT_(EBADF);
+    if (int error = vfs_check_caller_view(handle->node)) return SYSCALL_FAULT_(-error);
     if (handle->node->type & file_socket) return SYSCALL_FAULT_(ESPIPE);
     if (handle->node->type & file_pipe) return SYSCALL_FAULT_(ESPIPE);
 
-    if (handle->node->size != (uint64_t)-1 && offset >= handle->node->size) return 0;
+    if (handle->node->size != (uint64_t)-1 && offset >= handle->node->size && !procfs_file_has_dynamic_size(handle->node))
+        return 0;
 
     int64_t ret = read_to_user_buffer(handle, buffer, size, false, (size_t)offset, false);
     return ret < 0 ? SYSCALL_FAULT_((int)-ret) : (uint64_t)ret;
@@ -4507,8 +5838,17 @@ sys_(pwrite, int fd, uint8_t *buffer, size_t size, int64_t offset)
     return ret < 0 ? SYSCALL_FAULT_((int)-ret) : (uint64_t)ret;
 }
 
+static bool linux_caller_in_user_namespace()
+{
+    tcb_t task = get_current_task();
+    return task && linux_credential_user_namespace(task->linux_credential);
+}
+
 sys_(mount, char *dev_name, char *dir_name, char *type, uint64_t flags, void *data)
 {
+    // This entry mutates the global mount tree. User namespace capabilities
+    // cannot authorize operations on it.
+    if (linux_caller_in_user_namespace()) return SYSCALL_FAULT_(EPERM);
     // Namespace moves, bind mounts and remount flags need separate lifetime support.
     if (flags & ~uint64_t(MS_RDONLY)) return SYSCALL_FAULT_(EOPNOTSUPP);
     if (dir_name == NULL) return SYSCALL_FAULT_(EINVAL);
@@ -4590,63 +5930,30 @@ mount:
 
 sys_(setpgid, int pid, int pgid)
 {
-    pcb_t process = pid == 0 ? get_current_task()->parent_group : found_pcb(pid);
-    if (process == NULL || process->status == DEATH) { return SYSCALL_FAULT_(ESRCH); }
-    if (pgid == 0) { pgid = process->pid; }
-    process->pid = pgid;
-
-    // Keep the controlling tty foreground pgrp in sync for Linux userland job control.
-    tcb_t current = get_current_task();
-    if (current != NULL && current->parent_group == process)
-    {
-        for (int fd = 0; fd <= 2; fd++)
-        {
-            FdOperation descriptor_pin;
-            int descriptor_error = descriptor_pin.acquire(fd);
-            if (descriptor_error == -ENOMEM) return SYSCALL_FAULT_(ENOMEM);
-            fd_file_handle *handle = descriptor_pin.get();
-            if (handle == NULL || handle->node == NULL) continue;
-            vfs_ioctl(handle->node, TIOCSPGRP, &pgid);
-        }
-    }
-    return 0;
+    return process_set_group(pid, pgid);
 }
 
 sys_(getpgid)
 {
-    size_t pid     = arg0;
-    pcb_t  process = pid == 0 ? get_current_task()->parent_group : found_pcb(pid);
-    if (process == NULL || process->status == DEATH) { return SYSCALL_FAULT_(ESRCH); }
-    return process->pid;
+    return process_query_identity((int)arg0, false);
 }
 
 sys_(setsid)
 {
-    pcb_t process = get_current_task()->parent_group;
-    if (process == NULL) return SYSCALL_FAULT_(ESRCH);
-    return process->pid;
+    return process_new_session();
 }
 
 sys_(getsid, int pid)
 {
-    pcb_t process = pid == 0 ? get_current_task()->parent_group : found_pcb(pid);
-    if (process == NULL || process->status == DEATH) return SYSCALL_FAULT_(ESRCH);
-    return process->pid;
+    return process_query_identity(pid, true);
 }
 
 
 sys_(getgroups, int count, int *gid_list)
 {
     if (count < 0) return SYSCALL_FAULT_(EINVAL);
-    if (count > 0)
-    {
-        if (gid_list == NULL) return SYSCALL_FAULT_(EINVAL);
-        int gid = (int)current_gid();
-        if (!copy_to_user_pagedir(current_user_pagedir(), gid_list, &gid, sizeof(gid)))
-            return SYSCALL_FAULT_(EFAULT);
-        return 1;
-    }
-    return 1;
+    (void)gid_list;
+    return 0;
 }
 
 sys_(setgroups, int count, const int *gid_list)
@@ -4672,24 +5979,42 @@ sys_(flock, int fd, int operation)
 
 sys_(chroot, char *path)
 {
+    tcb_t task = get_current_task();
+    if (!task || !task->parent_group || !task->parent_group->linux_abi) return SYSCALL_FAULT_(ENOSYS);
+    if (!linux_task_can_chroot(*task->parent_group, task->linux_credential)) return SYSCALL_FAULT_(EPERM);
     if (path == NULL) return SYSCALL_FAULT_(EINVAL);
 
     char *kpath = NULL;
-    int ret = copy_string_from_user(&kpath, path, USER_PATH_MAX);
-    if (ret < 0) return SYSCALL_FAULT_((int)-ret);
-
-    char *resolved = vfs_cwd_path_build(kpath);
+    int error = copy_string_from_user(&kpath, path, USER_PATH_MAX);
+    if (error) return SYSCALL_FAULT_(-error);
+    FsPathSnapshot paths;
+    error = paths.acquire(task);
+    vfs_node_t node = nullptr;
+    if (!error && !paths.restricted() && exact_directory_path(kpath, "/proc/self/fdinfo"))
+    {
+        // A short-lived helper can choose its own procfs fdinfo directory.
+        // It is read-only and cannot contain a subdirectory. The ordinary
+        // scoped walker still refuses dynamic links, including procfs/self.
+        vfs_node_t proc = vfs_open_scoped(paths.root(), paths.root(), "/proc", true);
+        int found = proc ? procfs_retain_self_directory(proc, ProcfsSelfDirectory::DescriptorInfo, node) :
+                           -vfs_last_error();
+        if (proc) vfs_close(proc);
+        if (found < 0) error = found;
+        else if (!found) error = -ENOENT;
+    }
+    else if (!error)
+    {
+        node = vfs_open_scoped(paths.root(), paths.cwd(), kpath, true);
+        if (!node) error = -vfs_last_error();
+    }
     free(kpath);
-    if (resolved == NULL) return SYSCALL_FAULT_(ENOMEM);
+    if (error) return SYSCALL_FAULT_(-error);
 
-    vfs_node_t node = vfs_open(resolved);
-    free(resolved);
-    if (node == NULL) return SYSCALL_FAULT_(ENOENT);
-
-    bool is_dir = (node->type & file_dir) != 0;
+    if (!(node->type & file_dir)) error = -ENOTDIR;
+    else if (!vfs_check_access(node, NULL, IME_FILE_LIST)) error = -vfs_last_error();
+    else error = task_fs_set_root(task, paths, node);
     vfs_close(node);
-    if (!is_dir) return SYSCALL_FAULT_(ENOTDIR);
-    return current_uid() == 0 ? 0 : SYSCALL_FAULT_(EPERM);
+    return error ? SYSCALL_FAULT_(-error) : 0;
 }
 
 char *get_parent_path(const char *path) {
@@ -4982,6 +6307,7 @@ sys_(linkat, int olddirfd, char *oldpath, int newdirfd, char *newpath, int flags
 
 sys_(umount2)
 {
+    if (linux_caller_in_user_namespace()) return SYSCALL_FAULT_(EPERM);
     char *user_path = NULL;
     int ret = copy_string_from_user(&user_path, (char *)arg0, USER_PATH_MAX);
     if (ret < 0) return SYSCALL_FAULT_((int)-ret);
@@ -4998,65 +6324,38 @@ sys_(umount2)
     return status;
 }
 
-sys_(readlink)
-{
-    char    *path = (char *)arg0;
-    char    *buf  = (char *)arg1;
-    uint64_t size = arg2;
-    if (path == NULL || buf == NULL || size == 0) { return SYSCALL_FAULT_(EINVAL); }
-
-    char *kpath = NULL;
-    int ret = copy_string_from_user(&kpath, path, USER_PATH_MAX);
-    if (ret < 0) return SYSCALL_FAULT_((int)-ret);
-
-    char *resolved = vfs_cwd_path_build(kpath);
-    free(kpath);
-    if (resolved == NULL) return SYSCALL_FAULT_(ENOMEM);
-
-    vfs_node_t node = vfs_open_no_follow(resolved);
-    free(resolved);
-    if (node == NULL) { return SYSCALL_FAULT_(ENOENT); }
-    if (!(node->type & file_symlink))
-    {
-        vfs_close(node);
-        return SYSCALL_FAULT_(EINVAL);
-    }
-
-    size_t copy_size = MIN((size_t)size, USER_PATH_MAX);
-    char *kbuf = (char *)malloc(copy_size);
-    if (kbuf == NULL)
-    {
-        vfs_close(node);
-        return SYSCALL_FAULT_(ENOMEM);
-    }
-
-    size_t read = vfs_readlink(node, kbuf, copy_size);
-    vfs_close(node);
-    if (read == (size_t)VFS_STATUS_FAILED)
-    {
-        free(kbuf);
-        return SYSCALL_FAULT_(vfs_last_error());
-    }
-    if (!copy_to_user_pagedir(current_user_pagedir(), buf, kbuf, read))
-    {
-        free(kbuf);
-        return SYSCALL_FAULT_(EFAULT);
-    }
-    free(kbuf);
-    return read;
-}
-
-sys_(readlinkat, int dirfd, char *path, char *buf, size_t size)
+static uint64_t readlink_path_at(int dirfd, char *path, char *buf, size_t size)
 {
     if (path == NULL || buf == NULL || size == 0) return SYSCALL_FAULT_(EINVAL);
 
-    char *resolved = NULL;
-    int path_ret = resolve_user_path_at(dirfd, path, &resolved);
-    if (path_ret < 0) return SYSCALL_FAULT_((int)-path_ret);
+    char *kpath = NULL;
+    int error = copy_string_from_user(&kpath, path, USER_PATH_MAX);
+    if (error) return SYSCALL_FAULT_(-error);
 
-    vfs_node_t node = vfs_open_no_follow(resolved);
-    free(resolved);
-    if (node == NULL) return SYSCALL_FAULT_(ENOENT);
+    tcb_t task = get_current_task();
+    FsPathSnapshot paths;
+    vfs_node_t node = nullptr;
+    if (task_fs_is_restricted(task))
+    {
+        error = paths.acquire(task);
+        if (!error)
+        {
+            node = open_scoped_at(paths, dirfd, kpath, false);
+            if (!node) error = -vfs_last_error();
+        }
+    }
+    else
+    {
+        char *resolved = at_resolve_pathname(dirfd, kpath);
+        if (resolved)
+        {
+            node = vfs_open_no_follow(resolved);
+            free(resolved);
+        }
+        if (!node) error = -ENOENT;
+    }
+    free(kpath);
+    if (error) return SYSCALL_FAULT_(-error);
     if (!(node->type & file_symlink))
     {
         vfs_close(node);
@@ -5065,56 +6364,118 @@ sys_(readlinkat, int dirfd, char *path, char *buf, size_t size)
 
     size_t copy_size = MIN(size, USER_PATH_MAX);
     char *kbuf = (char *)malloc(copy_size);
-    if (kbuf == NULL)
+    if (!kbuf)
     {
         vfs_close(node);
         return SYSCALL_FAULT_(ENOMEM);
     }
 
-    size_t read = vfs_readlink(node, kbuf, copy_size);
+    ssize_t read;
+    if (paths.restricted()) read = vfs_readlink_scoped(paths.root(), node, kbuf, copy_size);
+    else
+    {
+        size_t bytes = vfs_readlink(node, kbuf, copy_size);
+        read = bytes == size_t(VFS_STATUS_FAILED) ? -vfs_last_error() : ssize_t(bytes);
+    }
     vfs_close(node);
-    if (read == (size_t)VFS_STATUS_FAILED)
-    {
-        free(kbuf);
-        return SYSCALL_FAULT_(vfs_last_error());
-    }
-    if (!copy_to_user_pagedir(current_user_pagedir(), buf, kbuf, read))
-    {
-        free(kbuf);
-        return SYSCALL_FAULT_(EFAULT);
-    }
+    if (read >= 0 && !copy_to_user_pagedir(current_user_pagedir(), buf, kbuf, size_t(read))) read = -EFAULT;
     free(kbuf);
     return read;
 }
 
+sys_(readlink)
+{
+    return readlink_path_at(AT_FDCWD, (char *)arg0, (char *)arg1, arg2);
+}
+
+sys_(readlinkat, int dirfd, char *path, char *buf, size_t size)
+{
+    return readlink_path_at(dirfd, path, buf, size);
+}
+
 sys_(prlimit64, int pid, uint64_t resource, struct rlimit *new_limit, struct rlimit *old_limit)
 {
+    constexpr uint64_t linux_rlimit_data = 2;
     constexpr uint64_t linux_rlimit_stack = 3;
-    if (pid != 0)
+    pcb_t caller = get_current_task()->parent_group;
+    auto *observer = linux_process_scope(caller);
+    if (pid != 0 && pid != linux_process_pid(caller, observer))
     {
-        pcb_t process = found_pcb(pid);
-        if (process == NULL || process->status == DEATH) return SYSCALL_FAULT_(ESRCH);
-        if (process != get_current_task()->parent_group) return SYSCALL_FAULT_(EPERM);
+        if (process_query_identity(pid, false) < 0) return SYSCALL_FAULT_(ESRCH);
+        return SYSCALL_FAULT_(EPERM);
     }
 
+    struct rlimit requested;
     if (new_limit != NULL)
     {
-        struct rlimit ignored;
-        if (!copy_from_user_pagedir(current_user_pagedir(), &ignored, new_limit, sizeof(ignored)))
+        if (!copy_from_user_pagedir(current_user_pagedir(), &requested, new_limit, sizeof(requested)))
             return SYSCALL_FAULT_(EFAULT);
     }
 
-    if (old_limit != NULL)
+    if (resource != linux_rlimit_data)
     {
-        // Report the actual fixed stack reservation. libc uses the soft
-        // stack limit at startup to size its default pthread stacks.
-        uint64_t limit = resource == linux_rlimit_stack ? BIG_USER_STACK : 1024ULL * 1024ULL * 1024ULL;
-        struct rlimit current = {limit, limit};
-        if (!copy_to_user_pagedir(current_user_pagedir(), old_limit, &current, sizeof(current)))
-            return SYSCALL_FAULT_(EFAULT);
+        if (new_limit != NULL) return SYSCALL_FAULT_(EOPNOTSUPP);
+        if (old_limit != NULL)
+        {
+            // Report the actual fixed stack reservation. libc uses the soft
+            // stack limit at startup to size its default pthread stacks.
+            uint64_t limit = resource == linux_rlimit_stack ? BIG_USER_STACK : 1024ULL * 1024ULL * 1024ULL;
+            struct rlimit current = {limit, limit};
+            if (!copy_to_user_pagedir(current_user_pagedir(), old_limit, &current, sizeof(current)))
+                return SYSCALL_FAULT_(EFAULT);
+        }
+        return 0;
     }
 
-    return 0;
+    if (new_limit != NULL && requested.rlim_cur > requested.rlim_max)
+        return SYSCALL_FAULT_(EINVAL);
+
+    for (;;)
+    {
+        struct rlimit previous;
+        {
+            MmOperationScope operation;
+            previous = linux_data_limit_current(caller);
+        }
+        if (new_limit != NULL && requested.rlim_max > previous.rlim_max)
+            return SYSCALL_FAULT_(EPERM);
+        if (old_limit != NULL &&
+            !copy_to_user_pagedir(current_user_pagedir(), old_limit, &previous, sizeof(previous)))
+            return SYSCALL_FAULT_(EFAULT);
+
+        if (new_limit == NULL) return 0;
+
+        bool retry = false;
+        {
+            MmOperationScope operation;
+            struct rlimit current = linux_data_limit_current(caller);
+            if (current.rlim_cur != previous.rlim_cur || current.rlim_max != previous.rlim_max)
+            {
+                retry = true;
+            }
+            else if (requested.rlim_max > current.rlim_max)
+            {
+                return SYSCALL_FAULT_(EPERM);
+            }
+            else
+            {
+                caller->linux_rlimit_data_current = requested.rlim_cur;
+                caller->linux_rlimit_data_max = requested.rlim_max;
+                caller->linux_rlimit_data_initialized = true;
+            }
+        }
+        if (!retry) return 0;
+    }
+}
+
+sys_(memfd_create, const char *name, unsigned flags)
+{
+    char *label = NULL;
+    int result = copy_string_from_user(&label, name, 250);
+    if (result < 0) return SYSCALL_FAULT_(result == -ENAMETOOLONG ? EINVAL : -result);
+    result = memfile_create(label, flags, current_uid(), current_gid());
+    free(label);
+    return result;
 }
 
 sys_(ftruncate, int fd, uint64_t length)
@@ -5129,6 +6490,26 @@ sys_(ftruncate, int fd, uint64_t length)
     if (handle->node->type == file_dir) return SYSCALL_FAULT_(EISDIR);
     if (vfs_resize(handle->node, length) != VFS_STATUS_SUCCESS) return SYSCALL_FAULT_(vfs_last_error());
     return 0;
+}
+
+sys_(fallocate, int fd, int mode, int64_t offset, int64_t length)
+{
+    if (fd < 0) return SYSCALL_FAULT_(EBADF);
+    if (offset < 0 || length <= 0) return SYSCALL_FAULT_(EINVAL);
+    if (uint64_t(length) > uint64_t(INT64_MAX) - uint64_t(offset)) return SYSCALL_FAULT_(EFBIG);
+    FdOperation operation;
+    int operation_error = operation.acquire(fd);
+    if (operation_error) return SYSCALL_FAULT_(-operation_error);
+    fd_file_handle *handle = operation.get();
+    if (handle == NULL || handle->node == NULL) return SYSCALL_FAULT_(EBADF);
+    uint64_t flags = __atomic_load_n(&handle->flags, __ATOMIC_ACQUIRE);
+    if ((flags & O_PATH) || (flags & O_ACCMODE) == O_RDONLY) return SYSCALL_FAULT_(EBADF);
+    if (handle->node->type & file_dir) return SYSCALL_FAULT_(EISDIR);
+    if (!vfs_check_access(handle->node, NULL, IME_FILE_WRITE)) return SYSCALL_FAULT_(vfs_last_error());
+    // Unimplemented allocation modes and filesystem backends remain explicit
+    // errors. Success for memfd means the complete range owns physical frames.
+    if (mode != 0) return SYSCALL_FAULT_(EOPNOTSUPP);
+    return uint64_t(memfile_allocate(handle->node, uint64_t(offset), uint64_t(length)));
 }
 
 sys_(fsync, int fd)
@@ -5222,14 +6603,33 @@ sys_(getrandom, void *buf, size_t buflen, uint64_t flags)
 }
 
 
+static LinuxLegacyIds linux_current_legacy_ids()
+{
+    tcb_t task = get_current_task();
+    if (task && task->task_level == TASK_APPLICATION_LEVEL && task->parent_group)
+        return permissions_linux_legacy_ids(*task->parent_group);
+    UserInfo *user = task_effective_user();
+    return {{user_uid(user)}, {user_gid(user)}};
+}
+
+// Translate only ABI-visible values. Native inode ownership still uses native IDs.
+static LinuxAbiIds linux_current_abi_ids()
+{
+    tcb_t task = get_current_task();
+    if (task && task->task_level == TASK_APPLICATION_LEVEL && task->parent_group)
+        return linux_task_abi_ids(*task->parent_group, task->linux_credential);
+    UserInfo *user = task_effective_user();
+    return linux_initial_abi_ids(linux_legacy_kernel_ids({{user_uid(user)}, {user_gid(user)}}));
+}
+
 sys_(getuid)
 {
-    return current_uid();
+    return linux_current_abi_ids().uid.real;
 }
 
 sys_(getgid)
 {
-    return current_gid();
+    return linux_current_abi_ids().gid.real;
 }
 
 sys_(setuid, uint32_t uid)
@@ -5261,11 +6661,12 @@ sys_(setresuid, uint32_t ruid, uint32_t euid, uint32_t suid)
 
 sys_(getresuid, uint32_t *ruid, uint32_t *euid, uint32_t *suid)
 {
-    uint32_t uid = current_uid();
+    const auto uid = linux_current_abi_ids().uid;
     page_directory_t *pagedir = current_user_pagedir();
-    if (ruid != NULL && !copy_to_user_pagedir(pagedir, ruid, &uid, sizeof(uid))) return SYSCALL_FAULT_(EFAULT);
-    if (euid != NULL && !copy_to_user_pagedir(pagedir, euid, &uid, sizeof(uid))) return SYSCALL_FAULT_(EFAULT);
-    if (suid != NULL && !copy_to_user_pagedir(pagedir, suid, &uid, sizeof(uid))) return SYSCALL_FAULT_(EFAULT);
+    if (ruid != NULL && !copy_to_user_pagedir(pagedir, ruid, &uid.real, sizeof(uid.real))) return SYSCALL_FAULT_(EFAULT);
+    if (euid != NULL && !copy_to_user_pagedir(pagedir, euid, &uid.effective, sizeof(uid.effective)))
+        return SYSCALL_FAULT_(EFAULT);
+    if (suid != NULL && !copy_to_user_pagedir(pagedir, suid, &uid.saved, sizeof(uid.saved))) return SYSCALL_FAULT_(EFAULT);
     return 0;
 }
 
@@ -5279,11 +6680,12 @@ sys_(setresgid, uint32_t rgid, uint32_t egid, uint32_t sgid)
 
 sys_(getresgid, uint32_t *rgid, uint32_t *egid, uint32_t *sgid)
 {
-    uint32_t gid = current_gid();
+    const auto gid = linux_current_abi_ids().gid;
     page_directory_t *pagedir = current_user_pagedir();
-    if (rgid != NULL && !copy_to_user_pagedir(pagedir, rgid, &gid, sizeof(gid))) return SYSCALL_FAULT_(EFAULT);
-    if (egid != NULL && !copy_to_user_pagedir(pagedir, egid, &gid, sizeof(gid))) return SYSCALL_FAULT_(EFAULT);
-    if (sgid != NULL && !copy_to_user_pagedir(pagedir, sgid, &gid, sizeof(gid))) return SYSCALL_FAULT_(EFAULT);
+    if (rgid != NULL && !copy_to_user_pagedir(pagedir, rgid, &gid.real, sizeof(gid.real))) return SYSCALL_FAULT_(EFAULT);
+    if (egid != NULL && !copy_to_user_pagedir(pagedir, egid, &gid.effective, sizeof(gid.effective)))
+        return SYSCALL_FAULT_(EFAULT);
+    if (sgid != NULL && !copy_to_user_pagedir(pagedir, sgid, &gid.saved, sizeof(gid.saved))) return SYSCALL_FAULT_(EFAULT);
     return 0;
 }
 
@@ -5303,12 +6705,12 @@ sys_(setfsgid, uint32_t gid)
 
 sys_(geteuid)
 {
-    return current_uid();
+    return linux_current_abi_ids().uid.effective;
 }
 
 sys_(getegid)
 {
-    return current_gid();
+    return linux_current_abi_ids().gid.effective;
 }
 
 #define LINUX_CAPABILITY_VERSION_1 0x19980330U
@@ -5324,6 +6726,37 @@ static int linux_capability_u32s(uint32_t version)
     case LINUX_CAPABILITY_VERSION_3: return 2;
     default: return 0;
     }
+}
+
+static void linux_legacy_capability_words(uint32_t uid, struct user_cap_data (&data)[2])
+{
+    // Preserve the fixed initial-namespace ABI projection. These bits do not
+    // confer authority in a noninitial user namespace.
+    if (uid == 0)
+    {
+        data[0].effective = 0xffffffffU;
+        data[0].permitted = 0xffffffffU;
+        data[1].effective = 0x000001ffU;
+        data[1].permitted = 0x000001ffU;
+    }
+}
+
+static bool linux_capability_targets_self(int pid, tcb_t task)
+{
+    return pid == 0 || (pid > 0 && task && linux_thread_tid(task, linux_process_scope(task->parent_group)) == pid);
+}
+
+static void linux_pack_capability_words(const LinuxCapabilitySets &sets, struct user_cap_data (&data)[2])
+{
+    data[0] = {uint32_t(sets.effective), uint32_t(sets.permitted), uint32_t(sets.inheritable)};
+    data[1] = {uint32_t(sets.effective >> 32), uint32_t(sets.permitted >> 32), uint32_t(sets.inheritable >> 32)};
+}
+
+static LinuxCapabilitySets linux_unpack_capability_words(const struct user_cap_data (&data)[2])
+{
+    return {data[0].effective | (uint64_t(data[1].effective) << 32),
+            data[0].permitted | (uint64_t(data[1].permitted) << 32),
+            data[0].inheritable | (uint64_t(data[1].inheritable) << 32)};
 }
 
 sys_(capget, struct user_cap_header *header, struct user_cap_data *data)
@@ -5343,25 +6776,29 @@ sys_(capget, struct user_cap_header *header, struct user_cap_data *data)
         return SYSCALL_FAULT_(EINVAL);
     }
     if (kheader.pid < 0) return SYSCALL_FAULT_(EINVAL);
-    if (kheader.pid > 0)
+    tcb_t task = get_current_task();
+    LinuxCapabilitySets sets;
+    bool scoped = task && linux_credential_capabilities(task->linux_credential, sets);
+    if (scoped)
+    {
+        if (!linux_capability_targets_self(kheader.pid, task)) return SYSCALL_FAULT_(EPERM);
+    }
+    else if (task && linux_process_scope(task->parent_group))
+    {
+        if (!linux_capability_targets_self(kheader.pid, task)) return SYSCALL_FAULT_(ESRCH);
+    }
+    else if (kheader.pid > 0)
     {
         pcb_t process = found_pcb(kheader.pid);
         if (process == NULL || process->status == DEATH) return SYSCALL_FAULT_(ESRCH);
     }
     if (data == NULL) return 0;
 
-    struct user_cap_data kdata[2];
-    memset(kdata, 0, sizeof(kdata));
-    if (current_uid() == 0)
-    {
-        kdata[0].effective = 0xffffffffU;
-        kdata[0].permitted = 0xffffffffU;
-        if (u32s > 1)
-        {
-            kdata[1].effective = 0x000001ffU;
-            kdata[1].permitted = 0x000001ffU;
-        }
-    }
+    struct user_cap_data kdata[2] = {};
+    if (scoped)
+        linux_pack_capability_words(sets, kdata);
+    else
+        linux_legacy_capability_words(linux_current_legacy_ids().uid.value, kdata);
 
     if (!copy_to_user_pagedir(current_user_pagedir(), data, kdata, sizeof(struct user_cap_data) * (size_t)u32s))
         return SYSCALL_FAULT_(EFAULT);
@@ -5370,19 +6807,57 @@ sys_(capget, struct user_cap_header *header, struct user_cap_data *data)
 
 sys_(capset, struct user_cap_header *header, struct user_cap_data *data)
 {
-    if (header == NULL || data == NULL) return SYSCALL_FAULT_(EINVAL);
+    if (header == NULL) return SYSCALL_FAULT_(EFAULT);
 
+    page_directory_t *pagedir = current_user_pagedir();
     struct user_cap_header kheader;
-    if (!copy_from_user_pagedir(current_user_pagedir(), &kheader, header, sizeof(kheader)))
+    if (!copy_from_user_pagedir(pagedir, &kheader, header, sizeof(kheader)))
         return SYSCALL_FAULT_(EFAULT);
-    if (linux_capability_u32s(kheader.version) == 0) return SYSCALL_FAULT_(EINVAL);
-    if (kheader.pid < 0) return SYSCALL_FAULT_(EINVAL);
-    if (kheader.pid > 0)
+    int u32s = linux_capability_u32s(kheader.version);
+    if (u32s == 0)
     {
-        pcb_t process = found_pcb(kheader.pid);
-        if (process == NULL || process->status == DEATH) return SYSCALL_FAULT_(ESRCH);
+        kheader.version = LINUX_CAPABILITY_VERSION_3;
+        if (!copy_to_user_pagedir(pagedir, &header->version, &kheader.version, sizeof(kheader.version)))
+            return SYSCALL_FAULT_(EFAULT);
+        return SYSCALL_FAULT_(EINVAL);
     }
-    return current_uid() == 0 ? 0 : SYSCALL_FAULT_(EPERM);
+    tcb_t task = get_current_task();
+    if (!linux_capability_targets_self(kheader.pid, task)) return SYSCALL_FAULT_(EPERM);
+
+    // In version 1 the unprovided high word stays zero.
+    struct user_cap_data requested[2] = {};
+    if (data == NULL || !copy_from_user_pagedir(pagedir, requested, data, sizeof(requested[0]) * (size_t)u32s))
+        return SYSCALL_FAULT_(EFAULT);
+
+    LinuxCredential *original = task ? task->linux_credential : NULL;
+    if (linux_credential_user_namespace(original))
+    {
+        LinuxCredential *replacement = NULL;
+        int error = linux_credential_reduce_capabilities(original, linux_unpack_capability_words(requested), replacement);
+        if (error) return SYSCALL_FAULT_(-error);
+
+        // Only the running thread can replace its own reference. Procfs pins
+        // a credential under the queue lock; exec detaches only after quiescence.
+        auto *queue = task->parent_group->thread_queue;
+        bool irq = are_interrupts_enabled();
+        close_interrupt;
+        spin_lock(&queue->lock);
+        task->linux_credential = replacement;
+        spin_unlock(&queue->lock);
+        if (irq) open_interrupt;
+        linux_credential_release(original);
+        return 0;
+    }
+
+    struct user_cap_data current[2] = {};
+    linux_legacy_capability_words(linux_current_legacy_ids().uid.value, current);
+    for (int i = 0; i < u32s; ++i)
+    {
+        if (requested[i].effective != current[i].effective || requested[i].permitted != current[i].permitted ||
+            requested[i].inheritable != current[i].inheritable)
+            return SYSCALL_FAULT_(EPERM);
+    }
+    return 0;
 }
 
 sys_(sysinfo, struct sysinfo *info)
@@ -5393,7 +6868,7 @@ sys_(sysinfo, struct sysinfo *info)
     memset(&kinfo, 0, sizeof(kinfo));
     kinfo.uptime   = (int64_t)(bootNanoTime() / 1000000000ULL);
     kinfo.totalram = frame_allocator.origin_frames * PAGE_SIZE;
-    kinfo.freeram  = frame_allocator.usable_frames * PAGE_SIZE;
+    kinfo.freeram  = buddy_free_page_count() * PAGE_SIZE;
     kinfo.procs    = pcb_group_queue != NULL && pcb_group_queue->size > UINT16_MAX ? UINT16_MAX :
                      pcb_group_queue != NULL                                      ? (uint16_t)pcb_group_queue->size
                                                                                   : 0;
@@ -5788,7 +7263,8 @@ sys_(fsopen, char *fsname, uint32_t flags)
 
 sys_(getppid)
 {
-    return get_current_task()->parent_group->parent_task->pid;
+    pcb_t process = get_current_task()->parent_group;
+    return linux_process_parent_pid(process, linux_process_scope(process));
 }
 
 sys_(mincore, uint64_t addr, uint64_t size, uint64_t vec)

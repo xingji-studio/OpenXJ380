@@ -60,4 +60,6 @@ void buddy_free_zone(zone_t *zone, uint64_t addr, size_t order);
 // 辅助函数
 zone_t *get_zone(enum zone_type type);
 bool zone_has_memory(zone_t *zone);
+// Runtime free pages, sampled under each zone lock; call outside allocator locks.
+uint64_t buddy_free_page_count(void);
 enum zone_type phys_to_zone_type(uint64_t phys);

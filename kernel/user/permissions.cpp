@@ -2,6 +2,7 @@
 #include <user/auth.h>
 #include <user/process_launch.h>
 #include <user/file_access.h>
+#include <user/linux_credentials.h>
 #include <user/special_permissions.h>
 #include <cpu/lock.h>
 #include <errno.h>
@@ -18,7 +19,10 @@ extern void permissions_settings_write_notice(const char *application, uint64_t 
 // It never protects allocation, sleeping, rendering or filesystem operations.
 extern spin_t create_thread_lock;
 static spin_t permission_lock = SPIN_INIT;
+static constexpr uint64_t exhausted_session_generation = uint64_t(-1);
 static uint64_t session_generation = 1, next_token = 1;
+static uint64_t authenticated_session;
+static uint32_t session_ready;
 static bool backend_available;
 static uint32_t outstanding_requests;
 
@@ -45,13 +49,49 @@ static uint8_t mask_of(const UserInfo *user)
                                          user_type_permission_mask(user->user_type);
 }
 
-void permissions_session_publish(const UserInfo *info)
+static uint64_t invalidate_session_locked()
+{
+    authenticated_session = 0;
+    // Never recycle an identity held by a surviving process or namespace.
+    if (session_generation != exhausted_session_generation) ++session_generation;
+    return session_generation == exhausted_session_generation ? 0 : session_generation;
+}
+
+uint64_t permissions_session_publish(const UserInfo *info)
 {
     spin_lock(&permission_lock);
     *current_user = *info;
     memset(current_user->password, 0, sizeof(current_user->password));
-    ++session_generation;
+    const uint64_t generation = invalidate_session_locked();
     spin_unlock(&permission_lock);
+    return generation;
+}
+
+bool user_session_is_ready()
+{
+    return __atomic_load_n(&session_ready, __ATOMIC_ACQUIRE) != 0;
+}
+
+void permissions_session_set_ready(bool ready)
+{
+    spin_lock(&permission_lock);
+    if (!ready) invalidate_session_locked();
+    __atomic_store_n(&session_ready, ready ? 1U : 0U, __ATOMIC_RELEASE);
+    spin_unlock(&permission_lock);
+}
+
+bool permissions_session_finish_authentication(uint64_t generation)
+{
+    spin_lock(&permission_lock);
+    const bool valid = generation && generation != exhausted_session_generation && generation == session_generation &&
+        current_user && !user_session_is_ready();
+    if (valid)
+    {
+        authenticated_session = generation;
+        __atomic_store_n(&session_ready, 1U, __ATOMIC_RELEASE);
+    }
+    spin_unlock(&permission_lock);
+    return valid;
 }
 
 bool permissions_session_name(char *out, size_t capacity)
@@ -101,10 +141,26 @@ static void launch_user_locked(UserInfo *out, pcb_t parent, ProcessCredentialSou
     memset(out->password, 0, sizeof(out->password));
 }
 
+static uint64_t launch_principal_locked(pcb_t parent, ProcessCredentialSource source, tcb_t origin)
+{
+    if (source == XPCS_AUTHENTICATED_SESSION)
+    {
+        // Only the fixed desktop entry points ask the kernel to seed a login.
+        return (!parent || parent == kernel_group) && kernel_group && origin &&
+            origin->task_level == TASK_KERNEL_LEVEL && origin->parent_group == kernel_group ?
+                authenticated_session : 0;
+    }
+    if (!parent || parent == kernel_group) return 0;
+    if (origin && origin->task_level == TASK_APPLICATION_LEVEL && origin->parent_group != parent) return 0;
+    return parent->linux_session_principal;
+}
+
 void permissions_process_init(pcb_t process, pcb_t parent, ProcessCredentialSource source)
 {
+    tcb_t origin = get_current_task();
     spin_lock(&permission_lock);
     launch_user_locked(&process->permission_user, parent, source);
+    process->linux_session_principal = launch_principal_locked(parent, source, origin);
     process->permission_revision = 1;
     process->permission_file_dialog = false;
     if (source == XPCS_INHERIT && parent && parent != kernel_group)
@@ -113,13 +169,28 @@ void permissions_process_init(pcb_t process, pcb_t parent, ProcessCredentialSour
     spin_unlock(&permission_lock);
 }
 
+LinuxLegacyIds permissions_linux_legacy_ids(const process_control_block &process)
+{
+    spin_lock(&permission_lock);
+    LinuxLegacyIds ids{{user_uid(&process.permission_user)}, {user_gid(&process.permission_user)}};
+    spin_unlock(&permission_lock);
+    return ids;
+}
+
+LinuxSessionPrincipal permissions_linux_session_principal(const process_control_block &process)
+{
+    return {process.linux_session_principal};
+}
+
 bool permissions_launch_matches(pcb_t process, pcb_t parent, ProcessCredentialSource source)
 {
     UserInfo expected;
+    tcb_t origin = get_current_task();
     spin_lock(&permission_lock);
     launch_user_locked(&expected, parent, source);
     bool matches = process && expected.user_type == process->permission_user.user_type &&
         mask_of(&expected) == mask_of(&process->permission_user) &&
+        process->linux_session_principal == launch_principal_locked(parent, source, origin) &&
         !strcmp(expected.name, process->permission_user.name);
     spin_unlock(&permission_lock);
     return matches;
