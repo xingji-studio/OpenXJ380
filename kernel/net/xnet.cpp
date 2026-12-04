@@ -15,6 +15,7 @@
 
 namespace {
 constexpr uint64_t PROVIDER_RETRY_NS = 1000000ULL;
+constexpr uint32_t DNS_RESULT_BUFFER_LIMIT = 64U * 1024U;
 
 enum Kind
 {
@@ -944,7 +945,7 @@ int prepare(Job *j)
     case XNET_OP_RESOLVE_RESULT:
     case XNET_OP_ENUM:
     case XNET_OP_ADDRESSES:
-        if (c.count > XNET_MAX_TRANSFER_BYTES / sizeof(XNetEndpoint)) return -EINVAL;
+        if (c.count > DNS_RESULT_BUFFER_LIMIT / sizeof(XNetEndpoint)) return -EINVAL;
         error        = output_range(j, c.auxiliary, sizeof(uint32_t));
         output_bytes = c.count * (c.operation == XNET_OP_ENUM        ? sizeof(uint32_t)
                                   : c.operation == XNET_OP_ADDRESSES ? sizeof(XNetInterfaceAddress)

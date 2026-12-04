@@ -282,28 +282,30 @@ static err_t xj380_linkoutput(struct netif *netif, struct pbuf *p)
         return ERR_IF;
     }
 
-    uint8_t frame[2048];
-    if (p->tot_len > sizeof(frame)) {
+    uint8_t linear[2048];
+    const uint16_t length = p->tot_len;
+    if (length > sizeof(linear)) {
         return ERR_BUF;
     }
 
-    size_t copied = 0;
-    for (struct pbuf *cursor = p; cursor != NULL; cursor = cursor->next) {
-        memcpy(frame + copied, cursor->payload, cursor->len);
-        copied += cursor->len;
+    auto *frame = static_cast<uint8_t *>(p->payload);
+    if (p->next != NULL)
+    {
+        if (pbuf_copy_partial(p, linear, length, 0) != length) return ERR_BUF;
+        frame = linear;
     }
 
-    if (copied >= 14 && netserver_trace_allowed())
+    if (length >= 14 && netserver_trace_allowed())
     {
         uint16_t eth_type = ((uint16_t)frame[12] << 8) | frame[13];
         netserver_log("netserver: tx frame len=%u type=0x%04x dst=%02x:%02x:%02x:%02x:%02x:%02x "
                       "src=%02x:%02x:%02x:%02x:%02x:%02x\n",
-                      (unsigned int)copied, (unsigned int)eth_type, frame[0], frame[1], frame[2], frame[3], frame[4],
+                      (unsigned int)length, (unsigned int)eth_type, frame[0], frame[1], frame[2], frame[3], frame[4],
                       frame[5], frame[6], frame[7], frame[8], frame[9], frame[10], frame[11]);
     }
 
-    int sent = dev->send(dev->desc, frame, (uint32_t)copied);
-    return sent == (int)copied ? ERR_OK : ERR_IF;
+    int sent = dev->send(dev->desc, frame, length);
+    return sent == length ? ERR_OK : ERR_IF;
 }
 
 static err_t xj380_netif_init(struct netif *netif)
@@ -1388,17 +1390,22 @@ struct RxBatch
     bool exhausted;
 };
 
-static RxBatch xj380_poll_input(void)
+static RxBatch xj380_poll_input(struct pbuf *&spare)
 {
     static constexpr unsigned MAX_RX_BATCH = 64;
-    uint8_t rx_buffer[2048];
-    bool    processed = false;
+    uint8_t discard[2048];
+    bool processed = false;
 
     for (unsigned frame = 0; frame < MAX_RX_BATCH; ++frame) {
-        int frame_len = g_netdev->recv(g_netdev->desc, rx_buffer, sizeof(rx_buffer));
+        // The driver can copy straight into a contiguous lwIP frame. Keep
+        // the spare on an empty poll and keep draining on allocation failure.
+        if (spare == NULL) spare = pbuf_alloc(PBUF_RAW, sizeof(discard), PBUF_RAM);
+        auto *rx_buffer = spare != NULL ? static_cast<uint8_t *>(spare->payload) : discard;
+        int frame_len = g_netdev->recv(g_netdev->desc, rx_buffer, sizeof(discard));
         if (frame_len <= 0) {
             return {processed, false};
         }
+        if (spare == NULL || static_cast<unsigned>(frame_len) > sizeof(discard)) continue;
 
         if (frame_len >= 14 && netserver_trace_allowed())
         {
@@ -1411,16 +1418,9 @@ static RxBatch xj380_poll_input(void)
                           (unsigned int)g_netif.hwaddr_len);
         }
 
-        struct pbuf *packet = pbuf_alloc(PBUF_RAW, (u16_t)frame_len, PBUF_POOL);
-        if (packet == NULL) {
-            continue;
-        }
-
-        size_t copied = 0;
-        for (struct pbuf *cursor = packet; cursor != NULL; cursor = cursor->next) {
-            memcpy(cursor->payload, rx_buffer + copied, cursor->len);
-            copied += cursor->len;
-        }
+        struct pbuf *packet = spare;
+        spare = NULL;
+        pbuf_realloc(packet, static_cast<uint16_t>(frame_len));
 
         if (g_netif.input(packet, &g_netif) != ERR_OK) {
             pbuf_free(packet);
@@ -1533,6 +1533,7 @@ static void netserver_thread(uint64_t arg)
 
     xnet_notify_readiness();
     int irq_status = -EAGAIN;
+    struct pbuf *spare = NULL;
     while (true) {
         if (irq_status == -EAGAIN)
         {
@@ -1540,7 +1541,7 @@ static void netserver_thread(uint64_t arg)
             if (irq_status < 0 && irq_status != -EAGAIN)
                 printk("netserver: RX interrupt unavailable (%d), using polling\n", irq_status);
         }
-        const RxBatch batch = xj380_poll_input();
+        const RxBatch batch = xj380_poll_input(spare);
         xj380_update_net_state();
         // TCP input can publish received bytes and free send space via ACKs.
         // Notify once per batch, after the stack has released its core lock.

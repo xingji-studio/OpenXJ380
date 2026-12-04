@@ -165,8 +165,8 @@ int main()
         production = "\n".join(function(source, marker) for marker in (
             "static inline void vio_lock(", "static inline void vio_unlock(",
             "static void *vio_dma_alloc(", "static void virtio_free_queue(", "static bool virtio_setup_queue(",
-            "static void virtio_publish(", "static void virtio_notify_available(",
-            "static int virtio_net_init(", "static bool virtio_reap_tx(",
+            "static void virtio_enqueue_available(", "static void virtio_publish(", "static void virtio_notify_available(",
+            "static int virtio_net_init(", "static void virtio_net_start(", "static bool virtio_reap_tx(",
             "static int virtio_net_send(", "static int virtio_net_receive("))
         adapters = r'''
 #include <cassert>
@@ -258,7 +258,11 @@ int main()
     for (uint16_t size : {uint16_t(16), uint16_t(128), uint16_t(256), uint16_t(1024)})
     {
         virtio_net_device_t dev = {}; offered_size = size;
+        const unsigned before_start = notifications[0];
         assert(virtio_net_init(&dev) == 0 && dev.rx.queue_size == size && dev.tx.queue_size == size);
+        assert(notifications[0] == before_start && !(hw_status & VIRTIO_STATUS_DRIVER_OK));
+        virtio_net_start(&dev);
+        assert(notifications[0] == before_start + 1);
         size_t used_offset = (16 * size + 2 * (size + 3) + 4095) & ~size_t(4095);
         assert((const volatile uint8_t *)dev.rx.used - (uint8_t *)dev.rx.desc == (std::ptrdiff_t)used_offset);
         assert(dev.rx.avail->idx == size && dev.rx.avail->flags == VIRTQ_AVAIL_F_NO_INTERRUPT);
@@ -272,6 +276,7 @@ int main()
     offered_size = 512; offered_tx_size = 256;
     virtio_net_device_t asymmetric = {};
     assert(virtio_net_init(&asymmetric) == 0 && asymmetric.rx.queue_size == 512 && asymmetric.tx.queue_size == 256);
+    virtio_net_start(&asymmetric);
     cleanup(asymmetric);
     offered_tx_size = 0;
     offered_size = 256;
@@ -281,6 +286,7 @@ int main()
     fail_allocation = 0;
     virtio_net_device_t dev = {};
     assert(virtio_net_init(&dev) == 0);
+    virtio_net_start(&dev);
     uint8_t frame[64]; std::memset(frame, 0x6a, sizeof(frame));
     for (unsigned i = 0; i < offered_size; ++i) assert(virtio_net_send(&dev, frame, sizeof(frame)) == 64);
     assert(dev.tx.in_flight == 256 && virtio_net_send(&dev, frame, sizeof(frame)) == -1 && dev.tx.available == 256);
@@ -292,8 +298,26 @@ int main()
     assert(virtio_net_send(&dev, frame, sizeof(frame)) == -1 && dev.tx.broken && !dev.tx.lock);
     cleanup(dev);
 
-    offered_size = 8; dev = {}; assert(virtio_net_init(&dev) == 0);
+    offered_size = 8;
+    dev = {};
+    assert(virtio_net_init(&dev) == 0);
+    virtio_net_start(&dev);
     uint8_t received[64];
+    for (unsigned slot = 0; slot < 2; ++slot)
+    {
+        std::memcpy(dev.rx.buffers + slot * VIRTIO_NET_BUFFER_SIZE + 10, frame, sizeof(frame));
+        complete(dev.rx, slot, 74);
+    }
+    const unsigned batch_notifications = notifications[0];
+    assert(virtio_net_receive(&dev, received, sizeof(received)) == 64 && !std::memcmp(frame, received, 64));
+    assert(dev.rx.available == 9 && dev.rx.avail->idx == 8 && notifications[0] == batch_notifications);
+    assert(virtio_net_receive(&dev, received, sizeof(received)) == 64 && !std::memcmp(frame, received, 64));
+    assert(dev.rx.available == 10 && dev.rx.avail->idx == 10 && notifications[0] == batch_notifications + 1);
+    cleanup(dev);
+
+    dev = {};
+    assert(virtio_net_init(&dev) == 0);
+    virtio_net_start(&dev);
     const unsigned rx_notifications = notifications[0], tx_notifications = notifications[1];
     dev.rx.used->flags = VIRTQ_USED_F_NO_NOTIFY;
     dev.tx.used->flags = VIRTQ_USED_F_NO_NOTIFY;

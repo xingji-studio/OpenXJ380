@@ -157,8 +157,8 @@ void sys_mutex_lock(sys_mutex_t *mutex)
     }
 
     void *current = sys_current_task();
-    u32_t start = sys_now();
-    bool waiting_logged = false;
+    u32_t start = 0;
+    bool waiting = false, waiting_logged = false;
     for (;;) {
         if (!mutex->valid) {
             return;
@@ -175,7 +175,11 @@ void sys_mutex_lock(sys_mutex_t *mutex)
             return;
         }
 
-        if (!waiting_logged && sys_elapsed_since(start) >= 1000) {
+        // Avoid an HPET read on the uncontended and recursive paths.
+        if (!waiting) {
+            start = sys_now();
+            waiting = true;
+        } else if (!waiting_logged && sys_elapsed_since(start) >= 1000) {
             waiting_logged = true;
             printk("netserver: sys_mutex_lock waiting mutex=%p owner=%p current=%p state=%ld depth=%u\n",
                    mutex, mutex->owner, current, mutex->state, (unsigned int)mutex->depth);

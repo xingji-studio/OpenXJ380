@@ -21,14 +21,18 @@ static unsigned g_device_count;
 static netdev_t *g_default_netdev;
 static spin_t g_netdev_lock = SPIN_INIT;
 
-void regist_netdev_with_rx_irq(void *desc, uint8_t *mac, uint32_t mtu, netdev_send_t send, netdev_recv_t recv,
-                              pci_device_t *pci, const NetdevRxIrqOps *ops)
+static LevelIrqResult netdev_rx_interrupt(void *context);
+
+void regist_netdev_with_message_irq(void *desc, uint8_t *mac, uint32_t mtu, netdev_send_t send, netdev_recv_t recv,
+                                   pci_device_t *pci, const NetdevRxIrqOps *ops, NetdevSetupMessageIrq setup,
+                                   NetdevStart start)
 {
     if (desc == NULL || mac == NULL || send == NULL || recv == NULL || mtu == 0)
         return;
-    if (ops && (!pci || !ops->acknowledge || !ops->arm))
-        return;
+    if (ops && (!pci || !ops->acknowledge || !ops->arm)) return;
+    if (setup && (!ops || !start)) return;
 
+    RegisteredNetdev *primary = nullptr;
     spin_lock(&g_netdev_lock);
     if (g_device_count < MAX_NETDEV_NUM)
     {
@@ -41,10 +45,39 @@ void regist_netdev_with_rx_irq(void *desc, uint8_t *mac, uint32_t mtu, netdev_se
         entry.pci = pci;
         entry.ops = ops;
         entry.irq = -1;
-        if (g_device_count == 1)
-            __atomic_store_n(&g_default_netdev, &entry.device, __ATOMIC_RELEASE);
+        if (g_device_count == 1) primary = &entry;
     }
     spin_unlock(&g_netdev_lock);
+
+    if (primary != nullptr && setup != nullptr)
+    {
+        uint32_t address;
+        uint16_t data;
+        int irq = apic_reserve_message_irq(netdev_rx_interrupt, primary, &address, &data);
+        if (irq >= 0)
+        {
+            if (setup(desc, pci, address, data))
+            {
+                primary->irq = irq;
+                printk("netdev: RX interrupt routed to MSI-X vector %u\n", (unsigned)(data & 0xff));
+            }
+            else
+                apic_release_unused_message_irq(irq);
+        }
+    }
+
+    // Select the interrupt mode before the driver enables the queues and
+    // publish only a device whose transport has completed initialization.
+    if (start != nullptr) start(desc);
+    if (primary != nullptr)
+        __atomic_store_n(&g_default_netdev, &primary->device, __ATOMIC_RELEASE);
+}
+EXPORT_SYMBOL(regist_netdev_with_message_irq);
+
+void regist_netdev_with_rx_irq(void *desc, uint8_t *mac, uint32_t mtu, netdev_send_t send, netdev_recv_t recv,
+                              pci_device_t *pci, const NetdevRxIrqOps *ops)
+{
+    regist_netdev_with_message_irq(desc, mac, mtu, send, recv, pci, ops, nullptr, nullptr);
 }
 EXPORT_SYMBOL(regist_netdev_with_rx_irq);
 
@@ -65,7 +98,7 @@ static LevelIrqResult netdev_rx_interrupt(void *context)
     auto &entry = *static_cast<RegisteredNetdev *>(context);
     if (!entry.ops->acknowledge(entry.device.desc)) return LevelIrqResult::Unclaimed;
     bool waiting = __atomic_load_n(&entry.waiting, __ATOMIC_ACQUIRE);
-    futex_notify_kernel(&entry.rx_generation);
+    futex_notify_kernel_reschedule(&entry.rx_generation);
     return waiting ? LevelIrqResult::Reschedule : LevelIrqResult::Handled;
 }
 
@@ -93,7 +126,7 @@ void netdev_wait_rx(netdev_t *device, bool received)
     static constexpr uint64_t POLL_NS = 1000000ULL;
     static constexpr uint64_t IDLE_WATCHDOG_NS = 20000000ULL;
     RegisteredNetdev &entry = g_devices[0];
-    if (device != &entry.device || !ioapic_level_irq_active(entry.irq))
+    if (device != &entry.device || !apic_device_irq_active(entry.irq))
     {
         scheduler_sleep_ns(POLL_NS);
         return;

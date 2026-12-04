@@ -7,14 +7,17 @@
 // Linux listeners set SO_REUSEADDR before binding, including after a restart.
 #define SO_REUSE 1
 
-// Keep the receive window within the unscaled TCP window field and size the
-// mailbox to hold a full window of MSS-sized frames.
+// Keep enough outstanding data for fast virtual links. lwIP uses the
+// 16-bit window when the peer does not negotiate scaling.
+#define LWIP_WND_SCALE 1
+#define TCP_RCV_SCALE 2
 #undef TCP_WND
-#define TCP_WND (44 * TCP_MSS)
+#define TCP_WND (176 * TCP_MSS)
 #undef DEFAULT_TCP_RECVMBOX_SIZE
-#define DEFAULT_TCP_RECVMBOX_SIZE 64
+#define DEFAULT_TCP_RECVMBOX_SIZE 256
 #undef TCP_SND_BUF
-#define TCP_SND_BUF (60 * 1024)
+#define TCP_SND_BUF (256 * 1024)
+#define TCP_SNDLOWAT (30 * 1024)
 // Let lwIP derive the pbuf queue limit from TCP_SND_BUF.
 #undef TCP_SND_QUEUELEN
 

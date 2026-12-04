@@ -118,10 +118,15 @@ static bool virtio_setup_queue(virtio_net_device_t *dev, virtio_net_queue_t *que
     return true;
 }
 
-static void virtio_publish(virtio_net_queue_t *queue, uint16_t slot)
+static void virtio_enqueue_available(virtio_net_queue_t *queue, uint16_t slot)
 {
     queue->avail->ring[queue->available % queue->queue_size] = slot;
-    __atomic_store_n(&queue->avail->idx, ++queue->available, __ATOMIC_RELEASE);
+    ++queue->available;
+}
+
+static void virtio_publish(virtio_net_queue_t *queue)
+{
+    __atomic_store_n(&queue->avail->idx, queue->available, __ATOMIC_RELEASE);
     // Publish the index before checking the device's notification hint.
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
 }
@@ -171,11 +176,16 @@ static int virtio_net_init(virtio_net_device_t *dev)
         dev->mac[0] = 0x02; dev->mac[1] = 0x58; dev->mac[2] = 0x4a;
         dev->mac[3] = (uint8_t)dev->io_base; dev->mac[4] = (uint8_t)(dev->io_base >> 8); dev->mac[5] = 1;
     }
+    return 0;
+}
+
+static void virtio_net_start(void *opaque)
+{
+    auto *dev = static_cast<virtio_net_device_t *>(opaque);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     vio_out8(dev, VIRTIO_PCI_STATUS, VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_DRIVER_OK);
     // A device may ignore notifications issued before DRIVER_OK.
     vio_out16(dev, VIRTIO_PCI_QUEUE_NOTIFY, 0);
-    return 0;
 }
 
 static bool virtio_reap_tx(virtio_net_queue_t *queue)
@@ -220,7 +230,8 @@ static int virtio_net_send(void *opaque, void *data, uint32_t len)
     queue->desc[slot].flags = 0;
     queue->pending[slot] = 1;
     ++queue->in_flight;
-    virtio_publish(queue, slot);
+    virtio_enqueue_available(queue, slot);
+    virtio_publish(queue);
     virtio_notify_available(dev, queue, 1);
     vio_unlock(&queue->lock);
     // The callback reports acceptance into the TX ring. Completion reclaims
@@ -259,16 +270,99 @@ static int virtio_net_receive(void *opaque, void *buffer, uint32_t buffer_size)
     if (payload > buffer_size) payload = buffer_size;
     memcpy(buffer, queue->buffers + (size_t)slot * VIRTIO_NET_BUFFER_SIZE + sizeof(virtio_net_hdr_t), payload);
     ++queue->last_used;
-    virtio_publish(queue, (uint16_t)slot);
-    virtio_notify_available(dev, queue, 0);
+    virtio_enqueue_available(queue, (uint16_t)slot);
+    // Refill in bounded batches. Make the tail visible before the next
+    // empty or malformed receive can send the consumer to sleep.
+    constexpr uint16_t refill_batch = 16;
+    uint16_t unpublished = queue->available - __atomic_load_n(&queue->avail->idx, __ATOMIC_RELAXED);
+    if (unpublished >= refill_batch || queue->last_used == used || payload == 0)
+    {
+        virtio_publish(queue);
+        virtio_notify_available(dev, queue, 0);
+    }
     vio_unlock(&queue->lock);
     return (int)payload;
+}
+
+static constexpr uint8_t PCI_MSIX_CAP_ID = 0x11;
+static constexpr uint32_t PCI_MSIX_ENABLE = 1U << 31;
+static constexpr uint32_t PCI_MSIX_MASK_ALL = 1U << 30;
+
+static uint32_t virtio_read_config(pci_device_t *pci, uint8_t offset)
+{
+    return pci->op->read(pci->bus, pci->slot, pci->func, pci->segment, offset);
+}
+
+static void virtio_write_config(pci_device_t *pci, uint8_t offset, uint32_t value)
+{
+    pci->op->write(pci->bus, pci->slot, pci->func, pci->segment, offset, value);
+}
+
+static uint8_t virtio_find_msix(pci_device_t *pci)
+{
+    if (!pci->op || !(virtio_read_config(pci, PCI_CONF_COMMAND) & (1U << 20))) return 0;
+    uint8_t offset = virtio_read_config(pci, PCI_CAPABILITY_LIST) & 0xfc;
+    for (unsigned count = 0; count < 48 && offset >= 0x40; ++count)
+    {
+        const uint32_t capability = virtio_read_config(pci, offset);
+        if ((capability & 0xff) == PCI_MSIX_CAP_ID && offset <= 0xf4) return offset;
+        offset = (capability >> 8) & 0xfc;
+    }
+    return 0;
+}
+
+static bool virtio_net_setup_message_irq(void *opaque, pci_device_t *pci, uint32_t address, uint16_t data)
+{
+    auto *dev = static_cast<virtio_net_device_t *>(opaque);
+    const uint8_t offset = dev->msix_capability;
+    if (offset == 0) return false;
+
+    const uint32_t table_register = virtio_read_config(pci, offset + 4);
+    const unsigned bar_index = table_register & 7;
+    const uint32_t table_offset = table_register & ~7U;
+    if (bar_index >= 6) return false;
+    const auto &bar = pci->bars[bar_index];
+    const uint64_t entry_address = bar.address + table_offset;
+    if (!bar.mmio || bar.address == 0 || entry_address < bar.address ||
+        table_offset > bar.size || bar.size - table_offset < 4 * sizeof(uint32_t))
+        return false;
+
+    const uint32_t command = virtio_read_config(pci, PCI_CONF_COMMAND) & 0xffffU;
+    const uint32_t capability = virtio_read_config(pci, offset);
+    virtio_write_config(pci, PCI_CONF_COMMAND, command | PCI_COMMAND_MEMORY);
+    virtio_write_config(pci, offset, capability | PCI_MSIX_ENABLE | PCI_MSIX_MASK_ALL);
+    if (virtio_read_config(pci, offset) & PCI_MSIX_ENABLE)
+    {
+        // Keep all messages masked until the RX mapping has been accepted.
+        auto *entry = static_cast<volatile uint32_t *>(phys_to_virt(entry_address));
+        entry[3] = 1;
+        entry[0] = address;
+        entry[1] = 0;
+        entry[2] = data;
+        vio_out16(dev, VIRTIO_PCI_MSI_CONFIG_VECTOR, VIRTIO_MSI_NO_VECTOR);
+        vio_out16(dev, VIRTIO_PCI_QUEUE_SEL, 1);
+        vio_out16(dev, VIRTIO_PCI_MSI_QUEUE_VECTOR, VIRTIO_MSI_NO_VECTOR);
+        vio_out16(dev, VIRTIO_PCI_QUEUE_SEL, 0);
+        vio_out16(dev, VIRTIO_PCI_MSI_QUEUE_VECTOR, 0);
+        if (vio_in16(dev, VIRTIO_PCI_MSI_QUEUE_VECTOR) == 0)
+        {
+            __atomic_store_n(&dev->msix_enabled, true, __ATOMIC_RELEASE);
+            entry[3] = 0;
+            (void)entry[3]; // Complete posted table writes before enabling delivery.
+            virtio_write_config(pci, offset, (capability | PCI_MSIX_ENABLE) & ~PCI_MSIX_MASK_ALL);
+            return true;
+        }
+    }
+
+    virtio_write_config(pci, offset, capability & ~PCI_MSIX_ENABLE);
+    virtio_write_config(pci, PCI_CONF_COMMAND, command);
+    return false;
 }
 
 static bool virtio_net_rx_irq(void *opaque)
 {
     auto *dev = static_cast<virtio_net_device_t *>(opaque);
-    if (!vio_in8(dev, VIRTIO_PCI_ISR)) return false;
+    if (!__atomic_load_n(&dev->msix_enabled, __ATOMIC_ACQUIRE) && !vio_in8(dev, VIRTIO_PCI_ISR)) return false;
     __atomic_store_n(&dev->rx.avail->flags, VIRTQ_AVAIL_F_NO_INTERRUPT, __ATOMIC_RELEASE);
     return true;
 }
@@ -303,6 +397,14 @@ static void virtio_net_probe(pci_device_t *pci_dev) {
     virtio_net_device_t *dev = (virtio_net_device_t *)calloc(1, sizeof(*dev));
     if (dev == NULL) return;
     dev->io_base = (uint16_t)pci_dev->bars[0].address;
+    dev->msix_capability = virtio_find_msix(pci_dev);
+    if (dev->msix_capability != 0)
+    {
+        uint32_t capability = virtio_read_config(pci_dev, dev->msix_capability);
+        // Legacy device configuration starts at 0x14 with MSI-X disabled.
+        if (capability & PCI_MSIX_ENABLE)
+            virtio_write_config(pci_dev, dev->msix_capability, capability & ~PCI_MSIX_ENABLE);
+    }
     if (virtio_net_init(dev) != 0) {
         vio_out8(dev, VIRTIO_PCI_STATUS, VIRTIO_STATUS_FAILED);
         free(dev);
@@ -314,8 +416,9 @@ static void virtio_net_probe(pci_device_t *pci_dev) {
            pci_dev->bus, pci_dev->slot, pci_dev->func, dev->mac[0], dev->mac[1], dev->mac[2], dev->mac[3],
            dev->mac[4], dev->mac[5]);
     if (g_virtio_net_device_count < 8) g_virtio_net_devices[g_virtio_net_device_count++] = dev;
-    regist_netdev_with_rx_irq(dev, dev->mac, VIRTIO_NET_MTU, virtio_net_send, virtio_net_receive, pci_dev,
-                              &virtio_net_rx_ops);
+    regist_netdev_with_message_irq(dev, dev->mac, VIRTIO_NET_MTU, virtio_net_send, virtio_net_receive, pci_dev,
+                                   &virtio_net_rx_ops, dev->msix_capability ? virtio_net_setup_message_irq : nullptr,
+                                   virtio_net_start);
 }
 
 extern "C" __attribute__((used)) __attribute__((visibility("default"))) int dlmain(void) {

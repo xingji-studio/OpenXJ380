@@ -169,6 +169,30 @@ void ioapic_add(uint8_t vector, uint32_t irq)
     spin_unlock(&ioapic_lock);
 }
 
+// MSI and line interrupts use the same per-vector frame and scheduler entry.
+// A zero redirection register identifies a message route.
+static int reserve_device_irq_locked(LevelIrqHandler handler, void *context, uint32_t redirection)
+{
+    for (unsigned i = 0; i < LEVEL_IRQ_COUNT; ++i)
+    {
+        const unsigned vector = LEVEL_IRQ_BASE + i;
+        const auto &gate = idt_gate[vector];
+        const uintptr_t entry = gate.offset_1 | ((uintptr_t)gate.offset_2 << 16) |
+                                ((uintptr_t)gate.offset_3 << 32);
+        if (entry != (uintptr_t)undefined_interrupt) continue;
+
+        LevelIrq &irq = level_irqs[i];
+        irq.handler = handler;
+        irq.context = context;
+        irq.redirection = redirection;
+        irq.unclaimed = 0;
+        init_idt_desc(vector, X86_64_INTR_GATE, level_irq_entries[i], 0, nullptr);
+        __atomic_store_n(&irq.active, true, __ATOMIC_RELEASE);
+        return (int)i;
+    }
+    return -ENOSPC;
+}
+
 int ioapic_register_level_irq(uint32_t gsi, bool active_low, LevelIrqHandler handler, void *context)
 {
     const uint64_t destination = lapic_id();
@@ -180,42 +204,59 @@ int ioapic_register_level_irq(uint32_t gsi, bool active_low, LevelIrqHandler han
     if (pin >= ioapic_gsi_count()) return -ENODEV;
 
     const uint32_t redirection = 0x10 + pin * 2;
-    int slot = -ENOSPC;
     spin_lock(&ioapic_lock);
-    if (!(ioapic_read(redirection) & IOAPIC_MASKED))
-        slot = -EBUSY;
-    else
+    int slot = -EBUSY;
+    if (ioapic_read(redirection) & IOAPIC_MASKED)
     {
-        for (unsigned i = 0; i < LEVEL_IRQ_COUNT; ++i)
+        slot = reserve_device_irq_locked(handler, context, redirection);
+        if (slot >= 0)
         {
-            const unsigned vector = LEVEL_IRQ_BASE + i;
-            const auto &gate = idt_gate[vector];
-            const uintptr_t entry = gate.offset_1 | ((uintptr_t)gate.offset_2 << 16) |
-                                    ((uintptr_t)gate.offset_3 << 32);
-            if (entry != (uintptr_t)undefined_interrupt) continue;
-            LevelIrq &irq = level_irqs[i];
-            irq.handler = handler;
-            irq.context = context;
-            irq.redirection = redirection;
-            init_idt_desc(vector, X86_64_INTR_GATE, level_irq_entries[i], 0, nullptr);
-            __atomic_store_n(&irq.active, true, __ATOMIC_RELEASE);
             ioapic_write(redirection + 1, (uint32_t)destination << 24);
-            ioapic_write(redirection, vector | (1U << 15) | (active_low ? (1U << 13) : 0));
-            slot = (int)i;
-            break;
+            ioapic_write(redirection, (LEVEL_IRQ_BASE + (unsigned)slot) | (1U << 15) |
+                                      (active_low ? (1U << 13) : 0));
         }
     }
     spin_unlock(&ioapic_lock);
     return slot;
 }
 
-bool ioapic_level_irq_active(int irq)
+int apic_reserve_message_irq(LevelIrqHandler handler, void *context, uint32_t *address, uint16_t *data)
+{
+    const uint64_t destination = lapic_id();
+    if (!handler || destination > 255) return -ENODEV;
+
+    spin_lock(&ioapic_lock);
+    int slot = reserve_device_irq_locked(handler, context, 0);
+    spin_unlock(&ioapic_lock);
+    if (slot >= 0)
+    {
+        *address = 0xfee00000U | ((uint32_t)destination << 12);
+        *data = (1U << 14) | (LEVEL_IRQ_BASE + (unsigned)slot);
+    }
+    return slot;
+}
+
+void apic_release_unused_message_irq(int slot)
+{
+    if (slot < 0 || (unsigned)slot >= LEVEL_IRQ_COUNT) return;
+
+    spin_lock(&ioapic_lock);
+    LevelIrq &irq = level_irqs[slot];
+    if (irq.redirection == 0 && __atomic_load_n(&irq.active, __ATOMIC_ACQUIRE))
+    {
+        __atomic_store_n(&irq.active, false, __ATOMIC_RELEASE);
+        init_idt_desc(LEVEL_IRQ_BASE + (unsigned)slot, X86_64_INTR_GATE, undefined_interrupt, 0, nullptr);
+    }
+    spin_unlock(&ioapic_lock);
+}
+
+bool apic_device_irq_active(int irq)
 {
     return irq >= 0 && (unsigned)irq < LEVEL_IRQ_COUNT &&
            __atomic_load_n(&level_irqs[irq].active, __ATOMIC_ACQUIRE);
 }
 
-bool ioapic_handle_level_irq(uint64_t slot)
+bool apic_handle_device_irq(uint64_t slot)
 {
     if (slot >= LEVEL_IRQ_COUNT) return false;
     LevelIrq &irq = level_irqs[slot];
@@ -226,7 +267,7 @@ bool ioapic_handle_level_irq(uint64_t slot)
         irq.unclaimed = 0;
         return result == LevelIrqResult::Reschedule;
     }
-    if (++irq.unclaimed == 32)
+    if (irq.redirection && ++irq.unclaimed == 32)
     {
         // Firmware may route other devices to this input. If their
         // level stays asserted, stop the storm and let RX poll.

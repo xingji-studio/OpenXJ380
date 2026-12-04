@@ -20,7 +20,7 @@ typedef uint32_t XNetInterfaceId;
 #define XNET_UDP                2U
 #define XNET_MAX_WAIT_ITEMS     64U
 #define XNET_MAX_HOST_BYTES     254U
-#define XNET_MAX_TRANSFER_BYTES 65536U
+#define XNET_MAX_TRANSFER_BYTES (256U * 1024U)
 #define XNET_MAX_OBJECTS        256U
 #define XNET_MAX_INTERFACE_ADDRESSES 8U
 #define XNET_CANCELLED          (-125LL) // -ECANCELED, including older SDK errno headers.

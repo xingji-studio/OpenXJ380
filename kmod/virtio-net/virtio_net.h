@@ -19,6 +19,9 @@
 #define VIRTIO_PCI_STATUS 0x12
 #define VIRTIO_PCI_ISR 0x13
 #define VIRTIO_PCI_CONFIG 0x14
+#define VIRTIO_PCI_MSI_CONFIG_VECTOR 0x14
+#define VIRTIO_PCI_MSI_QUEUE_VECTOR 0x16
+#define VIRTIO_MSI_NO_VECTOR 0xffff
 
 #define VIRTIO_STATUS_ACKNOWLEDGE 0x01
 #define VIRTIO_STATUS_DRIVER 0x02
@@ -95,6 +98,8 @@ typedef struct virtio_net_device {
     uint16_t io_base;
     uint8_t mac[6];
     uint32_t host_features;
+    uint8_t msix_capability;
+    bool msix_enabled;
     virtio_net_queue_t rx;
     virtio_net_queue_t tx;
 } virtio_net_device_t;

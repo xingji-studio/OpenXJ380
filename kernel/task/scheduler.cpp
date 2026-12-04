@@ -224,7 +224,7 @@ extern "C" registers_t *timer_handle_fpu(registers_t *reg, fpu_context_t *entry_
 extern "C" registers_t *scheduler_irq_handle_fpu(registers_t *reg, fpu_context_t *entry_fpu)
 {
     if (reg->vector == 0) return timer_handle_fpu(reg, entry_fpu);
-    if (reg->vector == SCHEDULER_RESCHEDULE_VECTOR || ioapic_handle_level_irq(reg->vector - 1))
+    if (reg->vector == SCHEDULER_RESCHEDULE_VECTOR || apic_handle_device_irq(reg->vector - 1))
         return schedule_frame_fpu(reg, entry_fpu, true);
     send_eoi();
     return reg;
