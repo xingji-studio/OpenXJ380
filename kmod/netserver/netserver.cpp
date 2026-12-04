@@ -4,6 +4,7 @@ extern "C" {
 #include "../../include/dlinker.h"
 #include "../../include/errno.h"
 #include "../../include/krlibc.h"
+#include "../../include/net/netdev_rx.h"
 #include "../../include/net/socket.h"
 #include "../../include/net/xnet_provider.h"
 #include "../../include/netdev.h"
@@ -1381,15 +1382,22 @@ static void xj380_update_net_state(void)
     }
 }
 
-static bool xj380_poll_input(void)
+struct RxBatch
 {
+    bool received;
+    bool exhausted;
+};
+
+static RxBatch xj380_poll_input(void)
+{
+    static constexpr unsigned MAX_RX_BATCH = 64;
     uint8_t rx_buffer[2048];
     bool    processed = false;
 
-    while (true) {
+    for (unsigned frame = 0; frame < MAX_RX_BATCH; ++frame) {
         int frame_len = g_netdev->recv(g_netdev->desc, rx_buffer, sizeof(rx_buffer));
         if (frame_len <= 0) {
-            return processed;
+            return {processed, false};
         }
 
         if (frame_len >= 14 && netserver_trace_allowed())
@@ -1420,6 +1428,7 @@ static bool xj380_poll_input(void)
             processed = true;
         }
     }
+    return {processed, true};
 }
 
 static int xj380_setup_stack(void)
@@ -1523,13 +1532,23 @@ static void netserver_thread(uint64_t arg)
     }
 
     xnet_notify_readiness();
+    int irq_status = -EAGAIN;
     while (true) {
-        const bool received = xj380_poll_input();
+        if (irq_status == -EAGAIN)
+        {
+            irq_status = netdev_start_rx_irq(g_netdev);
+            if (irq_status < 0 && irq_status != -EAGAIN)
+                printk("netserver: RX interrupt unavailable (%d), using polling\n", irq_status);
+        }
+        const RxBatch batch = xj380_poll_input();
         xj380_update_net_state();
         // TCP input can publish received bytes and free send space via ACKs.
         // Notify once per batch, after the stack has released its core lock.
-        if (received) xnet_notify_readiness();
-        scheduler_sleep_ns(1000000ULL);
+        if (batch.received) xnet_notify_readiness();
+        if (batch.exhausted)
+            scheduler_yield();
+        else
+            netdev_wait_rx(g_netdev, batch.received);
     }
 }
 

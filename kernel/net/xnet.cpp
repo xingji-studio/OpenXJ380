@@ -761,7 +761,7 @@ void pump()
         spin_unlock(&registry_lock);
         // The owner may abandon a completed job immediately. Only this
         // worker reclaims jobs, so the completion word stays live through wake.
-        if (done) futex_notify_kernel(&job->completion);
+        if (done) futex_notify_kernel_reschedule(&job->completion);
     }
     sweep();
 }
@@ -1145,7 +1145,7 @@ EXPORT_SYMBOL(xnet_register_provider);
 
 extern "C" void xnet_notify_readiness()
 {
-    futex_notify_kernel(&worker_generation);
+    futex_notify_kernel_reschedule(&worker_generation);
 }
 
 EXPORT_SYMBOL(xnet_notify_readiness);

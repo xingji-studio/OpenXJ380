@@ -1,7 +1,7 @@
 // Copyright (C) 2025  lihanrui2913
 extern "C"{
 #include "e1000.h"
-#include "../../include/netdev.h"
+#include "../../include/net/netdev_rx.h"
 #include "../../include/proto.hpp"
 }
 // Global device array
@@ -19,6 +19,33 @@ static inline void e1000_write32(e1000_device_t *dev, uint32_t reg,
                                  uint32_t value) {
     *(volatile uint32_t *)((uint8_t *)dev->mmio_base + reg) = value;
 }
+
+static constexpr uint32_t E1000_RX_IRQS = (1U << 7) | (1U << 6) | (1U << 4); // RXT0, RXO, RXDMT0
+
+static void e1000_set_rx_irq(e1000_device_t *dev, bool enabled)
+{
+    e1000_write32(dev, enabled ? E1000_IMS : E1000_IMC, E1000_RX_IRQS);
+    (void)e1000_read32(dev, E1000_STATUS); // Flush the posted mask write.
+}
+
+static bool e1000_rx_irq(void *opaque)
+{
+    auto *dev = static_cast<e1000_device_t *>(opaque);
+    if (!(e1000_read32(dev, E1000_ICR) & E1000_RX_IRQS)) return false;
+    e1000_set_rx_irq(dev, false);
+    return true;
+}
+
+static bool e1000_arm_rx_irq(void *opaque)
+{
+    auto *dev = static_cast<e1000_device_t *>(opaque);
+    e1000_set_rx_irq(dev, true);
+    if (!e1000_has_packets(dev)) return true;
+    e1000_set_rx_irq(dev, false);
+    return false;
+}
+
+static const NetdevRxIrqOps e1000_rx_ops = {e1000_rx_irq, e1000_arm_rx_irq};
 
 // Read from EEPROM
 static int e1000_read_eeprom(e1000_device_t *dev, uint16_t offset,
@@ -84,8 +111,8 @@ static inline void free_frames_bytes(void *ptr, uint64_t bytes) {
 // Initialize RX descriptors and buffers
 static int e1000_init_rx(e1000_device_t *dev) {
     // Allocate RX descriptors (must be 16-byte aligned)
-    dev->rx_descs = (struct e1000_rx_desc *)alloc_frames_bytes(
-        E1000_NUM_RX_DESC * sizeof(struct e1000_rx_desc) + 15);
+    const size_t ring_bytes = E1000_NUM_RX_DESC * sizeof(struct e1000_rx_desc) + 15;
+    dev->rx_descs = (struct e1000_rx_desc *)alloc_frames_bytes(ring_bytes);
     if (!dev->rx_descs) {
         return -1;
     }
@@ -98,6 +125,9 @@ static int e1000_init_rx(e1000_device_t *dev) {
     for (int i = 0; i < E1000_NUM_RX_DESC; i++) {
         dev->rx_buffers[i] = alloc_frames_bytes(E1000_RX_BUFFER_SIZE);
         if (!dev->rx_buffers[i]) {
+            for (int allocated = 0; allocated < i; ++allocated)
+                free_frames_bytes(dev->rx_buffers[allocated], E1000_RX_BUFFER_SIZE);
+            free_frames_bytes(dev->rx_descs, ring_bytes);
             return -1;
         }
 
@@ -181,8 +211,7 @@ static void e1000_reset(e1000_device_t *dev) {
     }
 }
 
-// Initialize E1000 device
-int e1000_init(void *mmio_base) {
+static int e1000_init(pci_device_t *pci, void *mmio_base) {
     e1000_device_t *dev = (e1000_device_t *)malloc(sizeof(e1000_device_t));
     if (!dev) {
         printk("e1000: Failed to allocate device structure\n");
@@ -211,25 +240,29 @@ int e1000_init(void *mmio_base) {
     printk("e1000: MAC address: %02x:%02x:%02x:%02x:%02x:%02x\n", dev->mac[0],
            dev->mac[1], dev->mac[2], dev->mac[3], dev->mac[4], dev->mac[5]);
 
-    // Initialize RX and TX
-    if (e1000_init_rx(dev) != 0) {
-        printk("e1000: Failed to initialize RX\n");
-        free(dev);
-        return -1;
-    }
-
     if (e1000_init_tx(dev) != 0) {
         printk("e1000: Failed to initialize TX\n");
         free(dev);
         return -1;
     }
 
-    // Disable interrupts (polling mode)
+    if (e1000_init_rx(dev) != 0) {
+        printk("e1000: Failed to initialize RX\n");
+        // The TX ring has never been submitted to the device.
+        e1000_write32(dev, E1000_TCTL, 0);
+        (void)e1000_read32(dev, E1000_STATUS);
+        free_frames_bytes(dev->tx_descs, E1000_NUM_TX_DESC * sizeof(struct e1000_tx_desc) + 15);
+        free(dev);
+        return -1;
+    }
+
+    // The network worker will arm RX once it has an interrupt route.
     e1000_write32(dev, E1000_IMC, 0xFFFFFFFF);
+    (void)e1000_read32(dev, E1000_ICR);
 
     // Store device and register with network framework
     e1000_devices[e1000_device_count++] = dev;
-    regist_netdev(dev, dev->mac, dev->mtu, e1000_send, e1000_receive);
+    regist_netdev_with_rx_irq(dev, dev->mac, dev->mtu, e1000_send, e1000_receive, pci, &e1000_rx_ops);
 
     return 0;
 }
@@ -317,20 +350,20 @@ int e1000_send(void *dev_desc, void *data, uint32_t len) {
     return len;
 }
 
-// Receive packet (polling mode)
+// Receive a completed descriptor in the network worker.
 int e1000_receive(void *dev_desc, void *buffer, uint32_t buffer_size) {
     e1000_device_t *dev = (e1000_device_t *)dev_desc;
 
     uint16_t next_rx = (dev->rx_tail + 1) % E1000_NUM_RX_DESC;
     struct e1000_rx_desc *desc = &dev->rx_descs[next_rx];
 
-    bool have_data = !!(desc->status & E1000_RXD_STAT_DD);
+    bool have_data = (__atomic_load_n(&desc->status, __ATOMIC_ACQUIRE) & E1000_RXD_STAT_DD) != 0;
 
     if (!have_data) {
         // No packet available
         return 0;
     }
-    uint32_t packet_len;
+    uint32_t packet_len = 0;
     if (desc->errors &
         (E1000_RXD_ERR_CE | E1000_RXD_ERR_SE | E1000_RXD_ERR_SEQ |
          E1000_RXD_ERR_CXE | E1000_RXD_ERR_RXE)) {
@@ -365,14 +398,14 @@ cleanup:
     dev->rx_tail = next_rx;
     e1000_write32(dev, E1000_RDT, dev->rx_tail);
 
-    return have_data ? packet_len : 0;
+    return packet_len;
 }
 
 // Check if packets are available
 bool e1000_has_packets(void *dev_desc) {
     e1000_device_t *dev = (e1000_device_t *)dev_desc;
     uint16_t next_rx = (dev->rx_tail + 1) % E1000_NUM_RX_DESC;
-    return (dev->rx_descs[next_rx].status & E1000_RXD_STAT_DD) != 0;
+    return (__atomic_load_n(&dev->rx_descs[next_rx].status, __ATOMIC_ACQUIRE) & E1000_RXD_STAT_DD) != 0;
 }
 
 // Poll for received packets (can be called periodically)
@@ -422,8 +455,10 @@ static int e1000_pci_probe(pci_device_t *pci_dev, uint32_t vendor_device_id) {
     // PCI MMIO is already reachable through the kernel's direct physical mapping.
     void *mmio_vaddr = (void *)phys_to_virt(mmio_base);
 
-    // Initialize E1000 device
-    return e1000_init(mmio_vaddr);
+    uint32_t command = pci_read_command(pci_dev, PCI_CONF_COMMAND) & 0xffffU;
+    pci_write_command(pci_dev, PCI_CONF_COMMAND,
+                      command | PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER | PCI_RCMD_DISABLE_INTR);
+    return e1000_init(pci_dev, mmio_vaddr);
 }
 
 static void e1000_pci_remove(pci_device_t *pci_dev) {

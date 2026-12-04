@@ -1,7 +1,7 @@
 #include "virtio_net.h"
 
 extern "C" {
-#include "../../include/netdev.h"
+#include "../../include/net/netdev_rx.h"
 #include "../../include/pci/pci.h"
 #include "../../include/proto.hpp"
 }
@@ -122,8 +122,15 @@ static void virtio_publish(virtio_net_queue_t *queue, uint16_t slot)
 {
     queue->avail->ring[queue->available % queue->queue_size] = slot;
     __atomic_store_n(&queue->avail->idx, ++queue->available, __ATOMIC_RELEASE);
-    // Make the index visible to DMA before notifying the device through I/O.
+    // Publish the index before checking the device's notification hint.
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
+}
+
+static void virtio_notify_available(virtio_net_device_t *dev, const virtio_net_queue_t *queue, uint16_t index)
+{
+    // The legacy queues use flags-based notification suppression.
+    if (!(__atomic_load_n(&queue->used->flags, __ATOMIC_ACQUIRE) & VIRTQ_USED_F_NO_NOTIFY))
+        vio_out16(dev, VIRTIO_PCI_QUEUE_NOTIFY, index);
 }
 
 static int virtio_net_init(virtio_net_device_t *dev)
@@ -214,7 +221,7 @@ static int virtio_net_send(void *opaque, void *data, uint32_t len)
     queue->pending[slot] = 1;
     ++queue->in_flight;
     virtio_publish(queue, slot);
-    vio_out16(dev, VIRTIO_PCI_QUEUE_NOTIFY, 1);
+    virtio_notify_available(dev, queue, 1);
     vio_unlock(&queue->lock);
     // The callback reports acceptance into the TX ring. Completion reclaims
     // the buffer later; no timeout can cause reuse while DMA still owns it.
@@ -253,10 +260,33 @@ static int virtio_net_receive(void *opaque, void *buffer, uint32_t buffer_size)
     memcpy(buffer, queue->buffers + (size_t)slot * VIRTIO_NET_BUFFER_SIZE + sizeof(virtio_net_hdr_t), payload);
     ++queue->last_used;
     virtio_publish(queue, (uint16_t)slot);
-    vio_out16(dev, VIRTIO_PCI_QUEUE_NOTIFY, 0);
+    virtio_notify_available(dev, queue, 0);
     vio_unlock(&queue->lock);
     return (int)payload;
 }
+
+static bool virtio_net_rx_irq(void *opaque)
+{
+    auto *dev = static_cast<virtio_net_device_t *>(opaque);
+    if (!vio_in8(dev, VIRTIO_PCI_ISR)) return false;
+    __atomic_store_n(&dev->rx.avail->flags, VIRTQ_AVAIL_F_NO_INTERRUPT, __ATOMIC_RELEASE);
+    return true;
+}
+
+static bool virtio_net_arm_rx_irq(void *opaque)
+{
+    auto &queue = static_cast<virtio_net_device_t *>(opaque)->rx;
+    if (queue.broken) return true;
+    __atomic_store_n(&queue.avail->flags, 0, __ATOMIC_RELEASE);
+    // The device must see notifications enabled before we check for buffers
+    // it may have completed while notifications were suppressed.
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&queue.used->idx, __ATOMIC_ACQUIRE) == queue.last_used) return true;
+    __atomic_store_n(&queue.avail->flags, VIRTQ_AVAIL_F_NO_INTERRUPT, __ATOMIC_RELEASE);
+    return false;
+}
+
+static const NetdevRxIrqOps virtio_net_rx_ops = {virtio_net_rx_irq, virtio_net_arm_rx_irq};
 
 static void virtio_net_probe(pci_device_t *pci_dev) {
     if (pci_dev == NULL || pci_dev->vendor_id != VIRTIO_VENDOR_ID ||
@@ -267,7 +297,7 @@ static void virtio_net_probe(pci_device_t *pci_dev) {
         printk("virtio-net: unsupported BAR0 (requires legacy I/O transport)\n");
         return;
     }
-    uint32_t command = pci_read_command(pci_dev, PCI_CONF_COMMAND);
+    uint32_t command = pci_read_command(pci_dev, PCI_CONF_COMMAND) & 0xffffU;
     pci_write_command(pci_dev, PCI_CONF_COMMAND,
                       command | PCI_COMMAND_IO | PCI_COMMAND_MASTER | PCI_RCMD_DISABLE_INTR);
     virtio_net_device_t *dev = (virtio_net_device_t *)calloc(1, sizeof(*dev));
@@ -284,7 +314,8 @@ static void virtio_net_probe(pci_device_t *pci_dev) {
            pci_dev->bus, pci_dev->slot, pci_dev->func, dev->mac[0], dev->mac[1], dev->mac[2], dev->mac[3],
            dev->mac[4], dev->mac[5]);
     if (g_virtio_net_device_count < 8) g_virtio_net_devices[g_virtio_net_device_count++] = dev;
-    regist_netdev(dev, dev->mac, VIRTIO_NET_MTU, virtio_net_send, virtio_net_receive);
+    regist_netdev_with_rx_irq(dev, dev->mac, VIRTIO_NET_MTU, virtio_net_send, virtio_net_receive, pci_dev,
+                              &virtio_net_rx_ops);
 }
 
 extern "C" __attribute__((used)) __attribute__((visibility("default"))) int dlmain(void) {

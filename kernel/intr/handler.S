@@ -1,4 +1,5 @@
 #include "handler.h"
+#include "../../include/apic/irq.h"
 
 .code64
 
@@ -313,6 +314,28 @@ ENTRY(hda_interrupt)
     leaq hda_interrupt_handler(%rip), %rax
     xchgq %rax, (%rsp)
     jmp Err_Code
+
+.irp slot,0,1,2,3,4,5,6,7
+.Llevel_irq_\slot:
+    // The scheduler frame reserves zero for timer and software yield.
+    pushq $0
+    pushq $(\slot + 1)
+    jmp scheduler_irq_entry
+.endr
+
+.pushsection .rodata
+.p2align 3
+.globl level_irq_entries
+level_irq_entries:
+.irp slot,0,1,2,3,4,5,6,7
+    .quad .Llevel_irq_\slot
+.endr
+.popsection
+
+ENTRY(scheduler_reschedule_interrupt)
+    pushq $0
+    pushq $SCHEDULER_RESCHEDULE_VECTOR
+    jmp scheduler_irq_entry
 
 ENTRY(sb16_interr)
     pushq $0

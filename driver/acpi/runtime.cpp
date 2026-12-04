@@ -2,11 +2,13 @@
 
 #include <acpi/runtime.h>
 #include <cpu/msr.h>
+#include <errno.h>
 #include <proto.hpp>
 #include <task/pcb.h>
 #include <task/scheduler.h>
 #include <uacpi/sleep.h>
 #include <uacpi/uacpi.h>
+#include <uacpi/utilities.h>
 
 namespace {
 enum RuntimeState : uint32_t
@@ -18,6 +20,7 @@ enum RuntimeState : uint32_t
 };
 static uint32_t runtime_state, preparation_state;
 static uint16_t sleep_a, sleep_b;
+static bool pci_apic_model;
 
 static void initialize(void *)
 {
@@ -53,6 +56,7 @@ static void initialize(void *)
         __atomic_store_n(&runtime_state, Failed, __ATOMIC_RELEASE);
         return;
     }
+    pci_apic_model = uacpi_set_interrupt_model(UACPI_INTERRUPT_MODEL_IOAPIC) == UACPI_STATUS_OK;
     write_serial_string("ACPI runtime: namespace and EC handlers ready.\n");
     acpi_ec_enable_queries(true);
     __atomic_store_n(&runtime_state, Ready, __ATOMIC_RELEASE);
@@ -83,6 +87,13 @@ static bool sleep_types()
     return true;
 }
 } // namespace
+
+int acpi_runtime_pci_irq_status()
+{
+    uint32_t state = __atomic_load_n(&runtime_state, __ATOMIC_ACQUIRE);
+    if (state == Starting) return -EAGAIN;
+    return state == Ready && pci_apic_model && acpi_host_task_context() ? 0 : -ENODEV;
+}
 
 void acpi_runtime_start(const BOOT_CONFIG *boot)
 {

@@ -17,3 +17,5 @@ void futex_thread_exit(tcb_t task);
 // cannot alias user futex keys. Deadlines use bootNanoTime.
 int futex_wait_kernel(uint32_t *word, uint32_t expected, uint64_t deadline);
 void futex_notify_kernel(uint32_t *word);
+// For a single-waiter handoff, also prompt the woken CPU to schedule.
+void futex_notify_kernel_reschedule(uint32_t *word);

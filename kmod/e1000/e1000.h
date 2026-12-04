@@ -82,7 +82,8 @@ extern "C" {
 #define E1000_TXD_STAT_DD (1 << 0) // Descriptor Done
 
 // Constants
-#define E1000_NUM_RX_DESC 32
+// Absorb one full TCP receive window plus other traffic in the RX ring.
+#define E1000_NUM_RX_DESC 64
 #define E1000_NUM_TX_DESC 32
 #define E1000_RX_BUFFER_SIZE 2048
 #define E1000_TX_BUFFER_SIZE 2048
@@ -129,7 +130,6 @@ typedef struct e1000_device {
 } e1000_device_t;
 
 // Function prototypes
-int e1000_init(void *mmio_base);
 int e1000_send(void *dev_desc, void *data, uint32_t len);
 int e1000_receive(void *dev_desc, void *buffer, uint32_t buffer_size);
 bool e1000_has_packets(void *dev_desc);

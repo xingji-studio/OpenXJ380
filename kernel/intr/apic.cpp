@@ -1,9 +1,31 @@
 #include <apic/apic.h>
+#include <apic/irq.h>
 #include <apic/madt.h>
+#include <cpu/lock.h>
 #include <cpu/msr.h>
+#include <pctable/idt.h>
 #include <proto.hpp>
 
 APIC_INFO ApicInfo;
+static spin_t ioapic_lock = SPIN_INIT;
+static uint32_t ioapic_gsi_base;
+
+struct LevelIrq
+{
+    LevelIrqHandler handler;
+    void *context;
+    uint32_t redirection;
+    bool active;
+    unsigned unclaimed;
+};
+
+static constexpr unsigned LEVEL_IRQ_BASE = 0x60;
+static constexpr unsigned LEVEL_IRQ_COUNT = 8;
+static constexpr uint32_t IOAPIC_MASKED = 1U << 16;
+static LevelIrq level_irqs[LEVEL_IRQ_COUNT];
+extern "C" int_func level_irq_entries[LEVEL_IRQ_COUNT];
+extern IDT_GATE_TYPE idt_gate[256];
+void init_idt_desc(uint8_t number, uint8_t gate_type, int_func function, uint8_t privilege, void *data);
 
 /**
  *
@@ -63,6 +85,27 @@ uint64_t lapic_id()
     return (lapic_read(LAPIC_REG_ID) >> 24);
 }
 
+void lapic_send_reschedule(uint32_t apic_id)
+{
+    if (ApicInfo.x2Apic)
+    {
+        lapic_write(LAPIC_REG_ICR0, ((uint64_t)apic_id << 32) | SCHEDULER_RESCHEDULE_VECTOR);
+        return;
+    }
+    if (apic_id > 255) return;
+
+    // Protect the split xAPIC ICR write from a nested interrupt on this CPU.
+    // If another IPI is pending, the runnable task can use the timer path.
+    uint64_t flags;
+    asm volatile("pushfq; pop %0; cli" : "=r"(flags) : : "memory");
+    if (!(lapic_read(LAPIC_REG_ICR0) & (1U << 12)))
+    {
+        lapic_write(LAPIC_REG_ICR1, apic_id << 24);
+        lapic_write(LAPIC_REG_ICR0, SCHEDULER_RESCHEDULE_VECTOR);
+    }
+    if (flags & 0x200) asm volatile("sti" : : : "memory");
+}
+
 static void ioapic_write(uint32_t reg, uint32_t value)
 {
     mmio_write32(ApicInfo.ioApicAddr, reg);
@@ -77,21 +120,27 @@ static uint32_t ioapic_read(uint32_t reg)
 
 void ioapic_disable(uint8_t vector)
 {
+    spin_lock(&ioapic_lock);
     uint64_t index  = 0x10 + ((vector - 32) * 2);
     uint64_t value  = (uint64_t)ioapic_read(index + 1) << 32 | (uint64_t)ioapic_read(index);
     value          |= (0x10000UL);
     ioapic_write(index, (uint32_t)(value & 0xFFFFFFFF));
     ioapic_write(index + 1, (uint32_t)(value >> 32));
+    spin_unlock(&ioapic_lock);
 }
 
 uint32_t ioapic_gsi_count()
 {
-    return ((ioapic_read(1) & 0xff0000) >> 16) + 1;
+    spin_lock(&ioapic_lock);
+    uint32_t count = ((ioapic_read(1) & 0xff0000) >> 16) + 1;
+    spin_unlock(&ioapic_lock);
+    return count;
 }
 
 void ioapic_mask_all()
 {
     uint32_t gsi_count = ioapic_gsi_count();
+    spin_lock(&ioapic_lock);
     for (uint32_t j = 0; j < gsi_count; j++)
     {
         uint64_t ioredtbl = j * 2 + 16;
@@ -106,6 +155,7 @@ void ioapic_mask_all()
         ioapic_write(ioredtbl, (1 << 16)); // mask
         ioapic_write(ioredtbl + 1, 0);
     }
+    spin_unlock(&ioapic_lock);
 }
 
 void ioapic_add(uint8_t vector, uint32_t irq)
@@ -113,8 +163,79 @@ void ioapic_add(uint8_t vector, uint32_t irq)
     uint32_t ioredtbl  = (uint32_t)(0x10 + (uint32_t)(irq * 2));
     uint64_t redirect  = (uint64_t)vector;
     redirect          |= lapic_id() << 56;
+    spin_lock(&ioapic_lock);
     ioapic_write(ioredtbl, (uint32_t)redirect);
     ioapic_write(ioredtbl + 1, (uint32_t)(redirect >> 32));
+    spin_unlock(&ioapic_lock);
+}
+
+int ioapic_register_level_irq(uint32_t gsi, bool active_low, LevelIrqHandler handler, void *context)
+{
+    const uint64_t destination = lapic_id();
+    // Existing legacy routes use the ISA pins. Claim only a masked input on
+    // the I/O APIC described by the first MADT controller entry.
+    if (!ApicInfo.ioApicAddr || !handler || gsi < 16 || gsi < ioapic_gsi_base || destination > 255)
+        return -ENODEV;
+    const uint32_t pin = gsi - ioapic_gsi_base;
+    if (pin >= ioapic_gsi_count()) return -ENODEV;
+
+    const uint32_t redirection = 0x10 + pin * 2;
+    int slot = -ENOSPC;
+    spin_lock(&ioapic_lock);
+    if (!(ioapic_read(redirection) & IOAPIC_MASKED))
+        slot = -EBUSY;
+    else
+    {
+        for (unsigned i = 0; i < LEVEL_IRQ_COUNT; ++i)
+        {
+            const unsigned vector = LEVEL_IRQ_BASE + i;
+            const auto &gate = idt_gate[vector];
+            const uintptr_t entry = gate.offset_1 | ((uintptr_t)gate.offset_2 << 16) |
+                                    ((uintptr_t)gate.offset_3 << 32);
+            if (entry != (uintptr_t)undefined_interrupt) continue;
+            LevelIrq &irq = level_irqs[i];
+            irq.handler = handler;
+            irq.context = context;
+            irq.redirection = redirection;
+            init_idt_desc(vector, X86_64_INTR_GATE, level_irq_entries[i], 0, nullptr);
+            __atomic_store_n(&irq.active, true, __ATOMIC_RELEASE);
+            ioapic_write(redirection + 1, (uint32_t)destination << 24);
+            ioapic_write(redirection, vector | (1U << 15) | (active_low ? (1U << 13) : 0));
+            slot = (int)i;
+            break;
+        }
+    }
+    spin_unlock(&ioapic_lock);
+    return slot;
+}
+
+bool ioapic_level_irq_active(int irq)
+{
+    return irq >= 0 && (unsigned)irq < LEVEL_IRQ_COUNT &&
+           __atomic_load_n(&level_irqs[irq].active, __ATOMIC_ACQUIRE);
+}
+
+bool ioapic_handle_level_irq(uint64_t slot)
+{
+    if (slot >= LEVEL_IRQ_COUNT) return false;
+    LevelIrq &irq = level_irqs[slot];
+    if (!__atomic_load_n(&irq.active, __ATOMIC_ACQUIRE)) return false;
+    const LevelIrqResult result = irq.handler(irq.context);
+    if (result != LevelIrqResult::Unclaimed)
+    {
+        irq.unclaimed = 0;
+        return result == LevelIrqResult::Reschedule;
+    }
+    if (++irq.unclaimed == 32)
+    {
+        // Firmware may route other devices to this input. If their
+        // level stays asserted, stop the storm and let RX poll.
+        spin_lock(&ioapic_lock);
+        ioapic_write(irq.redirection, ioapic_read(irq.redirection) | IOAPIC_MASKED);
+        __atomic_store_n(&irq.active, false, __ATOMIC_RELEASE);
+        spin_unlock(&ioapic_lock);
+    }
+    return false;
 }
 
 void init_IOApic()
@@ -295,6 +416,7 @@ void init_apic(uint64_t MADT0)
         {
             MadtIOApic *ioapic  = (MadtIOApic *)((uint64_t)(&madt->entries) + current);
             ApicInfo.ioApicAddr = (uint64_t)ioapic->address + 0xffff800000000000;
+            ioapic_gsi_base    = ioapic->gsib;
             break;
         }
         current += (uint64_t)header->length;

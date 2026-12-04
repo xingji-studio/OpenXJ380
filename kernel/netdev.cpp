@@ -1,39 +1,116 @@
-#include <netdev.h>
-#include <proto.hpp>
-#include <dlinker.h>
+#include <acpi/pci_irq.h>
+#include <apic/irq.h>
 #include <cpu/lock.h>
+#include <dlinker.h>
+#include <net/netdev_rx.h>
+#include <proto.hpp>
+#include <task/futex.h>
 
-netdev_t *netdevs[MAX_NETDEV_NUM] = {NULL};
+struct RegisteredNetdev
+{
+    netdev_t device;
+    pci_device_t *pci;
+    const NetdevRxIrqOps *ops;
+    uint32_t rx_generation;
+    int irq;
+    bool waiting;
+};
+
+static RegisteredNetdev g_devices[MAX_NETDEV_NUM];
+static unsigned g_device_count;
+static netdev_t *g_default_netdev;
 static spin_t g_netdev_lock = SPIN_INIT;
 
-void regist_netdev(void *desc, uint8_t *mac, uint32_t mtu, netdev_send_t send,
-                   netdev_recv_t recv) {
-    if (desc == NULL || mac == NULL || send == NULL || recv == NULL || mtu == 0) {
+void regist_netdev_with_rx_irq(void *desc, uint8_t *mac, uint32_t mtu, netdev_send_t send, netdev_recv_t recv,
+                              pci_device_t *pci, const NetdevRxIrqOps *ops)
+{
+    if (desc == NULL || mac == NULL || send == NULL || recv == NULL || mtu == 0)
         return;
-    }
+    if (ops && (!pci || !ops->acknowledge || !ops->arm))
+        return;
 
     spin_lock(&g_netdev_lock);
-    for (int i = 0; i < MAX_NETDEV_NUM; i++) {
-        if (netdevs[i] == NULL) {
-            netdevs[i] = (netdev_t*)malloc(sizeof(netdev_t));
-            if (netdevs[i] == NULL) {
-                break;
-            }
-            netdevs[i]->desc = desc;
-            netdevs[i]->mtu = mtu;
-            memcpy(netdevs[i]->mac, mac, sizeof(netdevs[i]->mac));
-            netdevs[i]->send = send;
-            netdevs[i]->recv = recv;
-            break;
-        }
+    if (g_device_count < MAX_NETDEV_NUM)
+    {
+        auto &entry = g_devices[g_device_count++];
+        entry.device.desc = desc;
+        entry.device.mtu = mtu;
+        memcpy(entry.device.mac, mac, sizeof(entry.device.mac));
+        entry.device.send = send;
+        entry.device.recv = recv;
+        entry.pci = pci;
+        entry.ops = ops;
+        entry.irq = -1;
+        if (g_device_count == 1)
+            __atomic_store_n(&g_default_netdev, &entry.device, __ATOMIC_RELEASE);
     }
     spin_unlock(&g_netdev_lock);
 }
+EXPORT_SYMBOL(regist_netdev_with_rx_irq);
 
+void regist_netdev(void *desc, uint8_t *mac, uint32_t mtu, netdev_send_t send, netdev_recv_t recv)
+{
+    regist_netdev_with_rx_irq(desc, mac, mtu, send, recv, nullptr, nullptr);
+}
 EXPORT_SYMBOL(regist_netdev);
 
-netdev_t *get_default_netdev() { return netdevs[0]; }
+netdev_t *get_default_netdev()
+{
+    return __atomic_load_n(&g_default_netdev, __ATOMIC_ACQUIRE);
+}
 EXPORT_SYMBOL(get_default_netdev);
+
+static LevelIrqResult netdev_rx_interrupt(void *context)
+{
+    auto &entry = *static_cast<RegisteredNetdev *>(context);
+    if (!entry.ops->acknowledge(entry.device.desc)) return LevelIrqResult::Unclaimed;
+    bool waiting = __atomic_load_n(&entry.waiting, __ATOMIC_ACQUIRE);
+    futex_notify_kernel(&entry.rx_generation);
+    return waiting ? LevelIrqResult::Reschedule : LevelIrqResult::Handled;
+}
+
+int netdev_start_rx_irq(netdev_t *device)
+{
+    RegisteredNetdev &entry = g_devices[0];
+    if (device != &entry.device || !entry.ops) return -ENODEV;
+    if (entry.irq >= 0) return 0;
+
+    PciIntxRoute route = {};
+    int status = acpi_pci_intx_route(entry.pci, &route);
+    if (status < 0) return status;
+    entry.irq = ioapic_register_level_irq(route.gsi, route.active_low, netdev_rx_interrupt, &entry);
+    if (entry.irq < 0) return entry.irq;
+
+    uint32_t command = pci_read_command(entry.pci, PCI_CONF_COMMAND) & 0xffffU;
+    pci_write_command(entry.pci, PCI_CONF_COMMAND, command & ~PCI_RCMD_DISABLE_INTR);
+    printk("netdev: RX interrupt routed to GSI %u\n", (unsigned)route.gsi);
+    return 0;
+}
+EXPORT_SYMBOL(netdev_start_rx_irq);
+
+void netdev_wait_rx(netdev_t *device, bool received)
+{
+    static constexpr uint64_t POLL_NS = 1000000ULL;
+    static constexpr uint64_t IDLE_WATCHDOG_NS = 20000000ULL;
+    RegisteredNetdev &entry = g_devices[0];
+    if (device != &entry.device || !ioapic_level_irq_active(entry.irq))
+    {
+        scheduler_sleep_ns(POLL_NS);
+        return;
+    }
+
+    // A packet may arrive after the drain, while arming, or before WAIT is
+    // published. The ring recheck and generation comparison cover those gaps.
+    uint32_t observed = __atomic_load_n(&entry.rx_generation, __ATOMIC_ACQUIRE);
+    if (!entry.ops->arm(device->desc)) return;
+    __atomic_store_n(&entry.waiting, true, __ATOMIC_RELEASE);
+    // Poll sooner during a transfer if the device misses a notification.
+    uint64_t deadline = bootNanoTime() + (received ? POLL_NS : IDLE_WATCHDOG_NS);
+    int result = futex_wait_kernel(&entry.rx_generation, observed, deadline);
+    __atomic_store_n(&entry.waiting, false, __ATOMIC_RELEASE);
+    if (result != 0 && result != -EAGAIN && result != -ETIMEDOUT) scheduler_sleep_ns(POLL_NS);
+}
+EXPORT_SYMBOL(netdev_wait_rx);
 
 int netdev_send(netdev_t *dev, void *data, uint32_t len) {
     if (dev == NULL || data == NULL || dev->send == NULL) {

@@ -1,3 +1,4 @@
+#include "apic/irq.h"
 #include "cpu/fpu.h"
 #include "cpu/fsgsbase.h"
 #include "cpu/lock.h"
@@ -217,13 +218,27 @@ tcb_t get_current_task()
 }
 EXPORT_SYMBOL(get_current_task);
 
+static registers_t *schedule_frame_fpu(registers_t *reg, fpu_context_t *entry_fpu, bool irq_wake);
+extern "C" registers_t *timer_handle_fpu(registers_t *reg, fpu_context_t *entry_fpu);
+
+extern "C" registers_t *scheduler_irq_handle_fpu(registers_t *reg, fpu_context_t *entry_fpu)
+{
+    if (reg->vector == 0) return timer_handle_fpu(reg, entry_fpu);
+    if (reg->vector == SCHEDULER_RESCHEDULE_VECTOR || ioapic_handle_level_irq(reg->vector - 1))
+        return schedule_frame_fpu(reg, entry_fpu, true);
+    send_eoi();
+    return reg;
+}
+
 __attribute__((naked)) void save_registers()
 {
     __asm__ volatile(".intel_syntax noprefix\n\t"
                      "cli\n\t"
+                     "push 0\n\t" // Error code
+                     "push 0\n\t" // Timer and yield use vector field zero.
+                     ".globl scheduler_irq_entry\n\t"
+                     "scheduler_irq_entry:\n\t"
                      "cld\n\t"
-                     "push 0\n\t" // 对齐
-                     "push 0\n\t" // 对齐
                      "push r15\n\t"
                      "push r14\n\t"
                      "push r13\n\t"
@@ -251,7 +266,7 @@ __attribute__((naked)) void save_registers()
                      "fxsave64 [rsp]\n\t"
                      "mov rdi, r12\n\t"
                      "mov rsi, rsp\n\t"
-                     "call timer_handle_fpu\n\t"
+                     "call scheduler_irq_handle_fpu\n\t"
                      "fxrstor64 [rsp]\n\t"
                      "mov rsp, rax\n\t"
                      "pop rax\n\t"
@@ -628,7 +643,7 @@ tcb_t select_next_task()
 }
 
 extern pcb_t kernel_group;
-extern "C" registers_t *timer_handle(registers_t *reg)
+static registers_t *schedule_interrupt(registers_t *reg, bool irq_wake)
 {
     // send_eoi();
     PROCESSOR_INFO *cpu = get_current_cpu();
@@ -673,29 +688,29 @@ extern "C" registers_t *timer_handle(registers_t *reg)
 
     uint64_t now = nanoTime();
     account_current_eevdf_runtime(cpu, current, now);
-    __atomic_fetch_add(&system_cpu_total_ticks, 1ULL, __ATOMIC_RELAXED);
-    if (current->status == RUNNING && current->task_level != TASK_IDLE_LEVEL) {
-        __atomic_fetch_add(&system_cpu_busy_ticks, 1ULL, __ATOMIC_RELAXED);
-        __atomic_fetch_add(&current->runtime_ticks, 1ULL, __ATOMIC_RELAXED);
-    }
-
-    if (likely(current->status == RUNNING && current->task_level != TASK_IDLE_LEVEL)) {
-        cpu->scheduler_ticks++;
-        // EEVDF slices are nanoseconds, while the calibrated APIC tick need
-        // not be 1 ms (the USB kernel uses 250 Hz). Reconsider at the first
-        // tick after this slice expires instead of multiplying it by four.
-        // Keep the tick ceiling for a stalled/regressing clock and for the
-        // explicit scheduler_yield() request; neither changes PCB/CPU layouts.
-        const uint64_t dispatched = current->eevdf_last_start;
-        const bool slice_expired = now >= dispatched && now - dispatched >= task_sched_slice(current);
-        if (cpu->scheduler_ticks < TIME_SLICE && !slice_expired) {
-            send_eoi();
-            return reg;
+    const bool running = current->status == RUNNING && current->task_level != TASK_IDLE_LEVEL;
+    if (!irq_wake) {
+        __atomic_fetch_add(&system_cpu_total_ticks, 1ULL, __ATOMIC_RELAXED);
+        if (likely(running)) {
+            __atomic_fetch_add(&system_cpu_busy_ticks, 1ULL, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&current->runtime_ticks, 1ULL, __ATOMIC_RELAXED);
+            cpu->scheduler_ticks++;
+            // EEVDF slices use elapsed time. Keep the tick ceiling for a
+            // stalled clock and explicit scheduler_yield() requests.
+            const uint64_t dispatched = current->eevdf_last_start;
+            const bool slice_expired = now >= dispatched && now - dispatched >= task_sched_slice(current);
+            if (cpu->scheduler_ticks < TIME_SLICE && !slice_expired) {
+                send_eoi();
+                return reg;
+            }
         }
-    } else {
+    }
+    if (!running) {
         cpu->scheduler_ticks = 0;
     }
 
+    // A device IRQ can make a waiter runnable before the next timer tick.
+    // Reconsider eligibility once using the same run queue and EEVDF policy.
     tcb_t best = select_next_task_safe_at(cpu, now);
     if (best == NULL && is_current_task_runnable(current)) best = current;
 #if CONFIG_KERNEL_DEBUG_SCHEDULER_FMANAGER_TIMER_LOG
@@ -728,7 +743,7 @@ extern "C" registers_t *timer_handle(registers_t *reg)
 #endif
     if (best == NULL || best == current) {
         if (cpu->scheduler_queue != NULL) scheduler_publish_task(cpu, current, current);
-        cpu->scheduler_ticks = 0;
+        if (!irq_wake) cpu->scheduler_ticks = 0;
         send_eoi();
         return reg;
     }
@@ -736,7 +751,7 @@ extern "C" registers_t *timer_handle(registers_t *reg)
     if (!is_current_task_runnable(best))
     {
         scheduler_publish_task(cpu, current, current);
-        cpu->scheduler_ticks = 0;
+        if (!irq_wake) cpu->scheduler_ticks = 0;
         send_eoi();
         return reg;
     }
@@ -786,7 +801,12 @@ extern "C" registers_t *timer_handle(registers_t *reg)
     return reg;
 }
 
-extern "C" registers_t *timer_handle_fpu(registers_t *reg, fpu_context_t *entry_fpu)
+extern "C" registers_t *timer_handle(registers_t *reg)
+{
+    return schedule_interrupt(reg, false);
+}
+
+static registers_t *schedule_frame_fpu(registers_t *reg, fpu_context_t *entry_fpu, bool irq_wake)
 {
     // The assembly entry captured these registers before any C code could
     // change them. The current/selected/previous scheduler references pin both
@@ -795,7 +815,7 @@ extern "C" registers_t *timer_handle_fpu(registers_t *reg, fpu_context_t *entry_
     tcb_t entry_task = cpu != NULL ? __atomic_load_n(&cpu->current_task, __ATOMIC_ACQUIRE) : NULL;
     if (entry_task != NULL) memcpy(&entry_task->fpu_context, entry_fpu, sizeof(*entry_fpu));
 
-    registers_t *result = timer_handle(reg);
+    registers_t *result = irq_wake ? schedule_interrupt(reg, true) : timer_handle(reg);
 
     tcb_t selected_task = cpu != NULL ? __atomic_load_n(&cpu->current_task, __ATOMIC_ACQUIRE) : NULL;
     // A declined switch must restore the exact entry image, including during
@@ -805,12 +825,17 @@ extern "C" registers_t *timer_handle_fpu(registers_t *reg, fpu_context_t *entry_
     // Deliver only while still on the interrupted task's own kernel stack and
     // address space. A cross-task handoff still uses the previous stack until
     // IRET; defer that selected task's signal to its next hardware tick.
-    // timer_handle has acknowledged the IRQ and released every queue lock.
-    if (selected_task != NULL && selected_task == entry_task && scheduler_is_enabled())
+    // The timer path has acknowledged the IRQ and released every queue lock.
+    if (!irq_wake && selected_task != NULL && selected_task == entry_task && scheduler_is_enabled())
         signal_deliver_interrupt(result, entry_fpu);
     // Restore in assembly after all C code, not in change_proccess: later C
     // helpers may use SSE and would otherwise corrupt the selected context.
     return result;
+}
+
+extern "C" registers_t *timer_handle_fpu(registers_t *reg, fpu_context_t *entry_fpu)
+{
+    return schedule_frame_fpu(reg, entry_fpu, false);
 }
 
 void scheduler_yield()
@@ -918,19 +943,20 @@ static uint64_t wakeup_base_vruntime_locked(PROCESSOR_INFO *cpu)
     return minimum == ~0ULL ? 0 : minimum;
 }
 
-void scheduler_wake_task(tcb_t task)
+int scheduler_wake_task_cpu(tcb_t task)
 {
-    if (task == NULL) return;
+    if (task == NULL) return -1;
     // A waiter can hold its queue lock after reading an unset notification,
     // but before publishing WAIT. Even a currently runnable target requires
     // this lock: an early status check would let that notification be lost.
     // Live published tasks do not migrate. cpu_id is their queue-array index;
     // remove_task's fallback correction happens only after terminal state.
-    if (task->cpu_id >= get_cpu_num()) return;
+    if (task->cpu_id >= get_cpu_num()) return -1;
     PROCESSOR_INFO *cpu = get_cpu(task->cpu_id);
     lock_queue *queue = cpu != NULL ? cpu->scheduler_queue : NULL;
-    if (queue == NULL) return;
+    if (queue == NULL) return -1;
 
+    int wake_cpu = -1;
     spin_lock(&queue->lock);
     // The initial fast check may refer to an earlier sleep. Recheck while
     // owning the same queue lock used to publish a new deadline and WAIT.
@@ -939,11 +965,24 @@ void scheduler_wake_task(tcb_t task)
         apply_eevdf_wakeup_credit(task, wakeup_base_vruntime_locked(cpu));
         // A concurrent kill must remain terminal even during preparation.
         TaskStatus waiting = WAIT;
-        __atomic_compare_exchange_n(&task->status, &waiting, START, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+        if (__atomic_compare_exchange_n(&task->status, &waiting, START, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+            wake_cpu = static_cast<int>(task->cpu_id);
     }
     spin_unlock(&queue->lock);
+    return wake_cpu;
+}
+
+void scheduler_wake_task(tcb_t task)
+{
+    scheduler_wake_task_cpu(task);
 }
 EXPORT_SYMBOL(scheduler_wake_task);
+
+void scheduler_request_reschedule(unsigned cpu_index)
+{
+    PROCESSOR_INFO *target = get_cpu(cpu_index);
+    if (target && target != get_current_cpu()) lapic_send_reschedule(target->lapic_id);
+}
 
 void debug_sched_queue(lock_queue *q)
 {

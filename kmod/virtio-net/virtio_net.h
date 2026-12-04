@@ -32,6 +32,7 @@
 #define VIRTIO_NET_F_CSUM (1U << 0)
 #define VIRTQ_DESC_F_WRITE 2
 #define VIRTQ_AVAIL_F_NO_INTERRUPT 1
+#define VIRTQ_USED_F_NO_NOTIFY 1
 
 typedef struct virtio_net_hdr {
     uint8_t flags;

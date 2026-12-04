@@ -197,13 +197,14 @@ int futex_wait_kernel(uint32_t *word, uint32_t expected, uint64_t deadline)
     return result;
 }
 
-void futex_notify_kernel(uint32_t *word)
+static void notify_kernel(uint32_t *word, bool reschedule)
 {
     // No allocation, translation, clock read or provider callback occurs here.
     // Compare/publication and notification use the same bucket-to-runqueue order.
     __atomic_fetch_add(word, 1U, __ATOMIC_RELEASE);
     Key key = {NULL, (uint64_t)word, true};
     Bucket &bucket = bucket_for(key);
+    int wake_cpu = -1;
     spin_lock(&bucket.lock);
     for (Waiter *waiter = bucket.head; waiter; waiter = waiter->next)
     {
@@ -211,10 +212,25 @@ void futex_notify_kernel(uint32_t *word)
         if (status != DEATH && status != OUT && equal(waiter->key, key) && !waiter->notified)
         {
             __atomic_store_n(&waiter->notified, 1U, __ATOMIC_RELEASE);
-            scheduler_wake_task(waiter->task);
+            if (reschedule && wake_cpu < 0)
+                wake_cpu = scheduler_wake_task_cpu(waiter->task);
+            else
+                scheduler_wake_task(waiter->task);
         }
     }
     spin_unlock(&bucket.lock);
+    // The receiver may withdraw its waiter as soon as the IPI runs.
+    if (wake_cpu >= 0) scheduler_request_reschedule(static_cast<unsigned>(wake_cpu));
+}
+
+void futex_notify_kernel(uint32_t *word)
+{
+    notify_kernel(word, false);
+}
+
+void futex_notify_kernel_reschedule(uint32_t *word)
+{
+    notify_kernel(word, true);
 }
 
 void futex_thread_exit(tcb_t task)

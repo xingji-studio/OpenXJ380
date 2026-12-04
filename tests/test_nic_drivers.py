@@ -165,7 +165,8 @@ int main()
         production = "\n".join(function(source, marker) for marker in (
             "static inline void vio_lock(", "static inline void vio_unlock(",
             "static void *vio_dma_alloc(", "static void virtio_free_queue(", "static bool virtio_setup_queue(",
-            "static void virtio_publish(", "static int virtio_net_init(", "static bool virtio_reap_tx(",
+            "static void virtio_publish(", "static void virtio_notify_available(",
+            "static int virtio_net_init(", "static bool virtio_reap_tx(",
             "static int virtio_net_send(", "static int virtio_net_receive("))
         adapters = r'''
 #include <cassert>
@@ -180,6 +181,7 @@ static unsigned allocation_calls, fail_allocation;
 static uint8_t hw_status;
 static uint16_t selected, offered_size = 256, offered_tx_size;
 static uint32_t pfns[2];
+static unsigned notifications[2];
 static uint64_t alloc_frames_dma32(size_t pages)
 {
     if (++allocation_calls == fail_allocation) return 0;
@@ -211,7 +213,11 @@ static uint8_t vio_in8(virtio_net_device_t *, uint16_t reg)
 static void vio_out16(virtio_net_device_t *, uint16_t reg, uint16_t value)
 {
     if (reg == VIRTIO_PCI_QUEUE_SEL) { assert(value < 2); selected = value; }
-    else { assert(reg == VIRTIO_PCI_QUEUE_NOTIFY && value < 2 && (hw_status & VIRTIO_STATUS_DRIVER_OK)); }
+    else
+    {
+        assert(reg == VIRTIO_PCI_QUEUE_NOTIFY && value < 2 && (hw_status & VIRTIO_STATUS_DRIVER_OK));
+        ++notifications[value];
+    }
 }
 static uint16_t vio_in16(virtio_net_device_t *, uint16_t reg)
 {
@@ -288,6 +294,9 @@ int main()
 
     offered_size = 8; dev = {}; assert(virtio_net_init(&dev) == 0);
     uint8_t received[64];
+    const unsigned rx_notifications = notifications[0], tx_notifications = notifications[1];
+    dev.rx.used->flags = VIRTQ_USED_F_NO_NOTIFY;
+    dev.tx.used->flags = VIRTQ_USED_F_NO_NOTIFY;
     for (unsigned n = 0; n < 65540; ++n)
     {
         assert(virtio_net_send(&dev, frame, sizeof(frame)) == 64);
@@ -297,7 +306,14 @@ int main()
         std::memcpy(dev.rx.buffers + rx_slot * VIRTIO_NET_BUFFER_SIZE + 10, frame, sizeof(frame));
         complete(dev.rx, rx_slot, 74);
         assert(virtio_net_receive(&dev, received, sizeof(received)) == 64 && !std::memcmp(frame, received, 64));
+        if (n == 0)
+        {
+            assert(notifications[0] == rx_notifications && notifications[1] == tx_notifications);
+            dev.rx.used->flags = 0;
+            dev.tx.used->flags = 0;
+        }
     }
+    assert(notifications[0] == rx_notifications + 65539 && notifications[1] == tx_notifications + 65539);
     assert(dev.tx.available == 4 && dev.rx.available == 12 && dev.rx.last_used == 4);
     complete(dev.rx, 0, VIRTIO_NET_BUFFER_SIZE + 1);
     assert(virtio_net_receive(&dev, received, sizeof(received)) == 0 && !dev.rx.broken);
