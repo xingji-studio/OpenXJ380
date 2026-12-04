@@ -8,11 +8,14 @@
 #include <net/xnet_provider.h>
 #include <syscall/signal.h>
 #include <syscall/xapi_user.h>
+#include <task/futex.h>
 #include <task/scheduler.h>
 #include <user/permissions.h>
 #include <xnet_abi.h>
 
 namespace {
+constexpr uint64_t PROVIDER_RETRY_NS = 1000000ULL;
+
 enum Kind
 {
     Empty,
@@ -71,7 +74,7 @@ struct Job
     XNetCall          call;
     Phase             phase;
     bool              abandoned, delivered, begun, revoked;
-    uint32_t          gate;
+    uint32_t          gate, completion;
     uint64_t          start, turn;
     int64_t           result;
     Object           *object, *cancel, *created;
@@ -87,6 +90,7 @@ struct Job
 spin_t               registry_lock = SPIN_INIT;
 Object               objects[XNET_MAX_OBJECTS];
 Job                 *jobs;
+uint32_t             worker_generation;
 XNetProvider         provider;
 bool                 registered;
 int                  worker_state;
@@ -755,7 +759,9 @@ void pump()
         }
         job->phase = done ? Done : Queued;
         spin_unlock(&registry_lock);
-        // Publication transfers ownership; do not access job after unlock.
+        // The owner may abandon a completed job immediately. Only this
+        // worker reclaims jobs, so the completion word stays live through wake.
+        if (done) futex_notify_kernel(&job->completion);
     }
     sweep();
 }
@@ -764,8 +770,14 @@ void worker(void *)
 {
     for (;;)
     {
+        uint32_t observed = __atomic_load_n(&worker_generation, __ATOMIC_ACQUIRE);
         pump();
-        scheduler_sleep_ns(1000000ULL);
+        // Read the generation before processing work so a submission during
+        // or just after the scan cannot be lost. Keep timed retries for stack
+        // timers and provider state changes without a readiness notification.
+        if (!scheduler_is_enabled() ||
+            futex_wait_kernel(&worker_generation, observed, bootNanoTime() + PROVIDER_RETRY_NS) == -ENOMEM)
+            scheduler_sleep_ns(PROVIDER_RETRY_NS);
     }
 }
 
@@ -1131,6 +1143,13 @@ extern "C" int xnet_register_provider(const XNetProvider *p)
 
 EXPORT_SYMBOL(xnet_register_provider);
 
+extern "C" void xnet_notify_readiness()
+{
+    futex_notify_kernel(&worker_generation);
+}
+
+EXPORT_SYMBOL(xnet_notify_readiness);
+
 int xnet_init()
 {
     return ensure_worker();
@@ -1183,6 +1202,7 @@ int64_t xnet_syscall(uint64_t address)
     job->phase = error ? Done : Queued;
     if (error) job->result = error;
     spin_unlock(&registry_lock);
+    if (!error) xnet_notify_readiness();
     for (;;)
     {
         spin_lock(&registry_lock);
@@ -1197,7 +1217,10 @@ int64_t xnet_syscall(uint64_t address)
             spin_unlock(&registry_lock);
             return result;
         }
-        scheduler_sleep_ns(1000000ULL);
+        // The worker owns I/O deadlines and publishes the final result before
+        // notifying. A waiter registered after completion sees a changed word.
+        if (!scheduler_is_enabled() || futex_wait_kernel(&job->completion, 0, ~0ULL) == -ENOMEM)
+            scheduler_sleep_ns(PROVIDER_RETRY_NS);
     }
     int64_t result = job->result;
     if (process->pagedir != job->image || __atomic_load_n(&job->revoked, __ATOMIC_ACQUIRE))

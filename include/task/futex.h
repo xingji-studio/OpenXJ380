@@ -11,3 +11,9 @@ int futex_wake_user(page_directory_t *directory, uint32_t *address, bool private
                     uint32_t count, uint32_t bitset);
 // Called only after a terminal thread has no CPU scheduler references.
 void futex_thread_exit(tcb_t task);
+
+// Trusted kernel words only; the word must outlive every waiter/notifier.
+// Notification increments it before waking all matching waiters. Kernel keys
+// cannot alias user futex keys. Deadlines use bootNanoTime.
+int futex_wait_kernel(uint32_t *word, uint32_t expected, uint64_t deadline);
+void futex_notify_kernel(uint32_t *word);

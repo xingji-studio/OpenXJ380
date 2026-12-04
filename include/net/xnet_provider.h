@@ -35,6 +35,8 @@ struct XNetProvider
 extern "C" {
 #endif
 int xnet_register_provider(const XNetProvider *provider);
+// Optional readiness hint after publishing stack changes and releasing provider locks.
+void xnet_notify_readiness();
 #ifdef __cplusplus
 }
 #endif

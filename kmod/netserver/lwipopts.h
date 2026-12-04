@@ -7,6 +7,17 @@
 // Linux listeners set SO_REUSEADDR before binding, including after a restart.
 #define SO_REUSE 1
 
+// Keep enough queued TCP data to amortize the network worker's receive and
+// transmit handoffs. Size the receive mailbox for the wider window.
+#undef TCP_WND
+#define TCP_WND (32 * TCP_MSS)
+#undef DEFAULT_TCP_RECVMBOX_SIZE
+#define DEFAULT_TCP_RECVMBOX_SIZE 48
+#undef TCP_SND_BUF
+#define TCP_SND_BUF (60 * 1024)
+// Let lwIP derive the pbuf queue limit from TCP_SND_BUF.
+#undef TCP_SND_QUEUELEN
+
 // Route platform diagnostics through first-party policy. Assertions retain
 // their original fatal path; routine netconn tracing is opt-in and bounded.
 #include "log_policy.h"

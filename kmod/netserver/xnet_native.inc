@@ -291,7 +291,8 @@ static int64_t native_receive(void *impl, void *data, uint32_t capacity, XNetDat
     auto *socket = static_cast<NativeSocket *>(impl);
     if (socket->transport == XNET_TCP)
     {
-        int64_t result = xj380_socket_read_impl(&socket->socket, data, capacity, O_NONBLOCK);
+        // Bound the receive by the request capacity and drain already queued data in one worker pass.
+        int64_t result = xj380_socket_read_impl(&socket->socket, data, capacity, O_NONBLOCK, true);
         if (!result && capacity) socket->eof = true;
         return result;
     }

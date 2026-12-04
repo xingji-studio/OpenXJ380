@@ -448,7 +448,8 @@ static bool xj380_socket_is_udp(const xj380_lwip_socket_t *socket)
            NETCONNTYPE_GROUP(netconn_type(socket->conn)) == NETCONN_UDP;
 }
 
-static ssize_t xj380_socket_read_impl(xj380_lwip_socket_t *socket, void *buffer, size_t size, uint64_t flags)
+static ssize_t xj380_socket_read_impl(xj380_lwip_socket_t *socket, void *buffer, size_t size, uint64_t flags,
+                                      bool drain_available = false)
 {
     u8_t    api_flags = NETCONN_NOAUTORCVD;
     ssize_t recvd     = 0;
@@ -505,7 +506,7 @@ static ssize_t xj380_socket_read_impl(xj380_lwip_socket_t *socket, void *buffer,
         }
 
         api_flags |= NETCONN_DONTBLOCK | NETCONN_NOFIN;
-        if ((flags & O_NONBLOCK) && recvd > 0) {
+        if (!drain_available && (flags & O_NONBLOCK) && recvd > 0) {
             break;
         }
     }
@@ -1380,14 +1381,15 @@ static void xj380_update_net_state(void)
     }
 }
 
-static void xj380_poll_input(void)
+static bool xj380_poll_input(void)
 {
     uint8_t rx_buffer[2048];
+    bool    processed = false;
 
     while (true) {
         int frame_len = g_netdev->recv(g_netdev->desc, rx_buffer, sizeof(rx_buffer));
         if (frame_len <= 0) {
-            return;
+            return processed;
         }
 
         if (frame_len >= 14 && netserver_trace_allowed())
@@ -1414,6 +1416,8 @@ static void xj380_poll_input(void)
 
         if (g_netif.input(packet, &g_netif) != ERR_OK) {
             pbuf_free(packet);
+        } else {
+            processed = true;
         }
     }
 }
@@ -1518,9 +1522,13 @@ static void netserver_thread(uint64_t arg)
         return;
     }
 
+    xnet_notify_readiness();
     while (true) {
-        xj380_poll_input();
+        const bool received = xj380_poll_input();
         xj380_update_net_state();
+        // TCP input can publish received bytes and free send space via ACKs.
+        // Notify once per batch, after the stack has released its core lock.
+        if (received) xnet_notify_readiness();
         scheduler_sleep_ns(1000000ULL);
     }
 }

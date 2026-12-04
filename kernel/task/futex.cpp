@@ -1,6 +1,7 @@
 #include <task/futex.h>
 #include <task/pcb.h>
 #include <task/scheduler.h>
+#include <task/termination.h>
 #include <cpu/lock.h>
 #include <mm/uaccess.h>
 #include <mm/hhdm.h>
@@ -14,6 +15,7 @@ struct Key
 {
     page_directory_t *directory;
     uint64_t address;
+    bool kernel = false;
 };
 
 struct Waiter
@@ -39,7 +41,7 @@ static Bucket &bucket_for(const Key &key)
 
 static bool equal(const Key &a, const Key &b)
 {
-    return a.directory == b.directory && a.address == b.address;
+    return a.directory == b.directory && a.address == b.address && a.kernel == b.kernel;
 }
 
 // The memory-operation mutex pins the translation through comparison and
@@ -148,6 +150,71 @@ int futex_wake_user(page_directory_t *directory, uint32_t *address, bool private
     spin_unlock(&bucket.lock);
     mm_op_lock_release();
     return woken;
+}
+
+int futex_wait_kernel(uint32_t *word, uint32_t expected, uint64_t deadline)
+{
+    if (!word || ((uint64_t)word & 3)) return -EINVAL;
+    if (!scheduler_is_enabled()) return -EWOULDBLOCK;
+    // Cancellation must resume this owner through waiter withdrawal. The
+    // quiescent thread-exit path also recognizes these ordinary wait records.
+    KernelOperationScope operation;
+    tcb_t task = get_current_task();
+    if (!task || signals_pending_quick(task)) return -EINTR;
+    Waiter *waiter = (Waiter *)calloc(1, sizeof(Waiter));
+    if (!waiter) return -ENOMEM;
+    waiter->task = task;
+    waiter->bitset = ~0U;
+    waiter->key = {NULL, (uint64_t)word, true};
+    Bucket &bucket = bucket_for(waiter->key);
+    spin_lock(&bucket.lock);
+    if (__atomic_load_n(word, __ATOMIC_ACQUIRE) != expected)
+    {
+        spin_unlock(&bucket.lock);
+        free(waiter);
+        return -EAGAIN;
+    }
+    waiter->next = bucket.head;
+    bucket.head = waiter;
+    spin_unlock(&bucket.lock);
+
+    int result = 0;
+    for (;;)
+    {
+        TaskStatus status = __atomic_load_n(&task->status, __ATOMIC_ACQUIRE);
+        if (status == DEATH || status == OUT) { result = -EINTR; break; }
+        if (__atomic_load_n(&waiter->notified, __ATOMIC_ACQUIRE)) break;
+        if (signals_pending_quick(task)) { result = -EINTR; break; }
+        uint64_t now = bootNanoTime();
+        if (deadline != ~0ULL && now >= deadline) { result = -ETIMEDOUT; break; }
+        scheduler_wait_event(&waiter->notified, deadline == ~0ULL ? ~0ULL : deadline - now);
+    }
+    spin_lock(&bucket.lock);
+    if (waiter->notified) result = 0;
+    remove_locked(bucket, waiter);
+    spin_unlock(&bucket.lock);
+    free(waiter);
+    return result;
+}
+
+void futex_notify_kernel(uint32_t *word)
+{
+    // No allocation, translation, clock read or provider callback occurs here.
+    // Compare/publication and notification use the same bucket-to-runqueue order.
+    __atomic_fetch_add(word, 1U, __ATOMIC_RELEASE);
+    Key key = {NULL, (uint64_t)word, true};
+    Bucket &bucket = bucket_for(key);
+    spin_lock(&bucket.lock);
+    for (Waiter *waiter = bucket.head; waiter; waiter = waiter->next)
+    {
+        TaskStatus status = __atomic_load_n(&waiter->task->status, __ATOMIC_ACQUIRE);
+        if (status != DEATH && status != OUT && equal(waiter->key, key) && !waiter->notified)
+        {
+            __atomic_store_n(&waiter->notified, 1U, __ATOMIC_RELEASE);
+            scheduler_wake_task(waiter->task);
+        }
+    }
+    spin_unlock(&bucket.lock);
 }
 
 void futex_thread_exit(tcb_t task)
