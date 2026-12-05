@@ -250,6 +250,8 @@ struct thread_control_block
     uint32_t kernel_boundary_depth;
     bool kernel_operation_pinned;
     bool kernel_exit_pending;
+    uint64_t wait_saved_sigmask;
+    bool wait_restore_sigmask;
 };
 
 extern pcb_t kernel_group;

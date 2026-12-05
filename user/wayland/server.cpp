@@ -15,16 +15,16 @@ constexpr uint32_t offer_base = 0xff000000U, offer_limit = 64;
 enum Kind { Display, Registry, Callback, Compositor, Shm, PoolObject, BufferObject,
             SurfaceObject, Region, Shell, XdgSurface, Toplevel, Output, Seat, PointerObject, KeyboardObject,
             DataManager, DataSourceObject, DataDevice, DataOffer, DmabufFactory, DmabufParams, Drm,
-            RelativeManager, RelativePointer, ConstraintsManager, LockedPointer, ConfinedPointer };
+            RelativeManager, RelativePointer, ConstraintsManager, LockedPointer, ConfinedPointer, DmabufFeedback };
 constexpr const char *interfaces[] = {
     "wl_display", "wl_registry", "wl_callback", "wl_compositor", "wl_shm", "wl_shm_pool", "wl_buffer",
     "wl_surface", "wl_region", "xdg_wm_base", "xdg_surface", "xdg_toplevel", "wl_output", "wl_seat",
     "wl_pointer", "wl_keyboard", "wl_data_device_manager", "wl_data_source", "wl_data_device", "wl_data_offer",
     "zwp_linux_dmabuf_v1", "zwp_linux_buffer_params_v1", "wl_drm",
     "zwp_relative_pointer_manager_v1", "zwp_relative_pointer_v1", "zwp_pointer_constraints_v1",
-    "zwp_locked_pointer_v1", "zwp_confined_pointer_v1"
+    "zwp_locked_pointer_v1", "zwp_confined_pointer_v1", "zwp_linux_dmabuf_feedback_v1"
 };
-static_assert(sizeof(interfaces) / sizeof(interfaces[0]) == ConfinedPointer + 1, "protocol interface inventory");
+static_assert(sizeof(interfaces) / sizeof(interfaces[0]) == DmabufFeedback + 1, "protocol interface inventory");
 struct Constraint
 {
     uint32_t lifetime;
@@ -46,6 +46,15 @@ struct Pool
 constexpr uint32_t argb8888 = 0x34325241U, abgr8888 = 0x34324241U;
 constexpr uint32_t xrgb8888 = 0x34325258U, xbgr8888 = 0x34324258U;
 constexpr uint64_t implicit_modifier = 0x00ffffffffffffffULL;
+constexpr uint32_t dmabuf_feedback_version = 4;
+struct FormatEntry
+{
+    uint32_t fourcc, padding;
+    uint64_t modifier;
+};
+static_assert(sizeof(FormatEntry) == 16, "linux-dmabuf format table layout");
+constexpr FormatEntry dmabuf_formats[] = {{argb8888, 0, implicit_modifier}, {abgr8888, 0, implicit_modifier},
+                                        {xrgb8888, 0, implicit_modifier}, {xbgr8888, 0, implicit_modifier}};
 struct Parameters
 {
     int fd;
@@ -89,7 +98,7 @@ constexpr Global globals[] = {
     {1, "wl_compositor", 4, Compositor}, {2, "wl_shm", 1, Shm},
     {3, "xdg_wm_base", 1, Shell}, {4, "wl_output", 2, Output}, {5, "wl_seat", 5, Seat},
     {6, "wl_data_device_manager", 1, DataManager},
-    {7, "zwp_linux_dmabuf_v1", 3, DmabufFactory}, {8, "wl_drm", 2, Drm},
+    {7, "zwp_linux_dmabuf_v1", dmabuf_feedback_version, DmabufFactory}, {8, "wl_drm", 2, Drm},
     {9, "zwp_relative_pointer_manager_v1", 1, RelativeManager},
     {10, "zwp_pointer_constraints_v1", 1, ConstraintsManager}
 };
@@ -181,6 +190,8 @@ struct Session
     const char *error;
     RequestInfo request;
     char render_node[128];
+    uint64_t dmabuf_device;
+    int (*create_dmabuf_table)(void *, const void *, size_t);
     bool relative_pointer_enabled;
     PointerLockBackend pointer_lock;
     uint32_t active_lock;
@@ -334,6 +345,26 @@ struct Session
     bool dmabuf_available() const
     {
         return backend.dmabuf && backend.dmabuf->import && backend.dmabuf->snapshot && backend.dmabuf->destroy;
+    }
+    uint32_t global_version(const Global &global) const
+    {
+        return global.kind == DmabufFactory && !create_dmabuf_table ? dmabuf_feedback_version - 1 : global.version;
+    }
+    bool send_dmabuf_feedback(uint32_t id)
+    {
+        int fd = create_dmabuf_table(backend.context, dmabuf_formats, sizeof(dmabuf_formats));
+        if (fd < 0) return reject(1, 2, "GPU format table allocation failed");
+        bool sent = Event(id, 1).word(sizeof(dmabuf_formats)).send_fd(backend, fd);
+        backend.close_fd(backend.context, fd);
+        // All surfaces in this session use the same sampling device and formats.
+        uint16_t formats[sizeof(dmabuf_formats) / sizeof(dmabuf_formats[0])];
+        for (unsigned index = 0; index < sizeof(formats) / sizeof(formats[0]); ++index)
+            formats[index] = uint16_t(index);
+        return sent && Event(id, 2).array(&dmabuf_device, sizeof(dmabuf_device)).send(backend) &&
+               Event(id, 4).array(&dmabuf_device, sizeof(dmabuf_device)).send(backend) &&
+               Event(id, 6).word(0).send(backend) &&
+               Event(id, 5).array(formats, sizeof(formats)).send(backend) &&
+               Event(id, 3).send(backend) && Event(id, 0).send(backend);
     }
     void release_parameters(Parameters *params)
     {
@@ -594,7 +625,8 @@ struct Session
             if (global.kind == Drm && !render_node[0]) continue;
             if (global.kind == RelativeManager && (!relative_pointer_enabled || !seat_available())) continue;
             if (global.kind == ConstraintsManager && (!pointer_lock.lock || !seat_available())) continue;
-            if (!Event(id, 0).word(global.name).string(global.interface).word(global.version).send(backend)) return false;
+            if (!Event(id, 0).word(global.name).string(global.interface).word(global_version(global)).send(backend))
+                return false;
         }
         return true;
     }
@@ -719,17 +751,18 @@ struct Session
                     return reject(id, 0, "relative pointer input is unavailable");
                 if (global.kind == ConstraintsManager && (!pointer_lock.lock || !seat_available()))
                     return reject(id, 0, "native pointer capture is unavailable");
-                if (strcmp(interface, global.interface) || !version || version > global.version) return malformed();
+                if (strcmp(interface, global.interface) || !version || version > global_version(global))
+                    return malformed();
                 if (!add(child, global.kind, version)) return false;
                 if (global.kind == Shm)
                     return Event(child, 0).word(0).send(backend) && Event(child, 0).word(1).send(backend);
-                if (global.kind == DmabufFactory)
+                if (global.kind == DmabufFactory && version < dmabuf_feedback_version)
                 {
-                    const uint32_t formats[] = {argb8888, abgr8888, xrgb8888, xbgr8888};
-                    for (uint32_t format : formats)
+                    for (const auto &entry : dmabuf_formats)
                     {
-                        if (!Event(child, 0).word(format).send(backend)) return false;
-                        if (version >= 3 && !Event(child, 1).word(format).word(0x00ffffff).word(0xffffffff).send(backend))
+                        if (!Event(child, 0).word(entry.fourcc).send(backend)) return false;
+                        if (version >= 3 && !Event(child, 1).word(entry.fourcc)
+                                .word(uint32_t(entry.modifier >> 32)).word(uint32_t(entry.modifier)).send(backend))
                             return false;
                     }
                 }
@@ -844,6 +877,13 @@ struct Session
         {
             if (!opcode && reader.done()) return deleted(id);
             uint32_t child = reader.word();
+            if (opcode == 2 || opcode == 3)
+            {
+                if (object->version < dmabuf_feedback_version) return malformed();
+                if (opcode == 3 && !lookup(reader.word(), SurfaceObject)) return malformed();
+                if (!reader.done()) return malformed();
+                return add(child, DmabufFeedback, object->version) && send_dmabuf_feedback(child);
+            }
             if (opcode != 1 || !reader.done()) return malformed();
             Object *created = add(child, DmabufParams, object->version);
             if (!created) return false;
@@ -853,6 +893,9 @@ struct Session
             created->data = params;
             return true;
         }
+        case DmabufFeedback:
+            if (!opcode && reader.done()) return deleted(id);
+            return malformed();
         case DmabufParams:
         {
             auto *params = static_cast<Parameters *>(object->data);
@@ -1357,6 +1400,15 @@ bool enable_render_node(Session *session, const char *path)
     for (size_t i = sizeof(prefix) - 1; i < length; ++i)
         if (path[i] < '0' || path[i] > '9') return false;
     memcpy(session->render_node, path, length + 1);
+    return true;
+}
+
+bool enable_dmabuf_feedback(Session *session, uint64_t device, int (*create_table)(void *, const void *, size_t))
+{
+    if (!session || session->failed || session->request.object || session->length || session->descriptor_count ||
+        !session->dmabuf_available() || !session->backend.emit_fd || !device || !create_table) return false;
+    session->dmabuf_device = device;
+    session->create_dmabuf_table = create_table;
     return true;
 }
 

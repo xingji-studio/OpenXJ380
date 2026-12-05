@@ -7,6 +7,8 @@
 #include <task/pcb.h>
 #include <task/poll.h>
 #include <syscall/fd_lifetime.h>
+#include <syscall/signal.h>
+#include <user/user.h>
 
 socket_provider_t g_unix_provider;
 
@@ -37,6 +39,14 @@ void init_unix_provider(void)
 static lock_queue *g_unix_namespace = NULL;
 static spin_t      g_unix_ns_lock   = SPIN_INIT;
 
+static socket_peercred unix_current_credentials()
+{
+    const auto *user = task_effective_user();
+    tcb_t task = get_current_task();
+    int32_t pid = task && task->parent_group ? int32_t(task->parent_group->pid) : 0;
+    return {pid, user_uid(user), user_gid(user)};
+}
+
 static void unix_sock_init(struct unix_sock *sk, int type, int protocol)
 {
     sk->state    = UNIX_FREE;
@@ -47,12 +57,32 @@ static void unix_sock_init(struct unix_sock *sk, int type, int protocol)
     sk->in_cap = UNIX_RING_SIZE;
     sk->in_buf = (uint8_t *)malloc(UNIX_RING_SIZE);
     sk->in_head = sk->in_tail = 0;
+    sk->read_sequence = sk->write_sequence = 0;
+    sk->rights_head = sk->rights_tail = NULL;
+    sk->rights_batches = 0;
     sk->dg_queue = NULL;
     sk->lock     = SPIN_INIT;
     sk->refcount = 1;
     sk->closed   = false;
+    sk->open_flags = 0;
+    sk->peer_credentials_valid = false;
+    sk->credentials = {};
+    sk->peer_credentials = {};
     memset(&sk->local_addr, 0, sizeof(sk->local_addr));
     memset(&sk->peer_addr, 0, sizeof(sk->peer_addr));
+}
+
+void unix_rights_retain(UnixRights *rights)
+{
+    if (rights) __atomic_add_fetch(&rights->references, size_t(1), __ATOMIC_RELAXED);
+}
+
+void unix_rights_release(UnixRights *rights)
+{
+    if (!rights || __atomic_sub_fetch(&rights->references, size_t(1), __ATOMIC_ACQ_REL)) return;
+    for (size_t index = 0; index < rights->count; ++index)
+        if (rights->files[index]) fd_retire_handle(rights->files[index]);
+    free(rights);
 }
 
 static void unix_sock_retain(struct unix_sock *sk)
@@ -62,6 +92,11 @@ static void unix_sock_retain(struct unix_sock *sk)
 
 static void unix_sock_free(struct unix_sock *sk)
 {
+    while (UnixRights *batch = sk->rights_head)
+    {
+        sk->rights_head = batch->next;
+        unix_rights_release(batch);
+    }
     if (sk->in_buf) free(sk->in_buf);
     if (sk->conn_queue)
     {
@@ -163,6 +198,7 @@ static size_t ring_write(struct unix_sock *sk, const uint8_t *data, size_t len)
         sk->in_buf[sk->in_head] = data[i];
         sk->in_head = (sk->in_head + 1) % sk->in_cap;
     }
+    sk->write_sequence += n;
     return n;
 }
 
@@ -175,7 +211,122 @@ static size_t ring_read(struct unix_sock *sk, uint8_t *data, size_t len)
         data[i] = sk->in_buf[sk->in_tail];
         sk->in_tail = (sk->in_tail + 1) % sk->in_cap;
     }
+    sk->read_sequence += n;
     return n;
+}
+
+ssize_t unix_send_rights(unix_sock *socket, const void *buffer, size_t bytes, uint64_t flags, UnixRights **rights)
+{
+    if (!bytes) return 0;
+    unix_sock *peer = unix_peer_acquire(socket);
+    if (!peer) return -EPIPE;
+
+    ssize_t result;
+    for (;;)
+    {
+        const uint32_t observed = poll_readiness_snapshot();
+        spin_lock(&peer->lock);
+        bool closed = peer->closed;
+        const uint64_t start = peer->write_sequence;
+        bool controls_full = rights && *rights && peer->rights_batches >= UNIX_RIGHTS_BATCHES_MAX;
+        size_t written = closed || controls_full ? 0 :
+                         ring_write(peer, static_cast<const uint8_t *>(buffer), bytes);
+        if (written && rights && *rights)
+        {
+            UnixRights *batch = *rights;
+            batch->start = start;
+            batch->end = peer->write_sequence;
+            batch->next = NULL;
+            if (peer->rights_tail) peer->rights_tail->next = batch;
+            else peer->rights_head = batch;
+            peer->rights_tail = batch;
+            ++peer->rights_batches;
+            *rights = NULL;
+        }
+        spin_unlock(&peer->lock);
+        if (written)
+        {
+            poll_notify_readiness();
+            result = ssize_t(written);
+            break;
+        }
+        if (closed) { result = -EPIPE; break; }
+        if (flags & O_NONBLOCK) { result = -EAGAIN; break; }
+        if (signals_pending_quick(get_current_task())) { result = -EINTR; break; }
+        poll_wait_readiness(observed, ~0ULL, true);
+    }
+    unix_sock_release(peer);
+    return result;
+}
+
+ssize_t unix_receive_rights(unix_sock *socket, void *buffer, size_t bytes, uint64_t flags, bool peek,
+                            UnixRights **rights)
+{
+    if (rights) *rights = NULL;
+    if (!bytes) return 0;
+    for (;;)
+    {
+        const uint32_t observed = poll_readiness_snapshot();
+        spin_lock(&socket->lock);
+        size_t available = ring_readable(socket);
+        if (available)
+        {
+            size_t count = bytes < available ? bytes : available;
+            UnixRights *batch = socket->rights_head;
+            // A control-bearing write ends recvmsg at the end of its bytes.
+            // The first read crossing its start owns the ancillary references.
+            const uint64_t start = socket->read_sequence;
+            bool controls = batch && batch->start - start < count;
+            if (controls && rights && batch->end - socket->read_sequence < count)
+                count = size_t(batch->end - socket->read_sequence);
+            if (peek)
+            {
+                auto *destination = static_cast<uint8_t *>(buffer);
+                for (size_t index = 0; index < count; ++index)
+                    destination[index] = socket->in_buf[(socket->in_tail + index) % socket->in_cap];
+                if (controls && rights) unix_rights_retain(batch);
+            }
+            else
+            {
+                ring_read(socket, static_cast<uint8_t *>(buffer), count);
+                if (controls)
+                {
+                    // Plain reads may cross several batches. Detach in order
+                    // under the lock and drop the consumed references outside.
+                    UnixRights *last = batch;
+                    while (!rights && last->next && last->next->start - start < count)
+                    {
+                        last = last->next;
+                        --socket->rights_batches;
+                    }
+                    socket->rights_head = last->next;
+                    if (!socket->rights_head) socket->rights_tail = NULL;
+                    --socket->rights_batches;
+                    last->next = NULL;
+                }
+            }
+            spin_unlock(&socket->lock);
+            if (!peek) poll_notify_readiness();
+            if (controls)
+            {
+                if (rights) *rights = batch;
+                else if (!peek)
+                    while (batch)
+                    {
+                        UnixRights *next = batch->next;
+                        unix_rights_release(batch);
+                        batch = next;
+                    }
+            }
+            return ssize_t(count);
+        }
+        bool closed = socket->closed || !socket->peer;
+        spin_unlock(&socket->lock);
+        if (closed) return 0;
+        if (flags & O_NONBLOCK) return -EAGAIN;
+        if (signals_pending_quick(get_current_task())) return -EINTR;
+        poll_wait_readiness(observed, ~0ULL, true);
+    }
 }
 
 int unix_create(int domain, int type, int protocol, void **out_impl)
@@ -237,6 +388,7 @@ int unix_connect(void *impl, const struct sockaddr *addr, socklen_t addrlen)
     const struct sockaddr_un *sunaddr = (const struct sockaddr_un *)addr;
     if (sunaddr->sun_family != AF_UNIX) return -EAFNOSUPPORT;
 
+    const socket_peercred credentials = unix_current_credentials();
     spin_lock(&sk->lock);
     if (sk->state != UNIX_FREE && sk->state != UNIX_BOUND) {
         spin_unlock(&sk->lock);
@@ -280,6 +432,10 @@ int unix_connect(void *impl, const struct sockaddr *addr, socklen_t addrlen)
     server_sk->local_addr = listener->local_addr;
     server_sk->peer_addr  = sk->local_addr;
     server_sk->peer = sk;
+    server_sk->peer_credentials = credentials;
+    server_sk->peer_credentials_valid = true;
+    sk->peer_credentials = listener->credentials;
+    sk->peer_credentials_valid = true;
 
     // Both published peer links own independent endpoint references.
     unix_sock_retain(sk);
@@ -289,6 +445,7 @@ int unix_connect(void *impl, const struct sockaddr *addr, socklen_t addrlen)
     queue_enqueue(listener->conn_queue, server_sk);
     spin_unlock(&listener->lock);
     spin_unlock(&sk->lock);
+    poll_notify_readiness();
     unix_sock_release(listener);
     return 0;
 }
@@ -298,10 +455,12 @@ int unix_listen(void *impl, int backlog)
     struct unix_sock *sk = (struct unix_sock *)impl;
     if (sk == NULL) return -EINVAL;
 
+    const socket_peercred credentials = unix_current_credentials();
     spin_lock(&sk->lock);
     if (sk->type != SOCK_STREAM) { spin_unlock(&sk->lock); return -EOPNOTSUPP; }
     if (sk->state != UNIX_BOUND) { spin_unlock(&sk->lock); return -EINVAL; }
 
+    sk->credentials = credentials;
     sk->state = UNIX_LISTENING;
     if (sk->conn_queue == NULL)
         sk->conn_queue = queue_init();
@@ -315,33 +474,37 @@ int unix_accept(void *impl, void **out_new, struct sockaddr *addr, socklen_t *ad
     struct unix_sock *sk = (struct unix_sock *)impl;
     if (sk == NULL || out_new == NULL) return -EINVAL;
 
-    spin_lock(&sk->lock);
-    if (sk->state != UNIX_LISTENING || sk->conn_queue == NULL) {
-        spin_unlock(&sk->lock);
-        return -EINVAL;
-    }
-
-    while (sk->conn_queue->head == NULL) {
-        spin_unlock(&sk->lock);
-        scheduler_yield();
+    unix_sock *new_sk;
+    for (;;)
+    {
+        const uint32_t observed = poll_readiness_snapshot();
         spin_lock(&sk->lock);
-        if (sk->state != UNIX_LISTENING) { spin_unlock(&sk->lock); return -EINVAL; }
+        if (sk->state != UNIX_LISTENING || sk->closed || !sk->conn_queue)
+        {
+            spin_unlock(&sk->lock);
+            return -EINVAL;
+        }
+        if (sk->conn_queue->head)
+        {
+            new_sk = static_cast<unix_sock *>(sk->conn_queue->head->data);
+            queue_remove_node(sk->conn_queue, sk->conn_queue->head);
+            spin_unlock(&sk->lock);
+            break;
+        }
+        bool nonblocking = (sk->open_flags & O_NONBLOCK) != 0;
+        spin_unlock(&sk->lock);
+        if (nonblocking) return -EAGAIN;
+        if (signals_pending_quick(get_current_task())) return -EINTR;
+        poll_wait_readiness(observed, ~0ULL, true);
     }
 
-    struct unix_sock *new_sk = (struct unix_sock *)sk->conn_queue->head->data;
-    queue_remove_node(sk->conn_queue, sk->conn_queue->head);
-
-    struct unix_sock *client = new_sk->peer;
-
-    if (addr != NULL && addrlen != NULL) {
-        socklen_t copy_len = client != NULL ? sizeof(client->local_addr) : 0;
-        if (*addrlen < copy_len) copy_len = *addrlen;
-        if (client != NULL) memcpy(addr, &client->local_addr, copy_len);
-        *addrlen = client != NULL ? sizeof(client->local_addr) : 0;
+    if (addr && addrlen)
+    {
+        socklen_t copy = *addrlen < sizeof(new_sk->peer_addr) ? *addrlen : sizeof(new_sk->peer_addr);
+        memcpy(addr, &new_sk->peer_addr, copy);
+        *addrlen = sizeof(new_sk->peer_addr);
     }
-
     *out_new = new_sk;
-    spin_unlock(&sk->lock);
     return 0;
 }
 
@@ -373,6 +536,18 @@ int unix_getsockopt(void *impl, int level, int optname, void *optval, socklen_t 
 
     if (level == SOL_SOCKET) {
         switch (optname) {
+        case SO_PEERCRED:
+        {
+            spin_lock(&sk->lock);
+            socket_peercred credentials = sk->peer_credentials;
+            bool connected = sk->peer_credentials_valid;
+            spin_unlock(&sk->lock);
+            if (!connected) return -ENOTCONN;
+            size_t length = *optlen < sizeof(credentials) ? *optlen : sizeof(credentials);
+            memcpy(optval, &credentials, length);
+            *optlen = sizeof(credentials);
+            return 0;
+        }
         case SO_TYPE: {
             int val = sk->type;
             size_t copy_len = *optlen < (socklen_t)sizeof(val) ? (size_t)*optlen : sizeof(val);
@@ -401,6 +576,7 @@ int unix_shutdown(void *impl, int how)
     spin_lock(&sk->lock);
     sk->closed = true;
     spin_unlock(&sk->lock);
+    poll_notify_readiness();
     return 0;
 }
 
@@ -428,20 +604,7 @@ ssize_t unix_read(void *impl, void *buf, size_t size, uint64_t flags)
         return (ssize_t)n;
     }
 
-    spin_lock(&sk->lock);
-    while (ring_readable(sk) == 0) {
-        if (sk->closed || sk->peer == NULL) {
-            spin_unlock(&sk->lock);
-            return 0;
-        }
-        if (flags & O_NONBLOCK) { spin_unlock(&sk->lock); return -EAGAIN; }
-        spin_unlock(&sk->lock);
-        scheduler_yield();
-        spin_lock(&sk->lock);
-    }
-    size_t n = ring_read(sk, (uint8_t *)buf, size);
-    spin_unlock(&sk->lock);
-    return (ssize_t)n;
+    return unix_receive_rights(sk, buf, size, flags, false, NULL);
 }
 
 ssize_t unix_write(void *impl, const void *buf, size_t size, uint64_t flags)
@@ -471,30 +634,15 @@ ssize_t unix_write(void *impl, const void *buf, size_t size, uint64_t flags)
         return (ssize_t)size;
     }
 
-    struct unix_sock *peer = unix_peer_acquire(sk);
-    if (peer == NULL) return -EPIPE;
-
-    const uint8_t *src = (const uint8_t *)buf;
-    spin_lock(&peer->lock);
-    size_t total = 0;
-    while (total < size)
+    const auto *bytes = static_cast<const uint8_t *>(buf);
+    size_t written = 0;
+    while (written < size)
     {
-        if (peer->closed) break;
-        size_t n = ring_write(peer, src + total, size - total);
-        if (n == 0)
-        {
-            if (flags & O_NONBLOCK) break;
-            spin_unlock(&peer->lock);
-            scheduler_yield();
-            spin_lock(&peer->lock);
-            continue;
-        }
-        total += n;
+        ssize_t result = unix_send_rights(sk, bytes + written, size - written, flags, NULL);
+        if (result <= 0) return written ? ssize_t(written) : result;
+        written += size_t(result);
     }
-    bool closed = peer->closed;
-    spin_unlock(&peer->lock);
-    unix_sock_release(peer);
-    return total ? (ssize_t)total : !size ? 0 : closed ? -EPIPE : -EAGAIN;
+    return ssize_t(written);
 }
 
 ssize_t unix_sendto(void *impl, const void *buf, size_t size, uint64_t flags,
@@ -638,13 +786,20 @@ int unix_close(void *impl)
         unix_sock_release(peer);
     }
     if (bound) unix_ns_unregister(sk);
+    poll_notify_readiness();
     unix_sock_release(sk); // The provider's original open-endpoint reference.
     return 0;
 }
 
 int unix_set_flags(void *impl, uint64_t flags)
 {
-    (void)impl; (void)flags;
+    auto *sk = static_cast<unix_sock *>(impl);
+    if (!sk) return -EINVAL;
+    spin_lock(&sk->lock);
+    bool changed = ((sk->open_flags ^ flags) & O_NONBLOCK) != 0;
+    sk->open_flags = flags;
+    spin_unlock(&sk->lock);
+    if (changed) poll_notify_readiness();
     return 0;
 }
 
@@ -671,6 +826,8 @@ int unix_socketpair(int type, int protocol, int sv[2])
     sk2->state = UNIX_CONNECTED;
     sk1->local_addr.sun_family = AF_UNIX;
     sk2->local_addr.sun_family = AF_UNIX;
+    sk1->peer_credentials = sk2->peer_credentials = unix_current_credentials();
+    sk1->peer_credentials_valid = sk2->peer_credentials_valid = true;
     sk1->peer = sk2;
     sk2->peer = sk1;
     unix_sock_retain(sk2);

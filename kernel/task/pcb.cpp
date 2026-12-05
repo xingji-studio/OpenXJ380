@@ -40,6 +40,7 @@
 #include <task/ipc.h>
 #include <task/process_preparation.h>
 #include <task/termination.h>
+#include <task/exit_status.h>
 #include <smp/smp.h>
 
 // Product audio resources are revoked at successful image publication.
@@ -335,7 +336,7 @@ void kill_proc(pcb_t pcb, int exit_code, bool is_zombie)
         // Exit may run with interrupts or scheduling disabled. The reaper
         // drains descriptors only after every exiting thread leaves all CPUs.
         __atomic_store_n(&pcb->status, ZOMBIE, __ATOMIC_RELEASE);
-        if (!notify_parent_exit(pcb, exit_code))
+        if (!notify_parent_exit(pcb, pcb->linux_abi ? process_native_exit_code(exit_code) : exit_code))
         {
             write_serial_fmt("task: cannot notify parent of process %s exit.\n", pcb->name);
         }

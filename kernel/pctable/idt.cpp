@@ -1,6 +1,7 @@
 #include <apic/irq.h>
 #include <cpu/longm.h>
 #include <mm/memory.h>
+#include <mm/tlb.h>
 #include <pctable/gdt.h>
 #include <pctable/idt.h>
 #include <proto.hpp>
@@ -9,6 +10,7 @@ IDT_GATE_TYPE idt_gate[IDT_SIZE] __attribute__((__aligned__(PAGE_SIZE)));
 IDTR_TYPE     idt_ptr;
 
 extern void save_registers();
+extern "C" void tlb_shootdown_interrupt();
 extern "C" void scheduler_reschedule_interrupt();
 
 void init_idt_desc(uint8_t number, uint8_t gate_type, int_func function, uint8_t privilege, void *data);
@@ -55,6 +57,7 @@ void init_idt()
     init_idt_desc(32, X86_64_INTR_GATE, save_registers, RING0, NULL); // timer
     init_idt_desc(33, X86_64_INTR_GATE, keyboard_handler, RING0, NULL);
     init_idt_desc(34, X86_64_INTR_GATE, mouse_handler, RING0, NULL);
+    init_idt_desc(TLB_SHOOTDOWN_VECTOR, X86_64_INTR_GATE, tlb_shootdown_interrupt, RING0, NULL);
     init_idt_desc(SCHEDULER_RESCHEDULE_VECTOR, X86_64_INTR_GATE, scheduler_reschedule_interrupt, RING0, NULL);
 
     __asm__ volatile("lidt %0" : : "m"(idt_ptr));

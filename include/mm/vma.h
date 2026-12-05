@@ -7,6 +7,8 @@
 #define VMA_SHARED 0x8
 #define VMA_ANON   0x10
 #define VMA_SHM    0x20
+#define VMA_RENDER 0x40
+#define VMA_MEMFILE 0x80
 
 #include "krlibc.h"
 
