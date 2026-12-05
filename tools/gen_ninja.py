@@ -358,10 +358,12 @@ def root_objects(
         objs.append(obj)
     for src in cpp_files:
         obj = Path("out") / src.relative_to(ROOT).with_suffix(".o")
-        auth_flags = {"cpp_flags": "$CPP_FLAGS -I./include/auth_compat -I./third_party/mbedtls-src/include -DMBEDTLS_CONFIG_FILE='\"user/auth_mbedtls_config.h\"'"} if src.name == "auth_crypto.cpp" else None
+        cpp_flags = {"cpp_flags": "$CPP_FLAGS -I./include/auth_compat -I./third_party/mbedtls-src/include -DMBEDTLS_CONFIG_FILE='\"user/auth_mbedtls_config.h\"'"} if src.name == "auth_crypto.cpp" else None
         if src.parent.as_posix().endswith("/driver/acpi"):
-            auth_flags = {"cpp_flags": "$CPP_FLAGS $UACPI_FLAGS"}
-        n.build(obj, "root_cxx", src, implicit=[settings, config], variables=auth_flags)
+            cpp_flags = {"cpp_flags": "$CPP_FLAGS $UACPI_FLAGS"}
+        if src == ROOT / "kernel/gpu_platform.cpp":
+            cpp_flags = {"cpp_flags": "$CPP_FLAGS -I./kmod/gpu/include"}
+        n.build(obj, "root_cxx", src, implicit=[settings, config], variables=cpp_flags)
         objs.append(obj)
     return objs
 
@@ -471,6 +473,7 @@ def main() -> None:
     # Environment knobs keep the same defaults as the historical build.
     builtin_xhci = os.environ.get("BUILTIN_XHCI", "1") == "1"
     cpp_extra = " -DXHCI_BUILTIN" if builtin_xhci else ""
+    enable_gpu = os.environ.get("GPU_MODULE", "1") == "1"
     host_gcc = os.environ.get("HOST_GCC", "gcc")
     host_gcc_triple = cmd_output([host_gcc, "-dumpmachine"])
     rust_target = os.environ.get("RUST_TARGET", "x86_64-unknown-none")
@@ -514,7 +517,10 @@ def main() -> None:
         asm_files.extend(find_files(base, (".S",)))
         c_files.extend(find_files(base, (".c",)))
         cpp_files.extend(find_files(base, (".cpp",)))
-    cpp_files = [p for p in cpp_files if p != ROOT / "kernel/stress.cpp"]
+    excluded_cpp = {ROOT / "kernel/stress.cpp"}
+    if not enable_gpu:
+        excluded_cpp.add(ROOT / "kernel/gpu_platform.cpp")
+    cpp_files = [path for path in cpp_files if path not in excluded_cpp]
     if builtin_xhci:
         cpp_files.extend(ROOT / "kmod/xhci" / name for name in kernel_modules.XHCI_SOURCES)
     xapi_sources = [
@@ -523,6 +529,7 @@ def main() -> None:
         ROOT / "user/xapi/installer_native.cpp",
     ]
     n.var("BUILTIN_XHCI", "1" if builtin_xhci else "0")
+    n.var("gpu_module", "1" if enable_gpu else "0")
     n.var("ROOT_SOURCE_DIRS", " ".join(root_source_roots))
     n.var_list("NASM_FILES", nasm_files)
     n.var_list("ASM_FILES", asm_files)
@@ -617,7 +624,7 @@ def main() -> None:
         log_desc("STAGE", "third-party compliance"),
         restat=True,
     )
-    n.rule("python_cmd", "python3 tools/ninja_build.py $cmd", "$desc")
+    n.rule("python_cmd", "GPU_MODULE=$gpu_module python3 tools/ninja_build.py $cmd", "$desc")
     n.rule("shell_cmd", "$cmd", "$desc")
 
     n.comment("MANIFEST - regenerate build.ninja before every normal Ninja execution")
@@ -629,6 +636,9 @@ def main() -> None:
         "THIRD_PARTY_NOTICES.md",
         *[str(path) for path in sorted(Path("licenses").rglob("*")) if path.is_file()],
     ]
+    if enable_gpu:
+        manifest_inputs.append(kernel_modules.GPU_MANIFEST)
+        manifest_inputs.extend(kernel_modules.GPU_SOURCE_ROOT / name for name in kernel_modules.GPU_LICENSE_FILES)
     # The manifest self-edge only tracks the generator itself.  The forced
     # preflight below checks hand-maintained graph-affecting inputs before every
     # normal build, without making source edits permanently dirty build.ninja.
@@ -701,7 +711,7 @@ def main() -> None:
     epf_rtld_module = importlib.util.module_from_spec(epf_rtld_spec)
     epf_rtld_spec.loader.exec_module(epf_rtld_module)
     epf_rtld_targets = epf_rtld_module.emit(n, ".")
-    kmod_targets = kernel_modules.emit(n)
+    kmod_targets = kernel_modules.emit(n, root=ROOT, enable_gpu=enable_gpu)
 
     n.comment("EPF - explicit native companion outputs; normal all/image targets retain their ELF paths")
     epf_converter = Path("tools/elf_to_epf.py")
