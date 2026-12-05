@@ -93,6 +93,7 @@ int ext4fs_finish_all();
 // destruction. Clears abandoned mutex owners without resuming their WS state.
 void ext4fs_quiescent_exit();
 bool ext4fs_owns_node(vfs_node_t node);
+int ext4fs_prepare_mapping_unmount(vfs_node_t root);
 int ext4fs_stat(vfs_node_t node, struct stat *result);
 int ext4fs_statfs(vfs_node_t node, struct statfs *result);
 int ext4fs_sync(vfs_node_t node);

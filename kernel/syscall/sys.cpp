@@ -3,14 +3,18 @@
 #include <input_method.h>
 #include <syscall/syscall.h>
 #include <syscall/fd_lifetime.h>
+#include <syscall/unix_message.h>
 #include <proto.hpp>
 #include <fs/vfs/vfs.h>
+#include <fs/vfs/memfile.h>
 #include <fs/fatfs/fatfs.h>
 #include <fs/ext4/ext4.h>
 #include <fs/iso9660/iso9660.h>
+#include <graphics/render_file.h>
 #include <ioctl.h>
 #include <cpu/fsgsbase.h>
 #include <task/poll.h>
+#include <task/exit_status.h>
 #include <task/eventfd.h>
 #include <mm/lazyalloc.h>
 #include <mm/frame.h>
@@ -689,7 +693,8 @@ static uint64_t wait4_reap_child(pcb_t parent, pcb_t child, int *status)
     uint64_t child_pid = child->pid;
     if (status != NULL)
     {
-        int wait_status = (child->exit_code & 0xff) << 8;
+        int wait_status = child->linux_abi ? process_linux_wait_status(child->exit_code) :
+                                             (child->exit_code & 0xff) << 8;
         if (!copy_to_user_pagedir(parent->pagedir, status, &wait_status, sizeof(wait_status)))
         {
             spin_lock(&parent->child_pcb->lock);
@@ -734,7 +739,7 @@ sys_(exit, int exit_code)
     }
     else
     {
-        kill_proc(exit_process, exit_code, true);
+        kill_proc(exit_process, exit_process->linux_abi ? (exit_code & 0xff) : exit_code, true);
     }
     open_interrupt;
     scheduler_yield();
@@ -800,6 +805,18 @@ next:
         return SYSCALL_FAULT_(error);
     }
     vfs_update(node);
+    if (gfx_render_is_endpoint(node))
+    {
+        vfs_node_t opened = NULL;
+        int error = gfx_render_open_file(node, flags, &opened);
+        vfs_close(node);
+        if (error)
+        {
+            free(normalized_path);
+            return SYSCALL_FAULT_(-error);
+        }
+        node = opened;
+    }
     if (!(node->type & (file_dir | file_symlink)) && node->handle == NULL)
     {
         vfs_close(node);
@@ -983,6 +1000,15 @@ static bool socket_address_length_valid(const struct sockaddr *address, socklen_
 {
     // sockaddr_nl is 12 bytes, shorter than the generic Internet sockaddr.
     // Inspect the family only after the address has been copied from userspace.
+    if (address->sa_family == AF_UNIX)
+    {
+        if (length < sizeof(sa_family_t) || length > sizeof(struct sockaddr_un)) return false;
+        // The pathname namespace consumes C strings. Short values have a
+        // zeroed tail in storage, and a full pathname must contain its NUL.
+        const auto *unix_address = reinterpret_cast<const sockaddr_un *>(address);
+        return length < sizeof(sockaddr_un) || !unix_address->sun_path[0] ||
+               memchr(unix_address->sun_path, '\0', sizeof(unix_address->sun_path));
+    }
     size_t minimum = address->sa_family == AF_NETLINK ? sizeof(struct sockaddr_nl) : sizeof(struct sockaddr);
     return length >= minimum && length <= sizeof(struct sockaddr_in6);
 }
@@ -990,13 +1016,13 @@ static bool socket_address_length_valid(const struct sockaddr *address, socklen_
 sys_(sendto, int fd, const void *buffer, size_t size, uint64_t flags, const struct sockaddr *addr, socklen_t addrlen)
 {
     if (fd < 0 || (buffer == NULL && size > 0)) return SYSCALL_FAULT_(EINVAL);
-    if (addr != NULL && (addrlen < sizeof(struct sockaddr_nl) || addrlen > sizeof(struct sockaddr_in6)))
+    if (addr != NULL && (addrlen < sizeof(sa_family_t) || addrlen > sizeof(struct sockaddr_storage)))
         return SYSCALL_FAULT_(EINVAL);
 
     page_directory_t *pagedir = current_user_pagedir();
     if (pagedir == NULL) return SYSCALL_FAULT_(EFAULT);
 
-    struct sockaddr_in6 kaddr;
+    struct sockaddr_storage kaddr;
     const struct sockaddr *kaddr_ptr = NULL;
     if (addr != NULL)
     {
@@ -1044,7 +1070,7 @@ sys_(recvfrom, int fd, void *buffer, size_t size, uint64_t flags, struct sockadd
     page_directory_t *pagedir = current_user_pagedir();
     if (pagedir == NULL) return SYSCALL_FAULT_(EFAULT);
 
-    struct sockaddr_in6 kaddr;
+    struct sockaddr_storage kaddr;
     socklen_t kaddrlen = sizeof(kaddr);
     socklen_t user_addr_capacity = 0;
     if (addrlen != NULL && !copy_from_user_pagedir(pagedir, &kaddrlen, addrlen, sizeof(kaddrlen)))
@@ -1077,7 +1103,7 @@ sys_(recvfrom, int fd, void *buffer, size_t size, uint64_t flags, struct sockadd
 
     if (addr != NULL)
     {
-        socklen_t copy_len = MIN(user_addr_capacity, kaddrlen);
+        socklen_t copy_len = MIN(user_addr_capacity, MIN(kaddrlen, sizeof(kaddr)));
         if (copy_len > 0 && !copy_to_user_pagedir(pagedir, addr, &kaddr, copy_len)) return SYSCALL_FAULT_(EFAULT);
     }
     if (addrlen != NULL && !copy_to_user_pagedir(pagedir, addrlen, &kaddrlen, sizeof(kaddrlen)))
@@ -1094,13 +1120,20 @@ sys_(sendmsg, int fd, const struct msghdr *msg, uint64_t flags)
 
     struct msghdr kmsg;
     if (!copy_from_user_pagedir(pagedir, &kmsg, msg, sizeof(kmsg))) return SYSCALL_FAULT_(EFAULT);
+    FdOperation socket_pin;
+    int socket_error = socket_pin.acquire(fd);
+    if (socket_error) return SYSCALL_FAULT_(-socket_error);
+    auto *file = socket_pin.get();
+    auto *socket = socket_unix_endpoint(file);
+    if (socket && socket->type == SOCK_STREAM)
+        return uint64_t(unix_message_send_user(socket, file, kmsg, flags));
     if (kmsg.msg_iovlen > USER_IOV_MAX) return SYSCALL_FAULT_(EINVAL);
     if (kmsg.msg_iovlen > 0 && kmsg.msg_iov == NULL) return SYSCALL_FAULT_(EINVAL);
     if (kmsg.msg_name != NULL &&
-        (kmsg.msg_namelen < sizeof(struct sockaddr_nl) || kmsg.msg_namelen > sizeof(struct sockaddr_in6)))
+        (kmsg.msg_namelen < sizeof(sa_family_t) || kmsg.msg_namelen > sizeof(struct sockaddr_storage)))
         return SYSCALL_FAULT_(EINVAL);
 
-    struct sockaddr_in6 kaddr;
+    struct sockaddr_storage kaddr;
     const struct sockaddr *kaddr_ptr = NULL;
     if (kmsg.msg_name != NULL)
     {
@@ -1212,6 +1245,13 @@ sys_(recvmsg, int fd, struct msghdr *msg, uint64_t flags)
 
     struct msghdr kmsg;
     if (!copy_from_user_pagedir(pagedir, &kmsg, msg, sizeof(kmsg))) return SYSCALL_FAULT_(EFAULT);
+    FdOperation socket_pin;
+    int socket_error = socket_pin.acquire(fd);
+    if (socket_error) return SYSCALL_FAULT_(-socket_error);
+    auto *file = socket_pin.get();
+    auto *socket = socket_unix_endpoint(file);
+    if (socket && socket->type == SOCK_STREAM)
+        return uint64_t(unix_message_receive_user(socket, file, kmsg, msg, flags));
     if (kmsg.msg_iovlen > USER_IOV_MAX) return SYSCALL_FAULT_(EINVAL);
     if (kmsg.msg_iovlen > 0 && kmsg.msg_iov == NULL) return SYSCALL_FAULT_(EINVAL);
 
@@ -1229,7 +1269,7 @@ sys_(recvmsg, int fd, struct msghdr *msg, uint64_t flags)
         }
     }
 
-    struct sockaddr_in6 kaddr;
+    struct sockaddr_storage kaddr;
     socklen_t kaddrlen = sizeof(kaddr);
     socklen_t user_addr_capacity = kmsg.msg_namelen;
     memset(&kaddr, 0, sizeof(kaddr));
@@ -1287,7 +1327,7 @@ recv_out:
 
     if (kmsg.msg_name != NULL && got_packet)
     {
-        socklen_t copy_len = MIN(user_addr_capacity, kaddrlen);
+        socklen_t copy_len = MIN(user_addr_capacity, MIN(kaddrlen, sizeof(kaddr)));
         if (copy_len > 0 && !copy_to_user_pagedir(pagedir, kmsg.msg_name, &kaddr, copy_len))
             return SYSCALL_FAULT_(EFAULT);
         kmsg.msg_namelen = kaddrlen;
@@ -1345,6 +1385,20 @@ sys_(getsockopt, int fd, int level, int optname, void *optval, socklen_t *optlen
     socklen_t koptlen = 0;
     if (!copy_from_user_pagedir(pagedir, &koptlen, optlen, sizeof(koptlen))) return SYSCALL_FAULT_(EFAULT);
 
+    if (level == SOL_SOCKET && optname == SO_PEERCRED)
+    {
+        auto *socket = socket_unix_endpoint(handle);
+        if (!socket) return SYSCALL_FAULT_(ENOPROTOOPT);
+        socket_peercred credentials{};
+        socklen_t capacity = koptlen;
+        koptlen = MIN(koptlen, sizeof(credentials));
+        int result = unix_getsockopt(socket, level, optname, &credentials, &koptlen);
+        if (result < 0) return SYSCALL_FAULT_(-result);
+        if (!copy_to_user_pagedir(pagedir, optval, &credentials, MIN(capacity, sizeof(credentials))) ||
+            !copy_to_user_pagedir(pagedir, optlen, &koptlen, sizeof(koptlen))) return SYSCALL_FAULT_(EFAULT);
+        return 0;
+    }
+
     int value = 0;
     if (koptlen < sizeof(value)) return SYSCALL_FAULT_(EINVAL);
     int sock_ret = socket_getsockopt(fd, level, optname, &value, &koptlen);
@@ -1364,7 +1418,7 @@ static uint64_t socket_name_to_user(int fd, struct sockaddr *addr, socklen_t *ad
     if (!copy_from_user_pagedir(pagedir, &user_addr_capacity, addrlen, sizeof(user_addr_capacity)))
         return SYSCALL_FAULT_(EFAULT);
 
-    struct sockaddr_in6 kaddr;
+    struct sockaddr_storage kaddr;
     memset(&kaddr, 0, sizeof(kaddr));
     socklen_t kaddrlen = MIN(user_addr_capacity, (socklen_t)sizeof(kaddr));
 
@@ -1374,7 +1428,7 @@ static uint64_t socket_name_to_user(int fd, struct sockaddr *addr, socklen_t *ad
 
     if (addr != NULL)
     {
-        socklen_t copy_len = MIN(user_addr_capacity, kaddrlen);
+        socklen_t copy_len = MIN(user_addr_capacity, MIN(kaddrlen, sizeof(kaddr)));
         if (copy_len > 0 && !copy_to_user_pagedir(pagedir, addr, &kaddr, copy_len)) return SYSCALL_FAULT_(EFAULT);
     }
     if (!copy_to_user_pagedir(pagedir, addrlen, &kaddrlen, sizeof(kaddrlen))) return SYSCALL_FAULT_(EFAULT);
@@ -1549,10 +1603,11 @@ sys_(socketpair, int domain, int type, int protocol, int *sv)
 sys_(connect, int fd, const struct sockaddr *addr, socklen_t addrlen)
 {
     if (addr == NULL) return SYSCALL_FAULT_(EINVAL);
-    if (addrlen < sizeof(struct sockaddr) || addrlen > sizeof(struct sockaddr_in6)) return SYSCALL_FAULT_(EINVAL);
-    struct sockaddr_in6 kaddr;
+    if (addrlen < sizeof(sa_family_t) || addrlen > sizeof(struct sockaddr_storage)) return SYSCALL_FAULT_(EINVAL);
+    struct sockaddr_storage kaddr;
     memset(&kaddr, 0, sizeof(kaddr));
     if (!copy_from_user_pagedir(current_user_pagedir(), &kaddr, addr, addrlen)) return SYSCALL_FAULT_(EFAULT);
+    if (!socket_address_length_valid((const struct sockaddr *)&kaddr, addrlen)) return SYSCALL_FAULT_(EINVAL);
     int ret = socket_connect(fd, (const struct sockaddr *)&kaddr, addrlen);
     if (ret < 0) return SYSCALL_FAULT_(-ret);
     return ret;
@@ -1560,17 +1615,18 @@ sys_(connect, int fd, const struct sockaddr *addr, socklen_t addrlen)
 
 sys_(accept, int fd, struct sockaddr *addr, socklen_t *addrlen)
 {
-    socklen_t kaddrlen = sizeof(struct sockaddr_in6);
+    socklen_t kaddrlen = sizeof(struct sockaddr_storage);
     if (addrlen != NULL && !copy_from_user_pagedir(current_user_pagedir(), &kaddrlen, addrlen, sizeof(kaddrlen)))
         return SYSCALL_FAULT_(EFAULT);
     if (addr != NULL && addrlen == NULL) return SYSCALL_FAULT_(EINVAL);
-    if (kaddrlen > sizeof(struct sockaddr_in6)) kaddrlen = sizeof(struct sockaddr_in6);
+    if (kaddrlen > sizeof(struct sockaddr_storage)) kaddrlen = sizeof(struct sockaddr_storage);
 
-    struct sockaddr_in6 kaddr;
+    struct sockaddr_storage kaddr;
     memset(&kaddr, 0, sizeof(kaddr));
+    const socklen_t capacity = kaddrlen;
     int ret = socket_accept(fd, addr ? (struct sockaddr *)&kaddr : NULL, addr ? &kaddrlen : NULL);
     if (ret < 0) return SYSCALL_FAULT_(-ret);
-    if (addr != NULL && !copy_to_user_pagedir(current_user_pagedir(), addr, &kaddr, kaddrlen))
+    if (addr != NULL && !copy_to_user_pagedir(current_user_pagedir(), addr, &kaddr, MIN(capacity, kaddrlen)))
         return SYSCALL_FAULT_(EFAULT);
     if (addrlen != NULL && !copy_to_user_pagedir(current_user_pagedir(), addrlen, &kaddrlen, sizeof(kaddrlen)))
         return SYSCALL_FAULT_(EFAULT);
@@ -1580,13 +1636,13 @@ sys_(accept, int fd, struct sockaddr *addr, socklen_t *addrlen)
 sys_(accept4, int fd, struct sockaddr *addr, socklen_t *addrlen, int flags)
 {
     if (flags & ~(SOCK_NONBLOCK | SOCK_CLOEXEC)) return SYSCALL_FAULT_(EINVAL);
-    socklen_t length = sizeof(struct sockaddr_in6);
+    socklen_t length = sizeof(struct sockaddr_storage);
     if (addr && !addrlen) return SYSCALL_FAULT_(EFAULT);
     if (addrlen && !copy_from_user_pagedir(current_user_pagedir(), &length, addrlen, sizeof(length)))
         return SYSCALL_FAULT_(EFAULT);
-    if (length > sizeof(struct sockaddr_in6)) length = sizeof(struct sockaddr_in6);
+    if (length > sizeof(struct sockaddr_storage)) length = sizeof(struct sockaddr_storage);
     size_t capacity = length;
-    struct sockaddr_in6 address = {};
+    struct sockaddr_storage address = {};
     int result = socket_accept4(fd, addr ? (struct sockaddr *)&address : NULL, addr ? &length : NULL, flags);
     if (result < 0) return SYSCALL_FAULT_(-result);
     if (addr)
@@ -1820,6 +1876,7 @@ sys_(ioctl, int fd, int options, void *arg2)
     fd_file_handle *handle = descriptor_pin.get();
     if (handle == NULL) return SYSCALL_FAULT_(EBADF);
 
+    if (gfx_render_is_file(handle->node)) return gfx_render_ioctl(handle->node, uint32_t(options), arg2);
     size_t arg_size = ioctl_arg_size(options);
     void *karg = arg2;
     if (arg_size > 0)
@@ -2283,12 +2340,20 @@ sys_(mmap, uint64_t addr, size_t length, uint64_t prot, uint64_t flags, int fd,
 
     FdOperation mapping_descriptor;
     fd_file_handle *file_handle = NULL;
+    bool readonly_shared_file = false;
     if (!(flags & MAP_ANONYMOUS)) {
         int descriptor_error = mapping_descriptor.acquire(fd);
         if (descriptor_error) return SYSCALL_FAULT_(-descriptor_error);
         file_handle = mapping_descriptor.get();
         if (file_handle == NULL || file_handle->node == NULL) return SYSCALL_FAULT_(EBADF);
         if (file_handle->node->type == file_dir) return SYSCALL_FAULT_(EACCES);
+        readonly_shared_file = (flags & 3U) == MAP_SHARED && ext4fs_owns_node(file_handle->node);
+        if (readonly_shared_file)
+        {
+            if (file_handle->flags & O_PATH) return SYSCALL_FAULT_(EBADF);
+            if ((file_handle->flags & O_ACCMODE) == O_WRONLY) return SYSCALL_FAULT_(EACCES);
+            if (prot & PROT_WRITE) return SYSCALL_FAULT_(EOPNOTSUPP);
+        }
     }
 
     mm_op_lock_acquire();
@@ -2323,6 +2388,9 @@ sys_(mmap, uint64_t addr, size_t length, uint64_t prot, uint64_t flags, int fd,
     if (prot & PROT_WRITE) vma->vm_flags |= VMA_WRITE;
     if (prot & PROT_EXEC) vma->vm_flags |= VMA_EXEC;
     if (flags & MAP_SHARED) vma->vm_flags |= VMA_SHARED;
+    if (readonly_shared_file) vma->vm_flags |= VMA_FILE_SHARED_READONLY;
+    if (file_handle && gfx_render_is_file(file_handle->node)) vma->vm_flags |= VMA_RENDER;
+    if (file_handle && memfile_is_node(file_handle->node)) vma->vm_flags |= VMA_MEMFILE;
 
     if (flags & MAP_ANONYMOUS) {
         vma->vm_type   = VMA_TYPE_ANON;
@@ -2417,6 +2485,12 @@ sys_(mprotect, uint64_t addr, size_t length, uint64_t prot)
             mm_op_lock_release();
             return SYSCALL_FAULT_(ENOMEM);
         }
+        if (((vma->vm_flags & VMA_RENDER) && (prot & PROT_EXEC)) ||
+            ((vma->vm_flags & VMA_FILE_SHARED_READONLY) && (prot & PROT_WRITE)))
+        {
+            mm_op_lock_release();
+            return SYSCALL_FAULT_(EACCES);
+        }
         cursor = vma->vm_end < end ? vma->vm_end : end;
     }
 
@@ -2442,7 +2516,8 @@ sys_(mprotect, uint64_t addr, size_t length, uint64_t prot)
     }
 
     for (uint64_t page = start; page < end; page += PAGE_SIZE) {
-        if (translate_address(process->pagedir, page) != 0)
+        uint64_t old_flags = 0;
+        if (page_table_get_flags(process->pagedir, page, &old_flags))
             page_table_update_flags(process->pagedir, page, pte_flags);
     }
     update_lazy_pte_flags(process, start, end, pte_flags);
@@ -2493,8 +2568,13 @@ sys_(mremap, uint64_t old_addr, uint64_t old_size, uint64_t new_size, uint64_t f
 
     vma_manager_t *mgr = &get_current_task()->parent_group->vma_manager;
 
+    MmOperationScope mapping_guard;
     vma_t *vma = vma_find(mgr, (unsigned long)old_addr);
     if (!vma || vma->vm_start != (unsigned long)old_addr) { return SYSCALL_FAULT_(EINVAL); }
+    // File and device-backed shared pages must retain their backing identity.
+    if ((vma->vm_flags & (VMA_RENDER | VMA_MEMFILE | VMA_FILE_SHARED_READONLY)) &&
+        (new_size > vma->vm_end - vma->vm_start || (flags & MREMAP_FIXED)))
+        return SYSCALL_FAULT_(EINVAL);
 
     // 如果新大小更小，直接截断
     if (new_size <= vma->vm_end - vma->vm_start) {
@@ -2729,24 +2809,28 @@ sys_(exit_group, int exit_code)
     pcb_t exit_process = get_current_task()->parent_group;
     write_serial_fmt("task: Process %s exit with code %d.\n", exit_process->name, exit_code);
     close_interrupt;//applets 已经走到这个
-    kill_proc(exit_process, exit_code,
+    kill_proc(exit_process, exit_process->linux_abi ? (exit_code & 0xff) : exit_code,
               true); // 子进程调用，is_zombie = true，不能在child_pcb中删除当前进程
     open_interrupt;
     scheduler_yield();
     cpu_hlt;
 }
 
-static uint64_t poll_kernel_fds(struct pollfd *fds_user, size_t nfds, size_t timeout)
+static uint64_t poll_kernel_fds(struct pollfd *fds_user, size_t nfds, size_t timeout, bool nanoseconds = false)
 {
     int      ready      = 0;
-    uint64_t start_time = nanoTime();
-    uint64_t timeout_ns = timeout == (size_t)-1 ? (uint64_t)-1 : timeout * 1000000ULL;
+    uint64_t start_time = bootNanoTime();
+    uint64_t timeout_ns = timeout == size_t(-1) ? ~0ULL : nanoseconds ? timeout :
+        timeout > (~0ULL - 1) / 1000000ULL ? ~0ULL - 1 : timeout * 1000000ULL;
+    uint64_t deadline   = timeout_ns > ~0ULL - start_time ? ~0ULL : start_time + timeout_ns;
     bool     sigexit    = false;
 
     extern vfs_callback_t fs_callbacks[256];
 
     while (true)
     {
+        const uint32_t observed = poll_readiness_snapshot();
+        bool notifying = true;
         ready = 0;
         for (size_t i = 0; i < nfds; i++)
         {
@@ -2762,7 +2846,8 @@ static uint64_t poll_kernel_fds(struct pollfd *fds_user, size_t nfds, size_t tim
                 ready++;
                 continue;
             }
-            vfs_node_t      node   = handle->node;
+            vfs_node_t node = handle->node;
+            if (!gfx_render_is_file(node) && !gfx_prime_is_file(node)) notifying = false;
             if (fs_callbacks[node->fsid]->poll == (void *)empty)
             {
                 if (fds_user[i].events & POLLIN || fds_user[i].events & POLLOUT)
@@ -2784,13 +2869,11 @@ static uint64_t poll_kernel_fds(struct pollfd *fds_user, size_t nfds, size_t tim
 
         if (ready > 0 || sigexit || timeout == 0) break;
 
-        uint64_t elapsed = nanoTime() - start_time;
-        if (timeout != (size_t)-1 && elapsed >= timeout_ns) break;
-        // Callback-only VFS readiness cannot register a common event waiter.
-        // Release the CPU between level checks, with no FD/VFS pointer held;
-        // keep finite deadlines and recheck readiness after the final sleep.
+        if (deadline != ~0ULL && bootNanoTime() >= deadline) break;
+        // No FD/VFS pointer survives this wait. Mixed sets still use bounded
+        // polling for providers that cannot signal a readiness change.
         open_interrupt;
-        scheduler_sleep_ns(timeout == (size_t)-1 ? 1000000ULL : MIN(1000000ULL, timeout_ns - elapsed));
+        poll_wait_readiness(observed, deadline, notifying);
     }
 
     close_interrupt;
@@ -3110,12 +3193,9 @@ sys_(epoll_pwait, int epfd, struct epoll_event *events, int maxevents, int timeo
     return sys_epoll_wait(epfd, events, maxevents, timeout, 0, 0, regs);
 }
 
-sys_(poll, struct pollfd *fds_user, size_t nfds, size_t timeout)
+static uint64_t poll_user_fds(struct pollfd *fds_user, size_t nfds, size_t wait, bool nanoseconds = false)
 {
-    // Linux poll takes a signed 32-bit millisecond timeout; all negatives mean
-    // an indefinite wait. Empty descriptor sets still wait for time or signal.
-    size_t wait = (int32_t)timeout < 0 ? (size_t)-1 : (size_t)(uint32_t)timeout;
-    if (nfds == 0) return poll_kernel_fds(NULL, 0, wait);
+    if (nfds == 0) return poll_kernel_fds(NULL, 0, wait, nanoseconds);
     if (fds_user == NULL) return SYSCALL_FAULT_(EINVAL);
     if (nfds > USER_POLL_MAX) return SYSCALL_FAULT_(EINVAL);
 
@@ -3129,7 +3209,7 @@ sys_(poll, struct pollfd *fds_user, size_t nfds, size_t timeout)
         return SYSCALL_FAULT_(EFAULT);
     }
 
-    uint64_t ret = poll_kernel_fds(fds, nfds, wait);
+    uint64_t ret = poll_kernel_fds(fds, nfds, wait, nanoseconds);
     if ((int64_t)ret >= 0 && !copy_to_user_pagedir(current_user_pagedir(), fds_user, fds, fds_bytes))
     {
         free(fds);
@@ -3138,6 +3218,49 @@ sys_(poll, struct pollfd *fds_user, size_t nfds, size_t timeout)
 
     free(fds);
     return ret;
+}
+
+sys_(poll, struct pollfd *fds_user, size_t nfds, size_t timeout)
+{
+    // Linux poll takes a signed 32-bit millisecond timeout.
+    size_t wait = int32_t(timeout) < 0 ? size_t(-1) : size_t(uint32_t(timeout));
+    return poll_user_fds(fds_user, nfds, wait);
+}
+
+sys_(ppoll, struct pollfd *fds_user, size_t nfds, struct timespec *timeout, sigset_t *mask, size_t mask_bytes)
+{
+    timespec requested = {};
+    uint64_t duration = uint64_t(-1);
+    if (timeout)
+    {
+        if (!copy_from_user_pagedir(current_user_pagedir(), &requested, timeout, sizeof(requested)))
+            return SYSCALL_FAULT_(EFAULT);
+        if (requested.tv_sec < 0 || requested.tv_nsec < 0 || requested.tv_nsec >= 1000000000)
+            return SYSCALL_FAULT_(EINVAL);
+        duration = uint64_t(requested.tv_sec) > (uint64_t(-1) - 1 - requested.tv_nsec) / 1000000000 ?
+            uint64_t(-1) - 1 : uint64_t(requested.tv_sec) * 1000000000 + requested.tv_nsec;
+    }
+    sigset_t original_mask = 0, requested_mask = 0;
+    if (mask)
+    {
+        if (mask_bytes != sizeof(sigset_t)) return SYSCALL_FAULT_(EINVAL);
+        if (!copy_from_user_pagedir(current_user_pagedir(), &requested_mask, mask, sizeof(requested_mask)))
+            return SYSCALL_FAULT_(EFAULT);
+        int status = signal_setmask(SIG_SETMASK, &requested_mask, &original_mask);
+        if (status) return uint64_t(status);
+    }
+    uint64_t started = nanoTime();
+    uint64_t result = poll_user_fds(fds_user, nfds, duration, true);
+    if (timeout && (int64_t(result) >= 0 || int64_t(result) == -EINTR))
+    {
+        uint64_t elapsed = nanoTime() - started;
+        uint64_t remaining = elapsed < duration ? duration - elapsed : 0;
+        timespec left = {int64_t(remaining / 1000000000), int64_t(remaining % 1000000000)};
+        if (!copy_to_user_pagedir(current_user_pagedir(), timeout, &left, sizeof(left)))
+            result = SYSCALL_FAULT_(EFAULT);
+    }
+    if (mask) signal_finish_wait(original_mask, int64_t(result) == -EINTR);
+    return result;
 }
 
 static bool scheduler_affinity_target_exists(int tid)
@@ -3284,6 +3407,9 @@ sys_(fcntl, int fd, int cmd, uint64_t arg)
     if (operation_error) return SYSCALL_FAULT_(-operation_error);
     fd_file_handle *handle = operation.get();
     if (handle == NULL) return SYSCALL_FAULT_(EBADF);
+
+    if ((cmd == 1033 || cmd == 1034) && memfile_is_node(handle->node))
+        return memfile_seals(handle->node, cmd, arg);
 
     switch (cmd)
     {
@@ -3579,8 +3705,8 @@ sys_(mkdir, char *name, uint64_t mode)
 sys_(bind, int fd, const struct sockaddr *addr, socklen_t addrlen)
 {
     if (addr == NULL) return SYSCALL_FAULT_(EINVAL);
-    if (addrlen < sizeof(struct sockaddr_nl) || addrlen > sizeof(struct sockaddr_in6)) return SYSCALL_FAULT_(EINVAL);
-    struct sockaddr_in6 kaddr;
+    if (addrlen < sizeof(sa_family_t) || addrlen > sizeof(struct sockaddr_storage)) return SYSCALL_FAULT_(EINVAL);
+    struct sockaddr_storage kaddr;
     memset(&kaddr, 0, sizeof(kaddr));
     if (!copy_from_user_pagedir(current_user_pagedir(), &kaddr, addr, addrlen)) return SYSCALL_FAULT_(EFAULT);
     if (!socket_address_length_valid((const struct sockaddr *)&kaddr, addrlen)) return SYSCALL_FAULT_(EINVAL);
@@ -3606,6 +3732,7 @@ sys_(lseek, int fd, int64_t offset, size_t whence)
     if (descriptor_error) return SYSCALL_FAULT_(-descriptor_error);
     fd_file_handle *handle = descriptor_pin.get();
     if (unlikely(handle == NULL)) return SYSCALL_FAULT_(EBADF);
+    if (gfx_prime_is_file(handle->node)) return gfx_prime_seek(handle->node, offset, whence);
     if (handle->node->type & (file_socket | file_pipe)) return SYSCALL_FAULT_(ESPIPE);
 
     uint64_t new_offset = 0;
@@ -5117,6 +5244,16 @@ sys_(prlimit64, int pid, uint64_t resource, struct rlimit *new_limit, struct rli
     return 0;
 }
 
+sys_(memfd_create, const char *name, unsigned flags)
+{
+    char *label = NULL;
+    int result = copy_string_from_user(&label, name, 250);
+    if (result < 0) return SYSCALL_FAULT_(result == -ENAMETOOLONG ? EINVAL : -result);
+    result = memfile_create(label, flags, current_uid(), current_gid());
+    free(label);
+    return result;
+}
+
 sys_(ftruncate, int fd, uint64_t length)
 {
     if (fd < 0) return SYSCALL_FAULT_(EBADF);
@@ -5129,6 +5266,26 @@ sys_(ftruncate, int fd, uint64_t length)
     if (handle->node->type == file_dir) return SYSCALL_FAULT_(EISDIR);
     if (vfs_resize(handle->node, length) != VFS_STATUS_SUCCESS) return SYSCALL_FAULT_(vfs_last_error());
     return 0;
+}
+
+sys_(fallocate, int fd, int mode, int64_t offset, int64_t length)
+{
+    if (fd < 0) return SYSCALL_FAULT_(EBADF);
+    if (offset < 0 || length <= 0) return SYSCALL_FAULT_(EINVAL);
+    if (uint64_t(length) > uint64_t(INT64_MAX) - uint64_t(offset)) return SYSCALL_FAULT_(EFBIG);
+    FdOperation operation;
+    int operation_error = operation.acquire(fd);
+    if (operation_error) return SYSCALL_FAULT_(-operation_error);
+    fd_file_handle *handle = operation.get();
+    if (handle == NULL || handle->node == NULL) return SYSCALL_FAULT_(EBADF);
+    uint64_t flags = __atomic_load_n(&handle->flags, __ATOMIC_ACQUIRE);
+    if ((flags & O_PATH) || (flags & O_ACCMODE) == O_RDONLY) return SYSCALL_FAULT_(EBADF);
+    if (handle->node->type & file_dir) return SYSCALL_FAULT_(EISDIR);
+    if (!vfs_check_access(handle->node, NULL, IME_FILE_WRITE)) return SYSCALL_FAULT_(vfs_last_error());
+    // Unimplemented allocation modes and filesystem backends remain explicit
+    // errors. Success for memfd means the complete range owns physical frames.
+    if (mode != 0) return SYSCALL_FAULT_(EOPNOTSUPP);
+    return uint64_t(memfile_allocate(handle->node, uint64_t(offset), uint64_t(length)));
 }
 
 sys_(fsync, int fd)

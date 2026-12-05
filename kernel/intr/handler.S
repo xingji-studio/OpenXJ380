@@ -308,6 +308,13 @@ ENTRY(mouse_handler)
     xchgq %rax, (%rsp)
     jmp Err_Code
 
+ENTRY(tlb_shootdown_interrupt)
+    pushq $0
+    pushq %rax
+    leaq tlb_shootdown_handler(%rip), %rax
+    xchgq %rax, (%rsp)
+    jmp Err_Code
+
 ENTRY(hda_interrupt)
     pushq $0
     pushq %rax

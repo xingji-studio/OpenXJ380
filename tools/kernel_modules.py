@@ -5,6 +5,7 @@ the caller's out/ directory. Product modules such as graphics are added by the
 parent build and never become dependencies of the standalone kernel.
 """
 from pathlib import Path
+import shutil
 
 
 DRIVER_SOURCES = {
@@ -53,12 +54,26 @@ LWIP_C_SOURCES = (
     "lwip/api/tcpip.c",
 )
 NETSERVER_CXX_SOURCES = ("netserver.cpp", "arch/sys_arch.cpp", "arch/utils.cpp")
-MODULE_NAMES = (*DRIVER_SOURCES, "netserver", "xhci")
+MODULE_NAMES = (*DRIVER_SOURCES, "netserver", "xhci", "gpu")
+GPU_SOURCE_ROOT = Path("kmod/gpu")
+GPU_MANIFEST = GPU_SOURCE_ROOT / "sources.txt"
+GPU_LICENSE_FILES = ("LICENSE", "NOTICE", "amd/NOTICE", "nvidia/NOTICE")
+GPU_LICENSE_DESTINATION = Path("system/licenses/graphics-gpu")
 
 
-def module_artifacts(builtin_xhci: bool) -> list[str]:
+def module_artifacts(builtin_xhci: bool, *, enable_gpu: bool = True) -> list[str]:
     """Return only the modules that should be loaded for this kernel mode."""
-    return [f"{name}.sys" for name in MODULE_NAMES if name != "xhci" or not builtin_xhci]
+    disabled = {"xhci"} if builtin_xhci else set()
+    if not enable_gpu:
+        disabled.add("gpu")
+    return [f"{name}.sys" for name in MODULE_NAMES if name not in disabled]
+
+
+def copy_gpu_licenses(source_root: Path, image_root: Path) -> None:
+    for name in GPU_LICENSE_FILES:
+        destination = image_root / GPU_LICENSE_DESTINATION / name
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source_root / GPU_SOURCE_ROOT / name, destination)
 
 
 def emit_rules(n, base: str, describe) -> None:
@@ -100,10 +115,41 @@ def emit_rules(n, base: str, describe) -> None:
         "mkdir -p $$(dirname $out) && $cxx $netserver_cxxflags -MF $out.d -c $in -o $out",
         describe("CXX", "$in"), depfile="$out.d",
     )
+    n.rule(
+        "gpu_kmod_cxx",
+        "mkdir -p $$(dirname $out) && $cxx $kmod_cxxflags $gpu_includes "
+        "-fvisibility=default -MF $out.d -c $in -o $out",
+        describe("CXX", "$in"), depfile="$out.d",
+    )
     n.rule("kmod_link", "$cxx -shared $in $ldflags -o $out", describe("LD", "$out"))
 
 
-def emit(n, base: str = ".") -> list[Path]:
+def emit_gpu(n, root: Path, source_root: Path, provider_base: str) -> Path:
+    """Use the same source list and link flags for either GPU checkout."""
+    manifest = source_root / GPU_MANIFEST.name
+    try:
+        names = (root / manifest).read_text(encoding="utf-8").split()
+    except FileNotFoundError:
+        raise SystemExit(f"missing {manifest}; initialize it with git submodule update --init --recursive") from None
+    includes = f"-I./{source_root / 'include'} -I./{Path(provider_base) / 'include'}"
+    objects = []
+    for name in names:
+        source = source_root / name
+        obj = Path("out/kmod/gpu") / Path(name).with_suffix(".o")
+        n.build(obj, "gpu_kmod_cxx", source, variables={"gpu_includes": includes})
+        objects.append(obj)
+
+    exports = source_root / "exports.map"
+    target = Path("out/gpu.sys")
+    n.build(
+        target, "kmod_link", objects, implicit=[exports],
+        variables={"ldflags": "-nostdlib -Wl,-e,dlmain,-Bsymbolic,-z,muldefs "
+                              f"-Wl,-soname,/system/mod/gpu.sys,--version-script,{exports}"},
+    )
+    return target
+
+
+def emit(n, base: str = ".", *, root: Path = Path("."), enable_gpu: bool = True) -> list[Path]:
     """Emit the same common module graph in either checkout's output tree."""
     source_root = Path(base) / "kmod"
     targets = []
@@ -142,4 +188,6 @@ def emit(n, base: str = ".") -> list[Path]:
         variables={"ldflags": entry_flags + " -Wl,-Bsymbolic -Wl,-z,muldefs"},
     )
     targets.append(xhci_target)
+    if enable_gpu:
+        targets.append(emit_gpu(n, root, Path(base) / GPU_SOURCE_ROOT, base))
     return targets

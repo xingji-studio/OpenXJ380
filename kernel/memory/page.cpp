@@ -6,9 +6,12 @@
 #include <krlibc.h>
 #include <mm/lazyalloc.h>
 #include <mm/page.h>
+#include <mm/shared_frame.h>
+#include <mm/tlb.h>
 #include <mm/uaccess.h>
 #include <proto.hpp>
 #include <task/pcb.h>
+#include <task/exit_status.h>
 #include <task/scheduler.h>
 #include <task/termination.h>
 #include <stdint.h>
@@ -27,6 +30,14 @@ void           *early_alloc(size_t size);
 extern lock_queue *pcb_group_queue;
 
 static uint64_t page_entry_value(page_directory_t *directory, uint64_t addr);
+
+static void invalidate_page_translation(page_directory_t *directory, uint64_t address)
+{
+    // User mappings can be active on several CPUs. Kernel/MMIO mapping policy
+    // is separate; do not introduce remote waits inside driver/allocator locks.
+    if (directory != &kernel_page_dir && address < (1ULL << 47)) tlb_invalidate_user_page(address);
+    else flush_tlb(address);
+}
 
 static inline uint64_t page_align_up(uint64_t length)
 {
@@ -492,7 +503,8 @@ err:;
         ulog_err("Page Fault (0x0000000e)");
         if (current_task != NULL && current_task->parent_group != NULL)
         {
-            kill_proc(current_task->parent_group, 128 + 11, true);
+            auto *process = current_task->parent_group;
+            kill_proc(process, process->linux_abi ? process_signal_exit(SIGSEGV) : 128 + SIGSEGV, true);
             scheduler_restore_depth(scheduler_depth);
             open_interrupt;
             scheduler_yield();
@@ -521,6 +533,50 @@ void page_table_clear(page_table_t *table)
     {
         table->entries[i].value = 0;
     }
+}
+
+bool page_table_next_mapped(page_directory_t *directory, uint64_t start, uint64_t end, uint64_t *out_addr)
+{
+    if (!directory || !directory->table || !out_addr || start >= end) return false;
+    uint64_t addr = start & PAGE_MASK;
+    while (addr < end)
+    {
+        page_table_t *table = directory->table;
+        uint64_t span = PAGE_SIZE;
+        bool mapped = false;
+        for (int shift = 39; shift >= 12; shift -= 9)
+        {
+            span = 1ULL << shift;
+            uint64_t entry = table->entries[(addr >> shift) & ENTRY_MASK].value;
+            if (shift == 12)
+            {
+                // A PROT_NONE owned/shared frame still occupies this address.
+                mapped = (entry & PTE_PRESENT) ||
+                    ((entry & PTE_ADDR_MASK) && (entry & (PTE_FRAME_ALLOCATED | PTE_SHARED_FRAME)));
+                break;
+            }
+            if (!(entry & PTE_PRESENT)) break;
+            if (entry & PTE_HUGE)
+            {
+                mapped = true;
+                break;
+            }
+            table = static_cast<page_table_t *>(phys_to_virt(entry & PTE_ADDR_MASK));
+            if (!table) break;
+        }
+        if (mapped)
+        {
+            *out_addr = addr;
+            return true;
+        }
+        // V8 reserves TB-sized sparse ranges. Skip the entire missing table
+        // interval instead of translating every absent 4 KiB page. Callers
+        // retain the same memory-operation/lifetime scope as the page helpers.
+        uint64_t next = (addr | (span - 1)) + 1;
+        if (next <= addr) return false;
+        addr = next;
+    }
+    return false;
 }
 
 bool page_table_get_flags(page_directory_t *directory, uint64_t addr, uint64_t *out_flags)
@@ -561,9 +617,13 @@ bool page_table_get_flags(page_directory_t *directory, uint64_t addr, uint64_t *
 
     page_table_t *pt = (page_table_t *)phys_to_virt(pd->entries[l2_index].value & PTE_ADDR_MASK);
     if (pt == NULL) return false;
-    if (!(pt->entries[l1_index].value & PTE_PRESENT)) return false;
+    uint64_t leaf = pt->entries[l1_index].value;
+    // PROT_NONE clears hardware presence without releasing the owned frame.
+    // Report that retained leaf too; access checks still require PTE_PRESENT.
+    if (!(leaf & PTE_PRESENT) &&
+        (!(leaf & PTE_ADDR_MASK) || !(leaf & (PTE_FRAME_ALLOCATED | PTE_SHARED_FRAME)))) return false;
 
-    *out_flags = pt->entries[l1_index].value & ~PTE_ADDR_MASK;
+    *out_flags = leaf & ~PTE_ADDR_MASK;
     return true;
 }
 
@@ -582,7 +642,7 @@ bool page_table_update_flags(page_directory_t *directory, uint64_t addr, uint64_
     {
         uint64_t phys                 = pml4->entries[l4_index].value & PTE_ADDR_MASK;
         pml4->entries[l4_index].value = phys | new_flags;
-        flush_tlb(addr);
+        invalidate_page_translation(directory, addr);
         return true;
     }
 
@@ -593,7 +653,7 @@ bool page_table_update_flags(page_directory_t *directory, uint64_t addr, uint64_
     {
         uint64_t phys                 = pdpt->entries[l3_index].value & PTE_ADDR_MASK;
         pdpt->entries[l3_index].value = phys | new_flags;
-        flush_tlb(addr);
+        invalidate_page_translation(directory, addr);
         return true;
     }
 
@@ -604,19 +664,21 @@ bool page_table_update_flags(page_directory_t *directory, uint64_t addr, uint64_
     {
         uint64_t phys               = pd->entries[l2_index].value & PTE_ADDR_MASK;
         pd->entries[l2_index].value = phys | new_flags;
-        flush_tlb(addr);
+        invalidate_page_translation(directory, addr);
         return true;
     }
 
     page_table_t *pt = (page_table_t *)phys_to_virt(pd->entries[l2_index].value & PTE_ADDR_MASK);
     if (pt == NULL) return false;
-    if (!(pt->entries[l1_index].value & PTE_PRESENT)) return false;
+    uint64_t leaf = pt->entries[l1_index].value;
+    if (!(leaf & PTE_PRESENT) &&
+        (!(leaf & PTE_ADDR_MASK) || !(leaf & (PTE_FRAME_ALLOCATED | PTE_SHARED_FRAME)))) return false;
 
     uint64_t phys               = pt->entries[l1_index].value & PTE_ADDR_MASK;
-    uint64_t keep               = pt->entries[l1_index].value & PTE_FRAME_ALLOCATED;
+    uint64_t keep               = pt->entries[l1_index].value & (PTE_FRAME_ALLOCATED | PTE_SHARED_FRAME);
     pt->entries[l1_index].value = phys | keep | new_flags;
 
-    flush_tlb(addr);
+    invalidate_page_translation(directory, addr);
     return true;
 }
 
@@ -625,10 +687,14 @@ page_table_t *page_table_create(page_table_entry_t *entry, bool user)
     if (entry->value == (uint64_t)NULL)
     {
         uint64_t frame = alloc_frames(1);
-        // write_serial_fmt("oiiaoiia 0x%x\n",(uint64_t)frame);
-        entry->value        = frame | PTE_PRESENT | PTE_WRITEABLE | (user ? PTE_USER : 0);
-        page_table_t *table = (page_table_t *)phys_to_virt(entry->value & PTE_ADDR_MASK);
+        page_table_t *table = (page_table_t *)phys_to_virt(frame);
         page_table_clear(table);
+        // Hardware page walks on another CPU must never see an uncleared table.
+        // Entries are naturally aligned in the page-aligned hardware table,
+        // although their ABI type is packed. x86 store ordering plus a compiler
+        // barrier publishes initialization without a libatomic dependency.
+        __asm__ volatile("" ::: "memory");
+        entry->value = frame | PTE_PRESENT | PTE_WRITEABLE | (user ? PTE_USER : 0);
         return table;
     }
     entry->value        |= (user ? PTE_USER : 0);
@@ -670,6 +736,31 @@ page_directory_t *get_current_directory()
 
 EXPORT_SYMBOL(get_current_directory);
 
+static void free_failed_page_table_copy(page_table_t *table, int level, bool kernel_space)
+{
+    if (table == NULL || (level <= 1 && kernel_space)) return;
+    // Every table above a leaf is private to this unpublished clone. Upper
+    // half leaf tables and huge entries are borrowed from the source instead.
+    // Roll back only resources whose ownership the copier actually acquired.
+    for (unsigned i = 0; i < 512; ++i)
+    {
+        uint64_t entry = table->entries[i].value;
+        if (entry & PTE_HUGE) continue;
+        if (level <= 1)
+        {
+            if (!(entry & PTE_ADDR_MASK)) continue;
+            if (entry & PTE_SHARED_FRAME) shared_frame_release(entry & PTE_ADDR_MASK);
+            else if (entry & PTE_FRAME_ALLOCATED) free_frame(entry & PTE_ADDR_MASK);
+        }
+        else if (entry & PTE_PRESENT)
+        {
+            page_table_t *child = (page_table_t *)phys_to_virt(entry & PTE_ADDR_MASK);
+            free_failed_page_table_copy(child, level - 1, level == 4 ? i >= 256 : kernel_space);
+        }
+    }
+    free_frame((uint64_t)virt_to_phys((uint64_t)table));
+}
+
 static page_table_t *copy_page_table_recursive(page_table_t *source_table, int level, bool all_copy, bool kernel_space)
 {
     if (source_table == NULL) return NULL;
@@ -678,12 +769,14 @@ static page_table_t *copy_page_table_recursive(page_table_t *source_table, int l
         if (kernel_space) { return source_table; }
 
         uint64_t      frame          = alloc_frames(1);
+        if (frame == 0) return NULL;
         page_table_t *new_page_table = (page_table_t *)phys_to_virt(frame);
         page_table_clear(new_page_table);
         for (int i = 0; i < 512; i++)
         {
             uint64_t source_entry = source_table->entries[i].value;
-            if (!(source_entry & PTE_PRESENT))
+            if (!(source_entry & PTE_PRESENT) &&
+                (!(source_entry & PTE_ADDR_MASK) || !(source_entry & (PTE_FRAME_ALLOCATED | PTE_SHARED_FRAME))))
             {
                 new_page_table->entries[i].value = 0;
                 continue;
@@ -695,12 +788,29 @@ static page_table_t *copy_page_table_recursive(page_table_t *source_table, int l
                 continue;
             }
 
-            // fork needs a private snapshot of every present user page. Some
+            // Shared memory keeps one independent frame reference per child PTE.
+            // Its backing may already outlive all descriptors in the parent.
+            if (source_entry & PTE_SHARED_FRAME)
+            {
+                if (!shared_frame_retain(source_entry & PTE_ADDR_MASK))
+                {
+                    free_failed_page_table_copy(new_page_table, level, kernel_space);
+                    return NULL;
+                }
+                new_page_table->entries[i].value = source_entry;
+                continue;
+            }
+
+            // fork needs a private snapshot of every ordinary user page. Some
             // mmap/lazy pages do not carry PTE_FRAME_ALLOCATED, but sharing
             // them lets the parent corrupt the child's heap/stack view.
             uint64_t source_phys = source_entry & PTE_ADDR_MASK;
             uint64_t new_phys    = alloc_frames(1);
-            if (new_phys == 0) { continue; }
+            if (new_phys == 0)
+            {
+                free_failed_page_table_copy(new_page_table, level, kernel_space);
+                return NULL;
+            }
 
             memcpy((void *)phys_to_virt(new_phys), (const void *)phys_to_virt(source_phys), PAGE_SIZE);
             new_page_table->entries[i].value = (source_entry & ~PTE_ADDR_MASK) | new_phys | PTE_FRAME_ALLOCATED;
@@ -709,6 +819,7 @@ static page_table_t *copy_page_table_recursive(page_table_t *source_table, int l
     }
 
     uint64_t      phy_frame = alloc_frames(1);
+    if (phy_frame == 0) return NULL;
     page_table_t *new_table = (page_table_t *)(phys_to_virt(phy_frame));
     page_table_clear(new_table);
     for (uint64_t i = 0; i < (all_copy ? 512 : (level == 4 ? 256 : 512)); i++)
@@ -730,6 +841,11 @@ static page_table_t *copy_page_table_recursive(page_table_t *source_table, int l
             (page_table_t *)phys_to_virt(source_table->entries[i].value & PTE_ADDR_MASK);
         page_table_t *new_page_table = copy_page_table_recursive(source_page_table_next, level - 1, all_copy,
                                                                  level != 4 ? kernel_space : i >= 256);
+        if (new_page_table == NULL)
+        {
+            free_failed_page_table_copy(new_table, level, kernel_space);
+            return NULL;
+        }
         new_table->entries[i].value =
             (uint64_t)virt_to_phys((uint64_t)new_page_table) | (source_table->entries[i].value & ~PTE_ADDR_MASK);
     }
@@ -744,9 +860,15 @@ static void free_page_table_recursive(page_table_t *table, int level, bool faile
         for (int i = 0; i < 512; i++)
         {
             uint64_t entry = table->entries[i].value;
+            if ((entry & PTE_ADDR_MASK) && (entry & PTE_SHARED_FRAME))
+            {
+                shared_frame_release(entry & PTE_ADDR_MASK);
+                table->entries[i].value = 0;
+                continue;
+            }
             // A failed bootstrap clone owns only the ordinary pages it copied;
             // a special leaf copied verbatim still belongs to its source.
-            if ((entry & PTE_PRESENT) && (entry & PTE_FRAME_ALLOCATED) &&
+            if ((entry & PTE_ADDR_MASK) && (entry & PTE_FRAME_ALLOCATED) &&
                 (!failed_clone || !(entry & PTE_HUGE)))
             {
                 free_frame(entry & PTE_ADDR_MASK);
@@ -769,10 +891,10 @@ static void free_page_table_recursive(page_table_t *table, int level, bool faile
     free_frame((uint64_t)virt_to_phys((uint64_t)table));
 }
 
-// Only the kernel's permanent bootstrap mappings may be read without the
-// legacy clone lock. The destination stays private until the caller publishes
-// the completed image. This deliberately does not alter fork's source contract.
-static page_table_t *copy_bootstrap_user_tables(page_table_t *source, int level)
+// The caller stabilizes the source: either permanent bootstrap mappings, or
+// a process preparation pin plus the preemptible user-memory writer gate.
+// All new tables and ordinary leaves remain private until publication.
+static page_table_t *copy_private_user_tables(page_table_t *source, int level)
 {
     if (source == NULL) return NULL;
     uint64_t frame = alloc_frames(1);
@@ -783,7 +905,8 @@ static page_table_t *copy_bootstrap_user_tables(page_table_t *source, int level)
     for (int i = 0; i < (level == 4 ? 256 : 512); ++i)
     {
         uint64_t entry = source->entries[i].value;
-        if (!(entry & PTE_PRESENT)) continue;
+        if (!(entry & PTE_PRESENT) &&
+            (level != 1 || !(entry & PTE_ADDR_MASK) || !(entry & (PTE_FRAME_ALLOCATED | PTE_SHARED_FRAME)))) continue;
         if (entry & PTE_HUGE)
         {
             copy->entries[i].value = entry;
@@ -793,6 +916,16 @@ static page_table_t *copy_bootstrap_user_tables(page_table_t *source, int level)
         uint64_t child;
         if (level == 1)
         {
+            if (entry & PTE_SHARED_FRAME)
+            {
+                if (!shared_frame_retain(entry & PTE_ADDR_MASK))
+                {
+                    free_page_table_recursive(copy, level, true);
+                    return NULL;
+                }
+                copy->entries[i].value = entry;
+                continue;
+            }
             child = alloc_frames(1);
             if (child == 0)
             {
@@ -804,7 +937,7 @@ static page_table_t *copy_bootstrap_user_tables(page_table_t *source, int level)
         }
         else
         {
-            page_table_t *table = copy_bootstrap_user_tables(
+            page_table_t *table = copy_private_user_tables(
                 (page_table_t *)phys_to_virt(entry & PTE_ADDR_MASK), level - 1);
             if (table == NULL)
             {
@@ -831,7 +964,7 @@ page_directory_t *clone_page_directory(page_directory_t *dir, bool all_copy)
         if (!bootstrap_copy) spin_unlock(&page_lock);
         return NULL;
     }
-    new_directory->table = bootstrap_copy ? copy_bootstrap_user_tables(dir->table, 4) :
+    new_directory->table = bootstrap_copy ? copy_private_user_tables(dir->table, 4) :
                                            copy_page_table_recursive(dir->table, 4, all_copy, false);
     if (new_directory->table == NULL)
     {
@@ -894,19 +1027,27 @@ void unmap_page(page_directory_t *directory, uint64_t vaddr)
     page_table_t *l1_table =
         (page_table_t *)(phys_to_virt((&(l2_table->entries[l2_index]))->value & PTE_ADDR_MASK));
     if (l1_table == NULL) return;
-    if (!(l1_table->entries[l1_index].value & PTE_PRESENT)) return;
+    uint64_t leaf = l1_table->entries[l1_index].value;
+    if (!(leaf & PTE_PRESENT) &&
+        (!(leaf & PTE_ADDR_MASK) || !(leaf & (PTE_FRAME_ALLOCATED | PTE_SHARED_FRAME)))) return;
 
-    if (l1_table->entries[l1_index].value & PTE_FRAME_ALLOCATED)
-        free_frame(l1_table->entries[l1_index].value & PTE_ADDR_MASK);
+    uint64_t entry = l1_table->entries[l1_index].value;
     l1_table->entries[l1_index].value = 0;
-    flush_tlb(vaddr);
+    invalidate_page_translation(directory, vaddr);
+    if (entry & PTE_SHARED_FRAME) shared_frame_release(entry & PTE_ADDR_MASK);
+    else if (entry & PTE_FRAME_ALLOCATED) free_frame(entry & PTE_ADDR_MASK);
 }
 
 void unmap_page_range(page_directory_t *directory, uint64_t vaddr, uint64_t size)
 {
-    for (uint64_t va = vaddr; va < vaddr + size; va += PAGE_SIZE)
+    if (size > uint64_t(-1) - vaddr) return;
+    uint64_t end = vaddr + size;
+    uint64_t va = vaddr;
+    while (page_table_next_mapped(directory, va, end, &va))
     {
         unmap_page(directory, va);
+        if (va > uint64_t(-1) - PAGE_SIZE) break;
+        va += PAGE_SIZE;
     }
 }
 
@@ -939,6 +1080,7 @@ bool page_map_new_user_page(page_directory_t *directory, uint64_t addr, uint64_t
                 break;
             }
             page_table_clear(next);
+            __asm__ volatile("" ::: "memory");
             entry->value = physical | PTE_PRESENT | PTE_WRITEABLE | PTE_USER;
             created[created_count++] = entry;
         }
@@ -963,15 +1105,19 @@ bool page_map_new_user_page(page_directory_t *directory, uint64_t addr, uint64_t
         flush_tlb(addr);
         return true;
     }
-    // Every newly created table is still empty on failure. Detach before free,
-    // in reverse order, without freeing the caller's data frame.
+    // Runtime faults hold the VM writer gate, but another CPU can still walk
+    // this empty path. Detach every new table, invalidate cached intermediate
+    // entries, then release frames; the caller retains its unmapped data page.
+    uint64_t retired[3] = {};
+    uint32_t retired_count = 0;
     while (created_count)
     {
         page_table_entry_t *entry = created[--created_count];
-        uint64_t physical = entry->value & PTE_ADDR_MASK;
+        retired[retired_count++] = entry->value & PTE_ADDR_MASK;
         entry->value = 0;
-        free_frames(physical, 1);
     }
+    if (retired_count) invalidate_page_translation(directory, addr);
+    for (uint32_t index = 0; index < retired_count; ++index) free_frames(retired[index], 1);
     return false;
 }
 
@@ -989,9 +1135,13 @@ void page_map_to(page_directory_t *directory, uint64_t addr, uint64_t frame, uin
 
     if (!frame) { serial_wprintf("WARNING: Invalid frame addr: 0\n"); }
 
+    uint64_t previous = l1_table->entries[l1_index].value;
     l1_table->entries[l1_index].value = (frame & PTE_ADDR_MASK) | flags;
 
-    flush_tlb(addr);
+    // New nonpresent leaves have no cached translation. Replacement and
+    // permission changes must retire translations before the old frame is reused.
+    if (previous) invalidate_page_translation(directory, addr);
+    else flush_tlb(addr);
 }
 
 EXPORT_SYMBOL(page_map_to);
@@ -1098,6 +1248,7 @@ uint64_t page_reserve_process_user_range(pcb_t owner, uint64_t length)
 
 void page_map_range_to_random(page_directory_t *directory, uint64_t addr, uint64_t length, uint64_t flags)
 {
+    MmOperationScope operation((flags & PTE_USER) != 0);
     for (uint64_t i = 0; i < length; i += 0x1000)
     {
         uint64_t var = (uint64_t)addr + i;
@@ -1119,6 +1270,7 @@ void page_map_range_to(page_directory_t *directory, uint64_t frame, uint64_t len
 
 void page_map_range(page_directory_t *directory, uint64_t addr, uint64_t frame, uint64_t length, uint64_t flags)
 {
+    MmOperationScope operation((flags & PTE_USER) != 0);
     for (uint64_t i = 0; i < length; i += 0x1000)
     {
         uint64_t var = (uint64_t)addr + i;

@@ -399,10 +399,12 @@
 #define SYS_FCHMODAT 268
 #define SYS_FACCESSAT 269
 #define SYS_PSELECT6 270
+#define SYS_PPOLL    271
 #define SYS_SET_ROBUST_LIST 273
 #define SYS_SYNC_FILE_RANGE 277
 #define SYS_UTIMENSAT 280
 #define SYS_EPOLL_PWAIT 281
+#define SYS_FALLOCATE 285
 #define SYS_SCHED_GETPARAM 143
 #define SYS_SCHED_GETSCHEDULER 145
 #define SYS_ACCEPT4 288
@@ -418,6 +420,7 @@
 #define SYS_GETCPU 309
 #define SYS_SENDMMSG 307
 #define SYS_GETRANDOM 318
+#define SYS_MEMFD_CREATE 319
 #define SYS_COPY_FILE_RANGE 326
 #define SYS_STATX 332
 #define SYS_FSTATFS 138
@@ -763,6 +766,9 @@ sys_(mkdirat, int dirfd, char *pathname, uint64_t mode);
 sys_(renameat, int olddirfd, char *oldpath, int newdirfd, char *newpath);
 sys_(linkat, int olddirfd, char *oldpath, int newdirfd, char *newpath, int flags);
 sys_(symlinkat, char *target, int newdirfd, char *linkpath);
+sys_(ppoll, struct pollfd *fds_user, size_t nfds, struct timespec *timeout, sigset_t *mask, size_t mask_bytes);
+sys_(memfd_create, const char *name, unsigned flags);
+sys_(fallocate, int fd, int mode, int64_t offset, int64_t length);
 sys_(ftruncate, int fd, uint64_t length);
 sys_(fsync, int fd);
 sys_(fdatasync, int fd);

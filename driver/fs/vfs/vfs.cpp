@@ -7,6 +7,7 @@
  */
 #define ALL_IMPLEMENTATION
 
+#include <fs/ext4/ext4.h>
 #include "fs/vfs/vfs.h"
 #include "errno.h"
 // #include "iso9660.h"
@@ -2611,6 +2612,7 @@ errno_t vfs_unmount(const char *path) {
                 }
             }
             int cache_error = guarded ? release_cached_links(cur) : 0;
+            if (!cache_error && ext4fs_owns_node(cur)) cache_error = ext4fs_prepare_mapping_unmount(cur);
             if (!cache_error && guarded)
             {
                 vfs_child_lock();
