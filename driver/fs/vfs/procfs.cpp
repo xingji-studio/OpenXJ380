@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #define ALL_IMPLEMENTATION
 #include <procfs.h>
+#include <acpi/battery.h>
 #include <efi/boot.h>
 #include <errno.h>
 #include <task/pcb.h>
@@ -1033,6 +1034,7 @@ errno_t procfs_mount(const char *src, vfs_node_t node)
         {"filesystems", "filesystems"}, {"cpuinfo", "cpuinfo"}, {"cmdline", "cmdline"},
         {"meminfo", "meminfo"}, {"uptime", "uptime"}, {"loadavg", "loadavg"},
         {"stat", "stat"}, {"mounts", "mounts"}, {"version", "version"},
+        {"power_supply", "power_supply"},
     };
     for (const GlobalFile &file : root_files)
         if (ready && !procfs_prepare_global(prepared, file.name, file_none, 0444, file.kind)) ready = false;
@@ -1183,6 +1185,10 @@ size_t procfs_read(void *file, void *addr, size_t offset, size_t size) {
     } else if (!strcmp(handle->name, "cmdline")) {
         size_t len = strlen(procfs_kernel_cmdline());
         return procfs_copy_content(addr, offset, size, procfs_kernel_cmdline(), len);
+    } else if (!strcmp(handle->name, "power_supply")) {
+        char content[256];
+        size_t length = acpi_battery_format_status(content, sizeof(content));
+        return procfs_copy_content(addr, offset, size, content, length);
     } else if (!strcmp(handle->name, "meminfo")) {
         size_t len = 0;
         char *content = proc_gen_meminfo(&len);
@@ -1298,7 +1304,10 @@ errno_t procfs_stat(void *file, vfs_node_t node) {
         node->size = content_len;
     } else if (!strcmp(handle->name, "cmdline"))
         node->size = strlen(procfs_kernel_cmdline());
-    else if (!strcmp(handle->name, "meminfo")) {
+    else if (!strcmp(handle->name, "power_supply")) {
+        char content[256];
+        node->size = acpi_battery_format_status(content, sizeof(content));
+    } else if (!strcmp(handle->name, "meminfo")) {
         size_t content_len = 0;
         char *content = proc_gen_meminfo(&content_len);
         free(content);
