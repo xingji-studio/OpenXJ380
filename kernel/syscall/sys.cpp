@@ -2402,8 +2402,23 @@ sys_(mmap, uint64_t addr, size_t length, uint64_t prot, uint64_t flags, int fd,
         vma->vm_offset = (int64_t)offset;
     }
 
+    // Eager file mappings can outlive their fd and the directory entry.
+    // Keep the file identity valid until the last mapping is gone.
+    if (file_handle && !(vma->vm_flags & (VMA_MEMFILE | VMA_RENDER | VMA_FILE_SHARED_READONLY)) &&
+        (file_handle->node->type & ~(file_delete | file_unlinked)) == file_none &&
+        !vma_pin_file(vma, file_handle->node))
+    {
+        vma_free(vma);
+        mm_op_lock_release();
+        return SYSCALL_FAULT_(ENOMEM);
+    }
+
     if (flags & MAP_FIXED) {
-        vma_unmap_range(mgr, start_addr, end_addr);
+        if (vma_unmap_range(mgr, start_addr, end_addr) != 0) {
+            vma_free(vma);
+            mm_op_lock_release();
+            return SYSCALL_FAULT_(ENOMEM);
+        }
         unmap_virtual_page(process, start_addr, aligned_len);
         unmap_page_range(pagedir, start_addr, aligned_len);
     }
@@ -2494,25 +2509,27 @@ sys_(mprotect, uint64_t addr, size_t length, uint64_t prot)
         cursor = vma->vm_end < end ? vma->vm_end : end;
     }
 
+    // A boundary split can fail to allocate metadata or retain the file.
+    // Prepare both boundaries before making any protection changes.
+    vma_t *first = vma_find(mgr, start);
+    if (first->vm_start < start && vma_split(first, start) != 0) {
+        mm_op_lock_release();
+        return SYSCALL_FAULT_(ENOMEM);
+    }
+    vma_t *last = vma_find(mgr, end - 1);
+    if (last->vm_end > end && vma_split(last, end) != 0) {
+        mm_op_lock_release();
+        return SYSCALL_FAULT_(ENOMEM);
+    }
+
     cursor = start;
     while (cursor < end) {
         vma_t *vma = vma_find(mgr, cursor);
-        if (vma == NULL) break;
-
-        if (vma->vm_start < start) {
-            vma_split(vma, start);
-            vma = vma_find(mgr, start);
-        }
-        if (vma != NULL && vma->vm_end > end) {
-            vma_split(vma, end);
-        }
-        if (vma != NULL) {
-            vma->vm_flags &= ~(VMA_READ | VMA_WRITE | VMA_EXEC);
-            if (prot & PROT_READ) vma->vm_flags |= VMA_READ;
-            if (prot & PROT_WRITE) vma->vm_flags |= VMA_WRITE;
-            if (prot & PROT_EXEC) vma->vm_flags |= VMA_EXEC;
-            cursor = vma->vm_end;
-        }
+        vma->vm_flags &= ~(VMA_READ | VMA_WRITE | VMA_EXEC);
+        if (prot & PROT_READ) vma->vm_flags |= VMA_READ;
+        if (prot & PROT_WRITE) vma->vm_flags |= VMA_WRITE;
+        if (prot & PROT_EXEC) vma->vm_flags |= VMA_EXEC;
+        cursor = vma->vm_end;
     }
 
     for (uint64_t page = start; page < end; page += PAGE_SIZE) {
@@ -2639,7 +2656,7 @@ sys_(mremap, uint64_t old_addr, uint64_t old_size, uint64_t new_size, uint64_t f
         new_vma->vm_offset = vma->vm_offset;
         new_vma->shm_id = vma->shm_id;
         new_vma->vm_name = vma->vm_name ? strdup(vma->vm_name) : NULL;
-        if (vma->vm_name != NULL && new_vma->vm_name == NULL) {
+        if ((vma->vm_name && !new_vma->vm_name) || (vma->vm_file && !vma_pin_file(new_vma, vma->vm_file))) {
             vma_free(new_vma);
             return SYSCALL_FAULT_(ENOMEM);
         }

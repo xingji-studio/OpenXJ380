@@ -1,6 +1,7 @@
 #include "mm/vma.h"
 #include "proto.hpp"
 #include "krlibc.h"
+#include "fs/vfs/vfs.h"
 
 vma_t *vma_alloc(void) {
     vma_t *vma = (vma_t *)malloc(sizeof(vma_t));
@@ -14,9 +15,23 @@ vma_t *vma_alloc(void) {
 
 void vma_free(vma_t *vma) {
     if (vma) {
+        if (vma->vm_file) vfs_close(vma->vm_file);
         if (vma->vm_name) free(vma->vm_name);
         free(vma);
     }
+}
+
+bool vma_pin_file(vma_t *vma, vfs_node_t node)
+{
+    if (!vma || !node || vma->vm_file) return false;
+    // The fd or source VMA already holds a reference. Only the increment
+    // is done under the VFS child lock; the final close can perform I/O.
+    vfs_child_lock();
+    bool retained = node->refcount && node->refcount != __UINT32_MAX__;
+    if (retained) ++node->refcount;
+    vfs_child_unlock();
+    if (retained) vma->vm_file = node;
+    return retained;
 }
 
 vma_t *vma_find(vma_manager_t *mgr, unsigned long addr) {
@@ -101,6 +116,12 @@ int vma_split(vma_t *vma, unsigned long addr) {
     new_vma->vm_next  = vma->vm_next;
     new_vma->vm_prev  = vma;
     new_vma->vm_name  = vma->vm_name ? strdup(vma->vm_name) : NULL;
+    new_vma->vm_file  = NULL;
+    if ((vma->vm_name && !new_vma->vm_name) || (vma->vm_file && !vma_pin_file(new_vma, vma->vm_file)))
+    {
+        vma_free(new_vma);
+        return -1;
+    }
 
     // 调整文件偏移量
     if (vma->vm_type == VMA_TYPE_FILE) { new_vma->vm_offset += addr - vma->vm_start; }
@@ -121,7 +142,7 @@ int vma_merge(vma_t *vma1, vma_t *vma2) {
 
     // 检查是否可以合并（相同属性）
     if (vma1->vm_flags != vma2->vm_flags || vma1->vm_type != vma2->vm_type ||
-        vma1->vm_fd != vma2->vm_fd) {
+        vma1->vm_fd != vma2->vm_fd || vma1->vm_file != vma2->vm_file) {
         return -1;
     }
 
@@ -307,6 +328,12 @@ bool vma_manager_clone(vma_manager_t *src_mgr,vma_manager_t *dst_mgr) {
         new_vma->vm_fd     = src_vma->vm_fd;
         new_vma->vm_offset = src_vma->vm_offset;
         new_vma->shm_id    = src_vma->shm_id;
+        if (src_vma->vm_file && !vma_pin_file(new_vma, src_vma->vm_file))
+        {
+            vma_free(new_vma);
+            vma_manager_exit_cleanup(dst_mgr);
+            return false;
+        }
 
         // 链表指针在 vma_alloc 中初始化为 NULL，在 vma_insert 中设置
 

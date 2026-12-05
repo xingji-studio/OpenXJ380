@@ -926,6 +926,10 @@ static void collect_quiesced_process(pcb_t pcb)
 
     lazy_free(pcb);
 
+    // Procfs and all threads have retired. Drop file pins without holding
+    // a queue or spin lock, including the independent vfork metadata.
+    vma_manager_exit_cleanup(&pcb->vma_manager);
+
     pcb->file_open = NULL;
     pcb->ipc_queue = NULL;
     pcb->virt_queue = NULL;
