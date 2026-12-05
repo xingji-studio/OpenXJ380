@@ -55,9 +55,10 @@ extern "C" void OpenXJ380Audio_ReleaseProcess(void *) __attribute__((weak));
 #define PUSH_STACK(stack, value) *(--stack) = value
 static size_t now_pid = 0;
 size_t now_tid = 0;
-static constexpr size_t EXECVE_STRING_MAX       = 4096;
+static constexpr size_t EXECVE_PATH_MAX         = 4096;
+static constexpr size_t EXECVE_STRING_MAX       = PAGE_SIZE * 32;
 static constexpr size_t EXECVE_VECTOR_MAX       = 128;
-static constexpr size_t EXECVE_TOTAL_STRING_MAX = PAGE_SIZE * 4;
+static constexpr size_t EXECVE_TOTAL_STRING_MAX = 2 * 1024 * 1024;
 lock_queue   *pcb_group_queue = NULL;
 pcb_t         kernel_group    = NULL;
 
@@ -1554,47 +1555,59 @@ char **copy_envp(char **envp)
     return new_envp;
 }
 
-static int copy_exec_string_from_user(page_directory_t *pagedir, char **out, const char *src, size_t *total_bytes)
+static int copy_exec_string_from_user(page_directory_t *pagedir, char **out, const char *src, size_t *total_bytes,
+                                      size_t maximum)
 {
     if (out == NULL) return -EINVAL;
     *out = NULL;
     if (pagedir == NULL || src == NULL) return -EFAULT;
 
-    char *tmp = (char *)malloc(EXECVE_STRING_MAX);
+    char *tmp = (char *)malloc(maximum);
     if (tmp == NULL) return -ENOMEM;
 
-    for (size_t i = 0; i < EXECVE_STRING_MAX; i++)
+    for (size_t offset = 0; offset < maximum;)
     {
-        char c = 0;
-        if (!copy_from_user_pagedir(pagedir, &c, src + i, sizeof(c)))
+        // Never cross a user page until its preceding page proved not to
+        // contain NUL. Long shell scripts otherwise translate every byte,
+        // and a terminator at the end of a mapped page must remain valid.
+        size_t chunk = PAGE_SIZE - (((uint64_t)src + offset) & (PAGE_SIZE - 1));
+        if (chunk > maximum - offset) chunk = maximum - offset;
+        if (!copy_from_user_pagedir(pagedir, tmp + offset, src + offset, chunk))
         {
             free(tmp);
             return -EFAULT;
         }
-        tmp[i] = c;
-        if (c == '\0')
+        for (size_t index = 0; index < chunk; ++index)
         {
-            size_t used = i + 1;
-            if (total_bytes != NULL)
+            if (tmp[offset + index] != '\0') continue;
+            size_t used = offset + index + 1;
+            if (total_bytes != NULL && *total_bytes > EXECVE_TOTAL_STRING_MAX - used)
             {
-                if (*total_bytes > EXECVE_TOTAL_STRING_MAX - used)
-                {
-                    free(tmp);
-                    return -E2BIG;
-                }
-                *total_bytes += used;
+                free(tmp);
+                return -E2BIG;
             }
-            *out = tmp;
+            // Retain only the bytes used by this argument or environment entry.
+            char *owned = (char *)malloc(used);
+            if (owned == NULL)
+            {
+                free(tmp);
+                return -ENOMEM;
+            }
+            memcpy(owned, tmp, used);
+            free(tmp);
+            if (total_bytes != NULL) *total_bytes += used;
+            *out = owned;
             return 0;
         }
+        offset += chunk;
     }
 
     free(tmp);
-    return -ENAMETOOLONG;
+    return maximum == EXECVE_PATH_MAX ? -ENAMETOOLONG : -E2BIG;
 }
 
 static int copy_exec_string_vector_from_user(page_directory_t *pagedir, char **user_vec, char ***out_vec,
-                                             size_t *out_count, size_t maximum = EXECVE_VECTOR_MAX)
+                                             size_t *out_count, size_t maximum, size_t *total_bytes)
 {
     if (out_vec == NULL || out_count == NULL) return -EINVAL;
     *out_vec = NULL;
@@ -1604,7 +1617,6 @@ static int copy_exec_string_vector_from_user(page_directory_t *pagedir, char **u
     char **vec = (char **)calloc(maximum + 1, sizeof(char *));
     if (vec == NULL) return -ENOMEM;
 
-    size_t total_bytes = 0;
     for (size_t i = 0; i < maximum; i++)
     {
         char *user_str = NULL;
@@ -1620,7 +1632,7 @@ static int copy_exec_string_vector_from_user(page_directory_t *pagedir, char **u
             return 0;
         }
 
-        int ret = copy_exec_string_from_user(pagedir, &vec[i], user_str, &total_bytes);
+        int ret = copy_exec_string_from_user(pagedir, &vec[i], user_str, total_bytes, EXECVE_STRING_MAX);
         if (ret < 0)
         {
             free_envp(vec);
@@ -1629,15 +1641,43 @@ static int copy_exec_string_vector_from_user(page_directory_t *pagedir, char **u
     }
 
     char *extra = NULL;
-    if (copy_from_user_pagedir(pagedir, &extra, &user_vec[maximum], sizeof(extra)) && extra == NULL)
+    if (!copy_from_user_pagedir(pagedir, &extra, &user_vec[maximum], sizeof(extra)))
     {
-        *out_vec = vec;
-        *out_count = maximum;
-        return 0;
+        free_envp(vec);
+        return -EFAULT;
     }
+    if (extra != NULL)
+    {
+        free_envp(vec);
+        return -E2BIG;
+    }
+    *out_vec = vec;
+    *out_count = maximum;
+    return 0;
+}
 
-    free_envp(vec);
-    return -E2BIG;
+static int build_exec_cmdline(char *const *argv, size_t argc, char **out)
+{
+    *out = NULL;
+    // The input vector is bounded before exec, including a bounded shebang
+    // header. Allow for an escaped character, quotes and a separator.
+    size_t capacity = 1;
+    for (size_t index = 0; index < argc; ++index)
+        capacity += 2 * strlen(argv[index]) + 3;
+    char *command = (char *)malloc(capacity);
+    if (!command) return -ENOMEM;
+    char *cursor = command;
+    command[0] = '\0';
+    for (size_t index = 0; index < argc; ++index)
+    {
+        if (!append_cmdline_arg(command, capacity, &cursor, argv[index]))
+        {
+            free(command);
+            return -E2BIG;
+        }
+    }
+    *out = command;
+    return 0;
 }
 
 static char **copy_kernel_string_vector(char **argv, size_t argc)
@@ -1684,7 +1724,7 @@ int rewrite_shebang_exec(vfs_node_t *node, char **norm_path, char ***argv, size_
     if (node == NULL || *node == NULL || norm_path == NULL || *norm_path == NULL || argv == NULL || argc == NULL)
         return 0;
 
-    char header[EXECVE_STRING_MAX];
+    char header[EXECVE_PATH_MAX];
     memset(header, 0, sizeof(header));
     size_t got = vfs_read(*node, header, 0, sizeof(header) - 1);
     if (got < 2 || header[0] != '#' || header[1] != '!')
@@ -1900,20 +1940,23 @@ uint64_t process_execve(char *path, char **argv, char **envp)
     char **new_process_argv = NULL;
     char *new_exe_path = NULL;
 
-    int copy_ret = copy_exec_string_from_user(caller_pagedir, &kpath, path, NULL);
+    int copy_ret = copy_exec_string_from_user(caller_pagedir, &kpath, path, NULL, EXECVE_PATH_MAX);
     if (copy_ret < 0)
     {
         restore_runtime_state(scheduler_depth, is_sti);
         return (uint64_t)copy_ret;
     }
-    copy_ret = copy_exec_string_vector_from_user(caller_pagedir, argv, &kargv, &kargc);
+    size_t exec_bytes = 0;
+    copy_ret = copy_exec_string_vector_from_user(caller_pagedir, argv, &kargv, &kargc,
+                                                EXECVE_VECTOR_MAX, &exec_bytes);
     if (copy_ret < 0)
     {
         free(kpath);
         restore_runtime_state(scheduler_depth, is_sti);
         return (uint64_t)copy_ret;
     }
-    copy_ret = copy_exec_string_vector_from_user(caller_pagedir, envp, &kenvp, &kenvc, ENVIRONMENT_COUNT_MAX);
+    copy_ret = copy_exec_string_vector_from_user(caller_pagedir, envp, &kenvp, &kenvc,
+                                                ENVIRONMENT_COUNT_MAX, &exec_bytes);
     if (copy_ret < 0)
     {
         free(kpath);
@@ -1991,33 +2034,9 @@ uint64_t process_execve(char *path, char **argv, char **envp)
         return (uint64_t)-ENOMEM;
     }
 
-    char cmdline[PAGE_SIZE];
-    memset(cmdline, 0, sizeof(cmdline));
-    char *cmdline_ptr = cmdline;
     char *new_cmdline = NULL;
-    if (kargv != NULL)
-    {
-        for (size_t i = 0; i < kargc; i++)
-        {
-            if (!append_cmdline_arg(cmdline, sizeof(cmdline), &cmdline_ptr, kargv[i]))
-            {
-                vfs_close(node);
-                free(norm_path);
-                free(kpath);
-                free_envp(kargv);
-                free_envp(kenvp);
-                free_page_directory(new_page_dir);
-                restore_runtime_state(scheduler_depth, is_sti);
-                return (uint64_t)-E2BIG;
-            }
-        }
-        new_cmdline = strdup(cmdline);
-    }
-    else
-    {
-        new_cmdline = strdup("");
-    }
-    if (new_cmdline == NULL)
+    int cmdline_error = build_exec_cmdline(kargv, kargc, &new_cmdline);
+    if (cmdline_error < 0)
     {
         vfs_close(node);
         free(norm_path);
@@ -2026,7 +2045,7 @@ uint64_t process_execve(char *path, char **argv, char **envp)
         free_envp(kenvp);
         free_page_directory(new_page_dir);
         restore_runtime_state(scheduler_depth, is_sti);
-        return (uint64_t)-ENOMEM;
+        return (uint64_t)cmdline_error;
     }
     if (kargc > 0)
     {
