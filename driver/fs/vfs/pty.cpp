@@ -146,6 +146,7 @@ static void ptmx_open(void *parent, const char *name, vfs_node_t node)
 
     llist_init_head(&pair->list_node);
     pty_termios_default(&pair->term);
+    pair->input_speed = pair->output_speed = 38400;
     pair->win.ws_row    = 24;
     pair->win.ws_col    = 80;
     pair->tty_kbmode    = K_XLATE;
@@ -679,6 +680,132 @@ static void pty_set_termios(pty_handle_t *pair, const struct termios *term, bool
     memcpy(&pair->term, term, sizeof(pair->term));
 }
 
+// Linux x86-64 uses 0x1000 for BOTHER, while XJ380 uses it for native B38400.
+static constexpr uint32_t LINUX_CBAUD = 0x0000100fU;
+static constexpr uint32_t LINUX_CIBAUD = 0x100f0000U;
+static constexpr uint32_t LINUX_BOTHER = 0x00001000U;
+static constexpr uint32_t LINUX_IBSHIFT = 16;
+
+struct LinuxBaudRate
+{
+    uint32_t code;
+    uint32_t speed;
+};
+
+static constexpr LinuxBaudRate LINUX_BAUD_RATES[] =
+{
+    {0x0000U, 0U},
+    {0x0001U, 50U},
+    {0x0002U, 75U},
+    {0x0003U, 110U},
+    {0x0004U, 134U},
+    {0x0005U, 150U},
+    {0x0006U, 200U},
+    {0x0007U, 300U},
+    {0x0008U, 600U},
+    {0x0009U, 1200U},
+    {0x000aU, 1800U},
+    {0x000bU, 2400U},
+    {0x000cU, 4800U},
+    {0x000dU, 9600U},
+    {0x000eU, 19200U},
+    {0x000fU, 38400U},
+    {0x1001U, 57600U},
+    {0x1002U, 115200U},
+    {0x1003U, 230400U},
+    {0x1004U, 460800U},
+    {0x1005U, 500000U},
+    {0x1006U, 576000U},
+    {0x1007U, 921600U},
+    {0x1008U, 1000000U},
+    {0x1009U, 1152000U},
+    {0x100aU, 1500000U},
+    {0x100bU, 2000000U},
+    {0x100cU, 2500000U},
+    {0x100dU, 3000000U},
+    {0x100eU, 3500000U},
+    {0x100fU, 4000000U},
+};
+
+static bool pty_linux_baud_rate(uint32_t code, uint32_t *speed)
+{
+    if (speed == nullptr) return false;
+    for (const auto &rate : LINUX_BAUD_RATES)
+    {
+        if (rate.code == code)
+        {
+            *speed = rate.speed;
+            return true;
+        }
+    }
+    return false;
+}
+
+static uint32_t pty_linux_baud_code(uint32_t speed)
+{
+    for (const auto &rate : LINUX_BAUD_RATES)
+    {
+        if (rate.speed == speed) return rate.code;
+    }
+    return LINUX_BOTHER;
+}
+
+static bool pty_linux_speeds_from_cflag(uint32_t cflag, uint32_t explicit_input_speed, uint32_t explicit_output_speed,
+                                        bool has_explicit_speeds, uint32_t current_input_speed,
+                                        uint32_t current_output_speed, uint32_t *input_speed, uint32_t *output_speed)
+{
+    if (input_speed == nullptr || output_speed == nullptr) return false;
+
+    uint32_t output_code = cflag & LINUX_CBAUD;
+    uint32_t resolved_output_speed = current_output_speed;
+    if (output_code == LINUX_BOTHER)
+    {
+        if (has_explicit_speeds) resolved_output_speed = explicit_output_speed;
+    }
+    else if (!pty_linux_baud_rate(output_code, &resolved_output_speed))
+    {
+        return false;
+    }
+
+    uint32_t input_code = (cflag & LINUX_CIBAUD) >> LINUX_IBSHIFT;
+    uint32_t resolved_input_speed = resolved_output_speed;
+    if (input_code == LINUX_BOTHER)
+    {
+        if (has_explicit_speeds) resolved_input_speed = explicit_input_speed;
+        else resolved_input_speed = current_input_speed;
+    }
+    else if (input_code != 0 && !pty_linux_baud_rate(input_code, &resolved_input_speed))
+    {
+        return false;
+    }
+
+    *input_speed = resolved_input_speed;
+    *output_speed = resolved_output_speed;
+    return true;
+}
+
+static uint32_t pty_native_cflag_from_linux(uint32_t cflag, uint32_t output_speed)
+{
+    uint32_t native_cflag = cflag & ~(LINUX_CBAUD | LINUX_CIBAUD);
+    if (output_speed == 38400U) native_cflag |= B38400;
+    return native_cflag;
+}
+
+static uint32_t pty_linux_cflag_from_native(uint32_t cflag, uint32_t input_speed, uint32_t output_speed)
+{
+    uint32_t linux_cflag = cflag & ~(LINUX_CBAUD | LINUX_CIBAUD);
+    linux_cflag |= pty_linux_baud_code(output_speed);
+    if (input_speed != output_speed)
+        linux_cflag |= pty_linux_baud_code(input_speed) << LINUX_IBSHIFT;
+    return linux_cflag;
+}
+
+static bool pty_current_task_uses_linux_abi()
+{
+    tcb_t task = get_current_task();
+    return task != nullptr && task->parent_group != nullptr && task->parent_group->linux_abi;
+}
+
 static errno_t pts_ioctl(void *handle, size_t request, void *arg)
 {
     pty_handle_t *pair = (pty_handle_t *)handle;
@@ -686,7 +813,17 @@ static errno_t pts_ioctl(void *handle, size_t request, void *arg)
 
     uint32_t req = (uint32_t)request;
     errno_t ret = EOK;
-    spin_lock(&pair->lock);
+    const bool linux_abi = pty_current_task_uses_linux_abi();
+    const bool wait_for_output = req == TCSETSW || req == TCSETSF || req == TCSETSW2 || req == TCSETSF2;
+    // Keep the lock from the empty-queue check through the termios update.
+    for (;;)
+    {
+        spin_lock(&pair->lock);
+        if (!wait_for_output || pair->ptr_master == 0 || pair->master_fds == 0) break;
+        spin_unlock(&pair->lock);
+        if (signals_pending_quick(get_current_task())) return -EINTR;
+        scheduler_yield();
+    }
     switch (req)
     {
     case TIOCGWINSZ:
@@ -708,14 +845,60 @@ static errno_t pts_ioctl(void *handle, size_t request, void *arg)
     case TIOCSCTTY:
         pts_ctrl_assign(pair);
         break;
+    case TCGETS2:
+    {
+        auto *out = static_cast<LinuxTermios2 *>(arg);
+        if (!out) { ret = -EFAULT; break; }
+        out->iflag = pair->term.c_iflag;
+        out->oflag = pair->term.c_oflag;
+        out->cflag = pty_linux_cflag_from_native(pair->term.c_cflag, pair->input_speed, pair->output_speed);
+        out->lflag = pair->term.c_lflag;
+        out->line = pair->term.c_line;
+        memcpy(out->cc, pair->term.c_cc, sizeof(out->cc));
+        out->ispeed = pair->input_speed;
+        out->ospeed = pair->output_speed;
+        break;
+    }
+    case TCSETS2:
+    case TCSETSW2:
+    case TCSETSF2:
+    {
+        const auto *in = static_cast<const LinuxTermios2 *>(arg);
+        if (!in) { ret = -EFAULT; break; }
+        uint32_t input_speed;
+        uint32_t output_speed;
+        if (!pty_linux_speeds_from_cflag(in->cflag, in->ispeed, in->ospeed, true, pair->input_speed,
+                                         pair->output_speed, &input_speed, &output_speed))
+        {
+            ret = -EINVAL;
+            break;
+        }
+
+        struct termios next = pair->term;
+        next.c_iflag = in->iflag;
+        next.c_oflag = in->oflag;
+        next.c_cflag = pty_native_cflag_from_linux(in->cflag, output_speed);
+        next.c_lflag = in->lflag;
+        next.c_line = in->line;
+        memcpy(next.c_cc, in->cc, sizeof(in->cc));
+        pty_set_termios(pair, &next, req == TCSETSF2);
+        pair->input_speed = input_speed;
+        pair->output_speed = output_speed;
+        break;
+    }
     case TCGETS:
+    {
         if (arg == NULL)
         {
             ret = -EFAULT;
             break;
         }
-        memcpy(arg, &pair->term, sizeof(pair->term));
+        struct termios current = pair->term;
+        if (linux_abi)
+            current.c_cflag = pty_linux_cflag_from_native(pair->term.c_cflag, pair->input_speed, pair->output_speed);
+        memcpy(arg, &current, sizeof(current));
         break;
+    }
     case TCSETS:
     case TCSETSW:
     case TCSETSF:
@@ -724,7 +907,29 @@ static errno_t pts_ioctl(void *handle, size_t request, void *arg)
             ret = -EFAULT;
             break;
         }
-        pty_set_termios(pair, (const struct termios *)arg, req == TCSETSF);
+        {
+            struct termios next = *(const struct termios *)arg;
+            uint32_t input_speed = pair->input_speed;
+            uint32_t output_speed = pair->output_speed;
+            if (linux_abi)
+            {
+                if (!pty_linux_speeds_from_cflag(next.c_cflag, 0, 0, false, pair->input_speed,
+                                                 pair->output_speed, &input_speed, &output_speed))
+                {
+                    ret = -EINVAL;
+                    break;
+                }
+                next.c_cflag = pty_native_cflag_from_linux(next.c_cflag, output_speed);
+            }
+            else
+            {
+                output_speed = (next.c_cflag & B38400) ? 38400U : 0U;
+                input_speed = output_speed;
+            }
+            pty_set_termios(pair, &next, req == TCSETSF);
+            pair->input_speed = input_speed;
+            pair->output_speed = output_speed;
+        }
         break;
     case TIOCGPGRP:
         if (arg == NULL)

@@ -443,6 +443,11 @@ static size_t ioctl_arg_size(int request)
     case SIOCGIFNAME:
     case SIOCGIFINDEX:
         return sizeof(socket_ifreq_t);
+    case int(TCGETS2):
+    case TCSETS2:
+    case TCSETSW2:
+    case TCSETSF2:
+        return sizeof(LinuxTermios2);
     case TCGETS:
     case TCSETS:
     case TCSETSW:
@@ -485,6 +490,7 @@ static bool ioctl_writes_user(int request)
     case SIOCGIFNAME:
     case SIOCGIFINDEX:
     case TCGETS:
+    case int(TCGETS2):
     case FIONREAD:
     case TIOCGWINSZ:
     case TIOCGPTN:
@@ -513,6 +519,9 @@ static bool ioctl_reads_user(int request)
     case TCSETS:
     case TCSETSW:
     case TCSETSF:
+    case TCSETS2:
+    case TCSETSW2:
+    case TCSETSF2:
     case TIOCSWINSZ:
     case TIOCSPTLCK:
     case TIOCSPGRP:
