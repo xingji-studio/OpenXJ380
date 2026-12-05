@@ -2340,12 +2340,20 @@ sys_(mmap, uint64_t addr, size_t length, uint64_t prot, uint64_t flags, int fd,
 
     FdOperation mapping_descriptor;
     fd_file_handle *file_handle = NULL;
+    bool readonly_shared_file = false;
     if (!(flags & MAP_ANONYMOUS)) {
         int descriptor_error = mapping_descriptor.acquire(fd);
         if (descriptor_error) return SYSCALL_FAULT_(-descriptor_error);
         file_handle = mapping_descriptor.get();
         if (file_handle == NULL || file_handle->node == NULL) return SYSCALL_FAULT_(EBADF);
         if (file_handle->node->type == file_dir) return SYSCALL_FAULT_(EACCES);
+        readonly_shared_file = (flags & 3U) == MAP_SHARED && ext4fs_owns_node(file_handle->node);
+        if (readonly_shared_file)
+        {
+            if (file_handle->flags & O_PATH) return SYSCALL_FAULT_(EBADF);
+            if ((file_handle->flags & O_ACCMODE) == O_WRONLY) return SYSCALL_FAULT_(EACCES);
+            if (prot & PROT_WRITE) return SYSCALL_FAULT_(EOPNOTSUPP);
+        }
     }
 
     mm_op_lock_acquire();
@@ -2380,6 +2388,7 @@ sys_(mmap, uint64_t addr, size_t length, uint64_t prot, uint64_t flags, int fd,
     if (prot & PROT_WRITE) vma->vm_flags |= VMA_WRITE;
     if (prot & PROT_EXEC) vma->vm_flags |= VMA_EXEC;
     if (flags & MAP_SHARED) vma->vm_flags |= VMA_SHARED;
+    if (readonly_shared_file) vma->vm_flags |= VMA_FILE_SHARED_READONLY;
     if (file_handle && gfx_render_is_file(file_handle->node)) vma->vm_flags |= VMA_RENDER;
     if (file_handle && memfile_is_node(file_handle->node)) vma->vm_flags |= VMA_MEMFILE;
 
@@ -2476,7 +2485,8 @@ sys_(mprotect, uint64_t addr, size_t length, uint64_t prot)
             mm_op_lock_release();
             return SYSCALL_FAULT_(ENOMEM);
         }
-        if ((vma->vm_flags & VMA_RENDER) && (prot & PROT_EXEC))
+        if (((vma->vm_flags & VMA_RENDER) && (prot & PROT_EXEC)) ||
+            ((vma->vm_flags & VMA_FILE_SHARED_READONLY) && (prot & PROT_WRITE)))
         {
             mm_op_lock_release();
             return SYSCALL_FAULT_(EACCES);
@@ -2561,9 +2571,8 @@ sys_(mremap, uint64_t old_addr, uint64_t old_size, uint64_t new_size, uint64_t f
     MmOperationScope mapping_guard;
     vma_t *vma = vma_find(mgr, (unsigned long)old_addr);
     if (!vma || vma->vm_start != (unsigned long)old_addr) { return SYSCALL_FAULT_(EINVAL); }
-    // Device-backed render pages cannot be grown with anonymous pages or
-    // relocated by the ordinary copy path. They retain their GPU identity.
-    if ((vma->vm_flags & (VMA_RENDER | VMA_MEMFILE)) &&
+    // File and device-backed shared pages must retain their backing identity.
+    if ((vma->vm_flags & (VMA_RENDER | VMA_MEMFILE | VMA_FILE_SHARED_READONLY)) &&
         (new_size > vma->vm_end - vma->vm_start || (flags & MREMAP_FIXED)))
         return SYSCALL_FAULT_(EINVAL);
 
