@@ -115,6 +115,27 @@ typedef struct termios
     uint8_t  c_cc[NCCS];
 } termios_t;
 
+// Linux x86-64 termios carries nineteen control characters.
+struct LinuxTermios
+{
+    uint32_t iflag, oflag, cflag, lflag;
+    uint8_t line, cc[19];
+};
+static_assert(sizeof(LinuxTermios) == 36, "Linux x86-64 termios ABI");
+
+// Linux x86-64 termios2 carries nineteen control characters and explicit speeds.
+#define TCGETS2  0x802c542aU
+#define TCSETS2  0x402c542bU
+#define TCSETSW2 0x402c542cU
+#define TCSETSF2 0x402c542dU
+struct LinuxTermios2
+{
+    uint32_t iflag, oflag, cflag, lflag;
+    uint8_t line, cc[19];
+    uint32_t ispeed, ospeed;
+};
+static_assert(sizeof(LinuxTermios2) == 44, "Linux x86-64 termios2 ABI");
+
 typedef struct tty_virtual_device
 {
     void (*print)(struct tty_virtual_device *res, const char *string);

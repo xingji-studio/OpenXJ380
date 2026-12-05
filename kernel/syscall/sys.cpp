@@ -436,18 +436,23 @@ static void mirror_linux_output_to_serial(const char *tag, const uint8_t *buffer
     }
 }
 
-static size_t ioctl_arg_size(int request)
+static size_t ioctl_arg_size(int request, bool linux_abi)
 {
     switch (request)
     {
     case SIOCGIFNAME:
     case SIOCGIFINDEX:
         return sizeof(socket_ifreq_t);
+    case int(TCGETS2):
+    case TCSETS2:
+    case TCSETSW2:
+    case TCSETSF2:
+        return sizeof(LinuxTermios2);
     case TCGETS:
     case TCSETS:
     case TCSETSW:
     case TCSETSF:
-        return sizeof(struct termios);
+        return linux_abi ? sizeof(LinuxTermios) : sizeof(struct termios);
     case TIOCGWINSZ:
     case TIOCSWINSZ:
         return sizeof(struct winsize);
@@ -485,6 +490,7 @@ static bool ioctl_writes_user(int request)
     case SIOCGIFNAME:
     case SIOCGIFINDEX:
     case TCGETS:
+    case int(TCGETS2):
     case FIONREAD:
     case TIOCGWINSZ:
     case TIOCGPTN:
@@ -513,6 +519,9 @@ static bool ioctl_reads_user(int request)
     case TCSETS:
     case TCSETSW:
     case TCSETSF:
+    case TCSETS2:
+    case TCSETSW2:
+    case TCSETSF2:
     case TIOCSWINSZ:
     case TIOCSPTLCK:
     case TIOCSPGRP:
@@ -1877,7 +1886,7 @@ sys_(ioctl, int fd, int options, void *arg2)
     if (handle == NULL) return SYSCALL_FAULT_(EBADF);
 
     if (gfx_render_is_file(handle->node)) return gfx_render_ioctl(handle->node, uint32_t(options), arg2);
-    size_t arg_size = ioctl_arg_size(options);
+    size_t arg_size = ioctl_arg_size(options, process != NULL && process->linux_abi);
     void *karg = arg2;
     if (arg_size > 0)
     {
