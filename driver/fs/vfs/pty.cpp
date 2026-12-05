@@ -893,10 +893,20 @@ static errno_t pts_ioctl(void *handle, size_t request, void *arg)
             ret = -EFAULT;
             break;
         }
-        struct termios current = pair->term;
         if (linux_abi)
-            current.c_cflag = pty_linux_cflag_from_native(pair->term.c_cflag, pair->input_speed, pair->output_speed);
-        memcpy(arg, &current, sizeof(current));
+        {
+            auto *out = static_cast<LinuxTermios *>(arg);
+            out->iflag = pair->term.c_iflag;
+            out->oflag = pair->term.c_oflag;
+            out->cflag = pty_linux_cflag_from_native(pair->term.c_cflag, pair->input_speed, pair->output_speed);
+            out->lflag = pair->term.c_lflag;
+            out->line = pair->term.c_line;
+            memcpy(out->cc, pair->term.c_cc, sizeof(out->cc));
+        }
+        else
+        {
+            memcpy(arg, &pair->term, sizeof(pair->term));
+        }
         break;
     }
     case TCSETS:
@@ -908,11 +918,21 @@ static errno_t pts_ioctl(void *handle, size_t request, void *arg)
             break;
         }
         {
-            struct termios next = *(const struct termios *)arg;
+            struct termios next = pair->term;
             uint32_t input_speed = pair->input_speed;
             uint32_t output_speed = pair->output_speed;
             if (linux_abi)
             {
+                const auto *in = static_cast<const LinuxTermios *>(arg);
+                next.c_iflag = in->iflag;
+                next.c_oflag = in->oflag;
+                next.c_cflag = in->cflag;
+                next.c_lflag = in->lflag;
+                next.c_line = in->line;
+                memcpy(next.c_cc, in->cc, sizeof(in->cc));
+                if (sizeof(next.c_cc) > sizeof(in->cc))
+                    memset(next.c_cc + sizeof(in->cc), 0, sizeof(next.c_cc) - sizeof(in->cc));
+
                 if (!pty_linux_speeds_from_cflag(next.c_cflag, 0, 0, false, pair->input_speed,
                                                  pair->output_speed, &input_speed, &output_speed))
                 {
@@ -923,6 +943,7 @@ static errno_t pts_ioctl(void *handle, size_t request, void *arg)
             }
             else
             {
+                next = *(const struct termios *)arg;
                 output_speed = (next.c_cflag & B38400) ? 38400U : 0U;
                 input_speed = output_speed;
             }

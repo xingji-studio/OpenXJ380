@@ -436,7 +436,7 @@ static void mirror_linux_output_to_serial(const char *tag, const uint8_t *buffer
     }
 }
 
-static size_t ioctl_arg_size(int request)
+static size_t ioctl_arg_size(int request, bool linux_abi)
 {
     switch (request)
     {
@@ -452,7 +452,7 @@ static size_t ioctl_arg_size(int request)
     case TCSETS:
     case TCSETSW:
     case TCSETSF:
-        return sizeof(struct termios);
+        return linux_abi ? sizeof(LinuxTermios) : sizeof(struct termios);
     case TIOCGWINSZ:
     case TIOCSWINSZ:
         return sizeof(struct winsize);
@@ -1886,7 +1886,7 @@ sys_(ioctl, int fd, int options, void *arg2)
     if (handle == NULL) return SYSCALL_FAULT_(EBADF);
 
     if (gfx_render_is_file(handle->node)) return gfx_render_ioctl(handle->node, uint32_t(options), arg2);
-    size_t arg_size = ioctl_arg_size(options);
+    size_t arg_size = ioctl_arg_size(options, process != NULL && process->linux_abi);
     void *karg = arg2;
     if (arg_size > 0)
     {
