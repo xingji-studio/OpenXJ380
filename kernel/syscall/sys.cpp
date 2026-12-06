@@ -436,23 +436,153 @@ static void mirror_linux_output_to_serial(const char *tag, const uint8_t *buffer
     }
 }
 
-static size_t ioctl_arg_size(int request, bool linux_abi)
+// Linux x86-64 termios carries nineteen control characters.
+struct LinuxTermios
+{
+    uint32_t iflag, oflag, cflag, lflag;
+    uint8_t line, cc[19];
+};
+static_assert(sizeof(LinuxTermios) == 36, "Linux x86-64 termios ABI");
+
+// Linux x86-64 termios2 adds explicit input and output speeds.
+struct LinuxTermios2
+{
+    LinuxTermios term;
+    uint32_t ispeed, ospeed;
+};
+static_assert(sizeof(LinuxTermios2) == 44, "Linux x86-64 termios2 ABI");
+
+// Linux x86-64 uses 0x1000 for BOTHER, while XJ380 uses it for native B38400.
+static constexpr uint32_t LINUX_CBAUD = 0x0000100fU;
+static constexpr uint32_t LINUX_CIBAUD = 0x100f0000U;
+static constexpr uint32_t LINUX_BOTHER = 0x00001000U;
+static constexpr uint32_t LINUX_IBSHIFT = 16;
+
+struct LinuxBaudRate
+{
+    uint32_t code;
+    uint32_t speed;
+};
+
+static constexpr LinuxBaudRate LINUX_BAUD_RATES[] =
+{
+    {0x0000U, 0U},
+    {0x0001U, 50U},
+    {0x0002U, 75U},
+    {0x0003U, 110U},
+    {0x0004U, 134U},
+    {0x0005U, 150U},
+    {0x0006U, 200U},
+    {0x0007U, 300U},
+    {0x0008U, 600U},
+    {0x0009U, 1200U},
+    {0x000aU, 1800U},
+    {0x000bU, 2400U},
+    {0x000cU, 4800U},
+    {0x000dU, 9600U},
+    {0x000eU, 19200U},
+    {0x000fU, 38400U},
+    {0x1001U, 57600U},
+    {0x1002U, 115200U},
+    {0x1003U, 230400U},
+    {0x1004U, 460800U},
+    {0x1005U, 500000U},
+    {0x1006U, 576000U},
+    {0x1007U, 921600U},
+    {0x1008U, 1000000U},
+    {0x1009U, 1152000U},
+    {0x100aU, 1500000U},
+    {0x100bU, 2000000U},
+    {0x100cU, 2500000U},
+    {0x100dU, 3000000U},
+    {0x100eU, 3500000U},
+    {0x100fU, 4000000U},
+};
+
+static uint32_t linux_baud_speed(uint32_t code)
+{
+    for (const auto &rate : LINUX_BAUD_RATES)
+    {
+        if (rate.code == code) return rate.speed;
+    }
+    return 0;
+}
+
+static uint32_t linux_baud_code(uint32_t speed)
+{
+    for (const auto &rate : LINUX_BAUD_RATES)
+    {
+        if (rate.speed == speed) return rate.code;
+    }
+    return LINUX_BOTHER;
+}
+
+static int ioctl_termios(vfs_node_t node, uint32_t request, void *user_arg, bool linux_abi, bool extended)
+{
+    if (!user_arg) return -EFAULT;
+
+    page_directory_t *pagedir = current_user_pagedir();
+    TtyTermiosArg args = {};
+    LinuxTermios2 user = {};
+    const bool native = !linux_abi && !extended;
+    const size_t linux_size = extended ? sizeof(user) : sizeof(user.term);
+
+    if (request == TCGETS || request == TCGETS2)
+    {
+        int ret = vfs_ioctl(node, request, &args);
+        if (ret != EOK) return ret;
+        if (native)
+            return copy_to_user_pagedir(pagedir, user_arg, &args.term, sizeof(args.term)) ? EOK : -EFAULT;
+
+        user.term.iflag = args.term.c_iflag;
+        user.term.oflag = args.term.c_oflag;
+        user.term.cflag = args.term.c_cflag & ~(LINUX_CBAUD | LINUX_CIBAUD);
+        user.term.cflag |= linux_baud_code(args.output_speed);
+        if (args.input_speed != args.output_speed)
+            user.term.cflag |= linux_baud_code(args.input_speed) << LINUX_IBSHIFT;
+        user.term.lflag = args.term.c_lflag;
+        user.term.line = args.term.c_line;
+        memcpy(user.term.cc, args.term.c_cc, sizeof(user.term.cc));
+        user.ispeed = args.input_speed;
+        user.ospeed = args.output_speed;
+        return copy_to_user_pagedir(pagedir, user_arg, &user, linux_size) ? EOK : -EFAULT;
+    }
+
+    if (native)
+    {
+        if (!copy_from_user_pagedir(pagedir, &args.term, user_arg, sizeof(args.term))) return -EFAULT;
+        args.control_count = NCCS;
+        args.input_speed = args.output_speed = (args.term.c_cflag & B38400) ? 38400U : 0U;
+    }
+    else
+    {
+        if (!copy_from_user_pagedir(pagedir, &user, user_arg, linux_size)) return -EFAULT;
+        args.term.c_iflag = user.term.iflag;
+        args.term.c_oflag = user.term.oflag;
+        args.term.c_cflag = user.term.cflag & ~(LINUX_CBAUD | LINUX_CIBAUD);
+        args.term.c_lflag = user.term.lflag;
+        args.term.c_line = user.term.line;
+        memcpy(args.term.c_cc, user.term.cc, sizeof(user.term.cc));
+        args.control_count = extended ? sizeof(user.term.cc) : NCCS;
+
+        const uint32_t output_code = user.term.cflag & LINUX_CBAUD;
+        const uint32_t input_code = (user.term.cflag & LINUX_CIBAUD) >> LINUX_IBSHIFT;
+        args.output_speed = output_code == LINUX_BOTHER ? user.ospeed : linux_baud_speed(output_code);
+        args.input_speed = input_code == LINUX_BOTHER ? user.ispeed : linux_baud_speed(input_code);
+        args.keep_output_speed = !extended && output_code == LINUX_BOTHER;
+        if (input_code == 0) args.input_mode = TtyInputSpeed::FollowOutput;
+        else if (!extended && input_code == LINUX_BOTHER) args.input_mode = TtyInputSpeed::Keep;
+    }
+    return vfs_ioctl(node, request, &args);
+}
+
+static size_t ioctl_arg_size(int request)
 {
     switch (request)
     {
     case SIOCGIFNAME:
     case SIOCGIFINDEX:
         return sizeof(socket_ifreq_t);
-    case int(TCGETS2):
-    case TCSETS2:
-    case TCSETSW2:
-    case TCSETSF2:
-        return sizeof(LinuxTermios2);
-    case TCGETS:
-    case TCSETS:
-    case TCSETSW:
-    case TCSETSF:
-        return linux_abi ? sizeof(LinuxTermios) : sizeof(struct termios);
     case TIOCGWINSZ:
     case TIOCSWINSZ:
         return sizeof(struct winsize);
@@ -489,8 +619,6 @@ static bool ioctl_writes_user(int request)
     {
     case SIOCGIFNAME:
     case SIOCGIFINDEX:
-    case TCGETS:
-    case int(TCGETS2):
     case FIONREAD:
     case TIOCGWINSZ:
     case TIOCGPTN:
@@ -516,12 +644,6 @@ static bool ioctl_reads_user(int request)
     {
     case SIOCGIFNAME:
     case SIOCGIFINDEX:
-    case TCSETS:
-    case TCSETSW:
-    case TCSETSF:
-    case TCSETS2:
-    case TCSETSW2:
-    case TCSETSF2:
     case TIOCSWINSZ:
     case TIOCSPTLCK:
     case TIOCSPGRP:
@@ -1886,7 +2008,22 @@ sys_(ioctl, int fd, int options, void *arg2)
     if (handle == NULL) return SYSCALL_FAULT_(EBADF);
 
     if (gfx_render_is_file(handle->node)) return gfx_render_ioctl(handle->node, uint32_t(options), arg2);
-    size_t arg_size = ioctl_arg_size(options, process != NULL && process->linux_abi);
+    const bool linux_abi = process != NULL && process->linux_abi;
+    switch (uint32_t(options))
+    {
+    case TCGETS:
+    case TCSETS:
+    case TCSETSW:
+    case TCSETSF:
+        return ioctl_termios(handle->node, options, arg2, linux_abi, false);
+    case TCGETS2:
+    case TCSETS2:
+    case TCSETSW2:
+    case TCSETSF2:
+        return ioctl_termios(handle->node, options, arg2, linux_abi, true);
+    }
+
+    size_t arg_size = ioctl_arg_size(options);
     void *karg = arg2;
     if (arg_size > 0)
     {

@@ -115,26 +115,38 @@ typedef struct termios
     uint8_t  c_cc[NCCS];
 } termios_t;
 
-// Linux x86-64 termios carries nineteen control characters.
-struct LinuxTermios
-{
-    uint32_t iflag, oflag, cflag, lflag;
-    uint8_t line, cc[19];
-};
-static_assert(sizeof(LinuxTermios) == 36, "Linux x86-64 termios ABI");
-
-// Linux x86-64 termios2 carries nineteen control characters and explicit speeds.
 #define TCGETS2  0x802c542aU
 #define TCSETS2  0x402c542bU
 #define TCSETSW2 0x402c542cU
 #define TCSETSF2 0x402c542dU
-struct LinuxTermios2
+
+static_assert(sizeof(termios_t) == 40, "XJ380 termios ABI");
+
+enum class TtyInputSpeed { Set, Keep, FollowOutput };
+
+// Kernel argument shared by the terminal ioctl handlers.
+struct TtyTermiosArg
 {
-    uint32_t iflag, oflag, cflag, lflag;
-    uint8_t line, cc[19];
-    uint32_t ispeed, ospeed;
+    termios_t term;
+    uint32_t input_speed;
+    uint32_t output_speed;
+    TtyInputSpeed input_mode;
+    bool keep_output_speed;
+    uint8_t control_count;
+
+    // Resolve settings that depend on the current state while the device is locked.
+    void resolve(const termios_t &current, uint32_t current_input_speed, uint32_t current_output_speed)
+    {
+        if (keep_output_speed) output_speed = current_output_speed;
+        if (input_mode == TtyInputSpeed::Keep) input_speed = current_input_speed;
+        if (input_mode == TtyInputSpeed::FollowOutput) input_speed = output_speed;
+
+        term.c_cflag &= ~B38400;
+        if (output_speed == 38400U) term.c_cflag |= B38400;
+        for (unsigned int i = control_count; i < NCCS; i++)
+            term.c_cc[i] = current.c_cc[i];
+    }
 };
-static_assert(sizeof(LinuxTermios2) == 44, "Linux x86-64 termios2 ABI");
 
 typedef struct tty_virtual_device
 {
@@ -147,6 +159,7 @@ typedef struct tty_virtual_device
     uint64_t           height;
     termios_t          termios;
     bool               is_sigterm;
+    uint32_t           input_speed, output_speed;
 } tty_t;
 
 struct winsize
