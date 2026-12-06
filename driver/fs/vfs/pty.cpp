@@ -687,16 +687,9 @@ static errno_t pts_ioctl(void *handle, size_t request, void *arg)
 
     uint32_t req = (uint32_t)request;
     errno_t ret = EOK;
-    const bool wait_for_output = req == TCSETSW || req == TCSETSF || req == TCSETSW2 || req == TCSETSF2;
-    // Keep the lock from the empty-queue check through the termios update.
-    for (;;)
-    {
-        spin_lock(&pair->lock);
-        if (!wait_for_output || pair->ptr_master == 0 || pair->master_fds == 0) break;
-        spin_unlock(&pair->lock);
-        if (signals_pending_quick(get_current_task())) return -EINTR;
-        scheduler_yield();
-    }
+    // PTY writes go directly to the master's receive buffer.
+    // Termios drain requests can apply while that data is still unread.
+    spin_lock(&pair->lock);
     switch (req)
     {
     case TIOCGWINSZ:

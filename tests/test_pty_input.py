@@ -26,13 +26,16 @@ class PtyInputTests(unittest.TestCase):
         cls.tmp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(cls.tmp.cleanup)
         source = (ROOT / "driver/fs/vfs/pty.cpp").read_text(encoding="utf-8")
-        header = (ROOT / "include/pty.h").read_text(encoding="utf-8")
-        header = re.sub(r"^#(?:include|pragma).*\n", "", header, flags=re.M)
+        headers = "\n".join(
+            (ROOT / "include" / name).read_text(encoding="utf-8") for name in ("ioctl.h", "pty.h")
+        )
+        headers = re.sub(r"^#(?:include|pragma).*\n", "", headers, flags=re.M)
         constants = "\n".join(re.findall(r"^static constexpr uint8_t PTY_INPUT_.*", source, re.M))
         functions = "\n\n".join(function(source, name) for name in (
             "pty_termios_default", "pts_data_available", "pts_write_inner",
             "pty_cc_matches", "pty_echo_bytes", "pty_echo_control", "pty_echo_char", "pty_flush_input",
-            "pty_input_byte", "ptmx_write", "pts_read", "pty_set_termios", "pts_poll",
+            "pty_input_byte", "ptmx_write", "pts_read", "pts_write", "pty_set_termios",
+            "pts_ctrl_assign", "pts_ioctl", "pts_poll",
         ))
         program = r'''
 #include <cassert>
@@ -49,8 +52,11 @@ static int lock_count = 0, sent_signal = 0, sent_group = 0;
 static bool pending_signal = false;
 static void spin_lock(spin_t *lock) { assert(*lock == 0); *lock = 1; ++lock_count; }
 static void spin_unlock(spin_t *lock) { assert(*lock == 1); *lock = 0; --lock_count; }
-static void *get_current_task() { return nullptr; }
-static bool signals_pending_quick(void *) { return pending_signal; }
+struct TaskGroup { int pid; };
+struct Task { TaskGroup *parent_group; };
+using tcb_t = Task *;
+static tcb_t get_current_task() { return nullptr; }
+static bool signals_pending_quick(tcb_t) { return pending_signal; }
 static void scheduler_yield() { assert(lock_count == 0); assert(!"unexpected blocking operation"); }
 static void signal_send_group(int group, int sig) {
     assert(lock_count == 0); sent_group = group; sent_signal = sig;
@@ -59,7 +65,7 @@ template<class... T> static void unused(T...) {}
 #define UNUSED(...) unused(__VA_ARGS__)
 #define MIN(a,b) std::min((a),(b))
 #define VFS_STATUS_FAILED (-1)
-#define ONLCR 4
+#define EOK 0
 #define SIGINT 2
 #define SIGQUIT 3
 #define SIGTSTP 20
@@ -68,7 +74,7 @@ template<class... T> static void unused(T...) {}
 #define EPOLLHUP 16
 '''
         program += f'\n#include "{(ROOT / "include/tty.h").as_posix()}"\n'
-        program += header + "\n" + constants + "\n" + functions
+        program += headers + "\n" + constants + "\n" + functions
         program += r'''
 static pty_handle_t pair;
 static uint8_t master[PTY_BUFF_SIZE], slave[PTY_BUFF_SIZE];
@@ -135,6 +141,30 @@ int main(int argc, char **argv) {
         pty_set_termios(&pair, &canon, false); assert(receive() == "typeahead");
         send("discard\n"); pty_set_termios(&pair, &canon, true);
         assert(pair.ptr_slave == 0 && pts_data_available(&pair) == 0);
+    } else if (test == "termios_drain") {
+        const unsigned requests[] = {TCSETSW, TCSETSF, TCSETSW2, TCSETSF2};
+        for (unsigned request : requests) {
+            reset();
+            pair.term.c_lflag &= ~ECHO;
+            send("typeahead\n");
+            assert(pts_write(&pair, "x\n", 0, 2) == 2);
+            assert(echo() == "x\r\n");
+
+            TtyTermiosArg next{};
+            next.term = pair.term;
+            next.term.c_oflag &= ~OPOST;
+            next.control_count = NCCS;
+            assert(pts_ioctl(&pair, request, &next) == 0);
+
+            assert(echo() == "x\r\n");
+            assert(pts_write(&pair, "\n", 0, 1) == 1);
+            assert(echo() == "x\r\n\n");
+            if (request == TCSETSF || request == TCSETSF2) {
+                assert(pts_data_available(&pair) == 0);
+            } else {
+                assert(receive() == "typeahead\n");
+            }
+        }
     } else if (test == "long_line") {
         pair.term.c_lflag &= ~ECHO;
         send(std::string(PTY_BUFF_SIZE + 100, 'x')); assert(pair.ptr_slave == PTY_BUFF_SIZE - 1);
@@ -173,6 +203,9 @@ int main(int argc, char **argv) {
         ):
             with self.subTest(case=case):
                 subprocess.run([str(self.binary), case], check=True, timeout=10)
+
+    def test_termios_drain_with_unread_master_output(self):
+        subprocess.run([str(self.binary), "termios_drain"], check=True, timeout=10)
 
 
 if __name__ == "__main__":
