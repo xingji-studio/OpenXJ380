@@ -6,6 +6,7 @@
 #include <input_method.h>
 #include <syscall/syscall.h>
 #include <syscall/fd_lifetime.h>
+#include <syscall/linux_sandbox_dispatch.h>
 #include <syscall/unix_message.h>
 #include <syscall/seccomp.h>
 #include <procfs.h>
@@ -32,6 +33,7 @@
 #include <mm/uaccess.h>
 #include <mm/hhdm.h>
 #include "../build_settings.h"
+#include <net/linux_net_scope.h>
 #include <net/socket.h>
 #include <net/unixsock.h>
 #include <pipe.h>
@@ -59,6 +61,34 @@ static constexpr size_t USER_POLL_MAX        = FD_SETSIZE;
 
 static void epoll_close_node(vfs_node_t node);
 
+static bool linux_desktop_sandbox_trace(tcb_t task)
+{
+    return task && task->parent_group && task->parent_group->linux_abi &&
+        (!strcmp(task->parent_group->name, "ChatGPT") ||
+         !strcmp(task->parent_group->name, "browser_crashpad_handler") ||
+         !strcmp(task->parent_group->name, "sh") ||
+         !strcmp(task->parent_group->name, "readlink") ||
+         !strcmp(task->parent_group->name, "dirname"));
+}
+
+static uint64_t linux_desktop_sandbox_clone(uint64_t flags, uint64_t stack, int *parent_tid, int *child_tid,
+                                            uint64_t tls, X64_REGS *registers)
+{
+    uint64_t result = thread_clone(registers, flags, stack, parent_tid, child_tid, tls);
+    tcb_t task = get_current_task();
+    if (linux_desktop_sandbox_trace(task) && (flags & 0x70000000ULL))
+    {
+        const LinuxAbiIds ids = linux_task_abi_ids(*task->parent_group, task->linux_credential);
+        try_write_serial_fmt("[codex-sandbox] clone pid=%llu flags=%llx uid=%u gid=%u restricted=%u result=%lld\n",
+                             (unsigned long long)task->parent_group->pid,
+                             (unsigned long long)flags,
+                             ids.uid.effective, ids.gid.effective,
+                             task_fs_is_restricted(task) ? 1U : 0U,
+                             (long long)result);
+    }
+    return result;
+}
+
 bool linux_scoped_fs_syscall_allowed(uint64_t number)
 {
     // Only admit syscalls that use the retained root, or use no filesystem
@@ -84,7 +114,8 @@ bool linux_scoped_fs_syscall_allowed(uint64_t number)
     case SYS_PRLIMIT64:
     case SYS_GETTIMEOFDAY: case SYS_CLOCK_GETTIME: case SYS_CLOCK_GETRES:
     case SYS_NANOSLEEP: case SYS_CLOCK_NANOSLEEP:
-    case SYS_RT_SIGACTION: case SYS_RT_SIGPROCMASK: case SYS_RT_SIGRETURN: case SYS_SIGALTSTACK:
+    case SYS_RT_SIGACTION: case SYS_RT_SIGPROCMASK: case SYS_RT_SIGRETURN: case SYS_RT_SIGTIMEDWAIT:
+    case SYS_RT_TGSIGQUEUEINFO: case SYS_SIGALTSTACK:
     case SYS_PRCTL: case SYS_ARCH_PRCTL: case SYS_SECCOMP:
     case SYS_MMAP: case SYS_MPROTECT: case SYS_MUNMAP: case SYS_BRK:
     case SYS_MREMAP: case SYS_MINCORE: case SYS_MADVISE:
@@ -100,6 +131,52 @@ bool linux_scoped_fs_syscall_allowed(uint64_t number)
     default:
         return false;
     }
+}
+
+bool linux_syscall_in_namespace(const thread_control_block *task)
+{
+    return task && (linux_credential_user_namespace(task->linux_credential) ||
+                    linux_process_scope(task->parent_group) || linux_process_net_scope(task->parent_group));
+}
+
+bool linux_sandbox_blocks_syscall(thread_control_block *task, uint64_t number, X64_REGS *regs)
+{
+    if (task && task->parent_group && task->linux_seccomp)
+    {
+        const linux_seccomp_data data = {
+            static_cast<int32_t>(number),
+            0xc000003eU, // AUDIT_ARCH_X86_64
+            regs->rip,
+            {regs->rdi, regs->rsi, regs->rdx, regs->r10, regs->r8, regs->r9},
+        };
+        LinuxSeccompDecision decision = seccomp_chain_evaluate(task->linux_seccomp, &data);
+        if (decision.action == LINUX_SECCOMP_ERRNO)
+        {
+            regs->rax = static_cast<uint64_t>(-static_cast<int64_t>(decision.data));
+            return true;
+        }
+        if (decision.action == LINUX_SECCOMP_TRAP)
+        {
+            // Preserve the original syscall registers in the synchronous frame.
+            if (!signal_deliver_seccomp_trap(regs, data, decision.data))
+                kill_proc(task->parent_group, process_signal_exit(SIGSYS), true);
+            return true;
+        }
+        if (decision.action == LINUX_SECCOMP_KILL_PROCESS || decision.action == LINUX_SECCOMP_KILL_THREAD)
+        {
+            // Until per-thread termination is supported here, both kill
+            // actions terminate the process and suppress the syscall.
+            kill_proc_deferred(task->parent_group, process_signal_exit(SIGSYS));
+            regs->rax = static_cast<uint64_t>(-EPERM);
+            return true;
+        }
+    }
+    if (task_fs_is_restricted(task) && !linux_scoped_fs_syscall_allowed(number))
+    {
+        regs->rax = static_cast<uint64_t>(-EPERM);
+        return true;
+    }
+    return false;
 }
 
 static bool checked_add_size(size_t a, size_t b, size_t *out)
@@ -1075,12 +1152,27 @@ static uint64_t open_user_path_at(int dirfd, char *user_path, uint64_t flags, ui
     int ret = copy_string_from_user(&kpath, user_path, USER_PATH_MAX);
     if (ret < 0) return SYSCALL_FAULT_((int)-ret);
 
+    constexpr uint64_t tmpfile_bit = O_TMPFILE & ~O_DIRECTORY;
+    if (flags & tmpfile_bit)
+    {
+        if (flags & O_PATH) flags &= ~tmpfile_bit;
+        else
+        {
+            free(kpath);
+            if ((flags & O_TMPFILE) != O_TMPFILE || (flags & O_CREAT) || !(flags & O_ACCMODE))
+                return SYSCALL_FAULT_(EINVAL);
+            // The VFS cannot create unnamed inodes. Let callers fall back to a
+            // named temporary file instead of giving them a directory descriptor.
+            return SYSCALL_FAULT_(EOPNOTSUPP);
+        }
+    }
+
     tcb_t task = get_current_task();
     if (task_fs_is_restricted(task))
     {
         // Name-based creation and truncation do not yet have a scoped VFS
         // transaction. Existing files are opened through their lookup pin.
-        if ((flags & (O_CREAT | O_TRUNC)) || (flags & O_TMPFILE) == O_TMPFILE)
+        if (flags & (O_CREAT | O_TRUNC))
         {
             free(kpath);
             return SYSCALL_FAULT_(EOPNOTSUPP);
@@ -1124,11 +1216,18 @@ static uint64_t open_user_path_at(int dirfd, char *user_path, uint64_t flags, ui
         return result;
     }
 
+    const bool sandbox_map = !strcmp(kpath, "/proc/self/uid_map") || !strcmp(kpath, "/proc/self/gid_map") ||
+                             !strcmp(kpath, "/proc/self/setgroups");
+    const bool sandbox_trace = sandbox_map && linux_desktop_sandbox_trace(task);
     char *resolved = at_resolve_pathname(dirfd, kpath);
     free(kpath);
     if (!resolved) return SYSCALL_FAULT_(permissions_file_error() ? vfs_last_error() : ENOENT);
 
     uint64_t open_ret = open_kernel_path(resolved, flags, mode);
+    if (sandbox_trace)
+        try_write_serial_fmt("[codex-sandbox] open-map pid=%llu path=%s flags=%llx result=%lld\n",
+                             (unsigned long long)task->parent_group->pid, resolved,
+                             (unsigned long long)flags, (long long)open_ret);
     free(resolved);
     return open_ret;
 }
@@ -1218,6 +1317,10 @@ sys_(write, int fd, uint8_t *buffer, size_t size)
     if (procfs_is_linux_id_map_node(handle->node, kind))
     {
         int ret = write_linux_id_map(operation, handle, buffer, size);
+        if (linux_desktop_sandbox_trace(get_current_task()))
+            try_write_serial_fmt("[codex-sandbox] write-map pid=%llu kind=%u size=%llu result=%d\n",
+                                 (unsigned long long)process->pid, unsigned(kind),
+                                 (unsigned long long)size, ret);
         return ret < 0 ? SYSCALL_FAULT_(-ret) : uint64_t(ret);
     }
     if (handle->node->type & file_socket)
@@ -1787,13 +1890,58 @@ sys_(wait4, unsigned long pid_value, int *status, int options, void *rusage)
     static constexpr int LINUX_WNOHANG    = 1;
     static constexpr int LINUX_WUNTRACED  = 2;
     static constexpr int LINUX_WCONTINUED = 8;
+    static constexpr int LINUX_WALL       = 0x40000000;
 
     pcb_t parent = get_current_task()->parent_group;
     long  pid    = (long)(int32_t)(uint32_t)pid_value;
     bool  trace  = trace_xbps_wait_task();
     (void)rusage;
     if (parent == NULL || parent->child_pcb == NULL) return SYSCALL_FAULT_(ECHILD);
-    if ((options & ~(LINUX_WNOHANG | LINUX_WUNTRACED | LINUX_WCONTINUED)) != 0) return SYSCALL_FAULT_(EINVAL);
+    if ((options & ~(LINUX_WNOHANG | LINUX_WUNTRACED | LINUX_WCONTINUED | LINUX_WALL)) != 0 ||
+        ((options & LINUX_WALL) && !parent->linux_abi)) return SYSCALL_FAULT_(EINVAL);
+
+    // Crashpad consumes the attach stop as a waitable event. Claim the event
+    // before copying status so concurrent waiters cannot consume it twice;
+    // a bad user pointer returns ownership to the tracer for a later retry.
+    int32_t traced_pid = 0;
+    int traced_status = 0;
+    bool traced_event = false;
+    if ((options & LINUX_WALL) && pcb_group_queue)
+    {
+        spin_lock(&pcb_group_queue->lock);
+        if (__atomic_load_n(&parent->linux_ptrace_wait_pending, __ATOMIC_ACQUIRE) == 1 &&
+            parent->linux_ptrace_wait_pid > 0 &&
+            (pid == -1 || pid == parent->linux_ptrace_wait_pid))
+        {
+            traced_pid = parent->linux_ptrace_wait_pid;
+            traced_status = parent->linux_ptrace_wait_status;
+            __atomic_store_n(&parent->linux_ptrace_wait_pending, 2, __ATOMIC_RELEASE);
+            traced_event = true;
+        }
+        spin_unlock(&pcb_group_queue->lock);
+    }
+    if (traced_event)
+    {
+        if (status != NULL &&
+            !copy_to_user_pagedir(parent->pagedir, status, &traced_status, sizeof(traced_status)))
+        {
+            spin_lock(&pcb_group_queue->lock);
+            if (__atomic_load_n(&parent->linux_ptrace_wait_pending, __ATOMIC_ACQUIRE) == 2)
+                __atomic_store_n(&parent->linux_ptrace_wait_pending, 1, __ATOMIC_RELEASE);
+            spin_unlock(&pcb_group_queue->lock);
+            return SYSCALL_FAULT_(EFAULT);
+        }
+        spin_lock(&pcb_group_queue->lock);
+        if (__atomic_load_n(&parent->linux_ptrace_wait_pending, __ATOMIC_ACQUIRE) == 2)
+        {
+            parent->linux_ptrace_wait_pid = 0;
+            parent->linux_ptrace_wait_status = 0;
+            __atomic_store_n(&parent->linux_ptrace_wait_pending, 0, __ATOMIC_RELEASE);
+        }
+        spin_unlock(&pcb_group_queue->lock);
+        return traced_pid;
+    }
+
     // Capture group selection once at syscall entry, including concurrent
     // setpgid by another thread. Child matching never follows a stale PCB.
     size_t selected_group = __atomic_load_n(&parent->process_group_id, __ATOMIC_ACQUIRE);
@@ -1845,6 +1993,88 @@ sys_(wait4, unsigned long pid_value, int *status, int options, void *rusage)
         // Sleep with no borrowed child pointer or lifetime gate held.
         scheduler_sleep_ns(1000000ULL);
     }
+}
+
+sys_(ptrace, unsigned long request, int32_t pid, void *addr, unsigned long data)
+{
+    static constexpr unsigned long LINUX_PTRACE_ATTACH = 16;
+    static constexpr unsigned long LINUX_PTRACE_DETACH = 17;
+    (void)addr;
+
+    tcb_t task = get_current_task();
+    pcb_t tracer = task ? task->parent_group : NULL;
+    if (!task || !tracer || !tracer->linux_abi) return SYSCALL_FAULT_(ENOSYS);
+    if (pid <= 0) return SYSCALL_FAULT_(ESRCH);
+    if (request != LINUX_PTRACE_ATTACH && request != LINUX_PTRACE_DETACH) return SYSCALL_FAULT_(EIO);
+    if (request == LINUX_PTRACE_DETACH && data != 0) return SYSCALL_FAULT_(EIO);
+    if (!pcb_group_queue) return SYSCALL_FAULT_(ESRCH);
+
+    const LinuxPidNamespace *observer = linux_process_scope(tracer);
+    int64_t result = -ESRCH;
+    bool reschedule = false;
+    char target_name[sizeof(tracer->name)] = {};
+
+    // PID translation, same-user permission and the attach/detach state
+    // transition share the process-list lock. No user copy or wait occurs
+    // while that lock is held.
+    spin_lock(&pcb_group_queue->lock);
+    pcb_t target = NULL;
+    queue_foreach(pcb_group_queue, node)
+    {
+        pcb_t candidate = static_cast<pcb_t>(node->data);
+        if (!candidate || candidate == tracer || candidate->status == DEATH || candidate->status == OUT ||
+            candidate->status == ZOMBIE || linux_process_pid(candidate, observer) != pid) continue;
+        target = candidate;
+        break;
+    }
+
+    if (target)
+    {
+        strncpy(target_name, target->name, sizeof(target_name) - 1);
+        if (request == LINUX_PTRACE_ATTACH)
+        {
+            const uint32_t tracer_uid = user_uid(&tracer->permission_user);
+            const uint32_t target_uid = user_uid(&target->permission_user);
+            if (tracer_uid != 0 && tracer_uid != target_uid) result = -EPERM;
+            else if (target->linux_ptrace_tracer_pid != 0 || tracer->linux_ptrace_wait_pending != 0) result = -EPERM;
+            else
+            {
+                target->linux_ptrace_tracer_pid = tracer->pid;
+                target->linux_ptrace_saved_status = __atomic_load_n(&target->status, __ATOMIC_ACQUIRE);
+                __atomic_store_n(&target->status, FUTEX, __ATOMIC_RELEASE);
+                tracer->linux_ptrace_wait_pid = pid;
+                tracer->linux_ptrace_wait_status = (SIGSTOP << 8) | 0x7f;
+                __atomic_store_n(&tracer->linux_ptrace_wait_pending, 1, __ATOMIC_RELEASE);
+                result = 0;
+                reschedule = true;
+            }
+        }
+        else if (target->linux_ptrace_tracer_pid != tracer->pid) result = -ESRCH;
+        else
+        {
+            target->linux_ptrace_tracer_pid = 0;
+            if (target->status == FUTEX)
+                __atomic_store_n(&target->status, static_cast<TaskStatus>(target->linux_ptrace_saved_status),
+                                 __ATOMIC_RELEASE);
+            target->linux_ptrace_saved_status = 0;
+            if (tracer->linux_ptrace_wait_pid == pid)
+            {
+                tracer->linux_ptrace_wait_pid = 0;
+                tracer->linux_ptrace_wait_status = 0;
+                __atomic_store_n(&tracer->linux_ptrace_wait_pending, 0, __ATOMIC_RELEASE);
+            }
+            result = 0;
+            reschedule = true;
+        }
+    }
+    spin_unlock(&pcb_group_queue->lock);
+
+    if (reschedule)
+        for (unsigned cpu = 0; cpu < get_cpu_num(); ++cpu) scheduler_request_reschedule(cpu);
+
+    write_serial_fmt("LINUX_PTRACE task=%s request=%lu pid=%d target=%s result=%lld\n", task->name,
+                     request, pid, target_name, (long long)result);
+    return static_cast<uint64_t>(result);
 }
 
 // Linux x86-64 siginfo has a 16-byte header and a 112-byte payload. The
@@ -4441,6 +4671,71 @@ sys_(rt_sigprocmask, int how, sigset_t *set, sigset_t *oldset)
     return syscall_ssetmask(how, set, oldset);
 }
 
+struct LinuxRtSiginfo
+{
+    int32_t number, error, code;
+    uint8_t payload[116];
+};
+static_assert(sizeof(LinuxRtSiginfo) == 128, "Linux siginfo ABI size");
+
+sys_(rt_sigtimedwait, sigset_t *set_user, void *info_user, const struct timespec *timeout_user, size_t sigsetsize)
+{
+    tcb_t task = get_current_task();
+    if (!task || !task->parent_group || !task->parent_group->linux_abi) return SYSCALL_FAULT_(EINVAL);
+    if (!set_user || sigsetsize != sizeof(sigset_t)) return SYSCALL_FAULT_(EINVAL);
+
+    page_directory_t *pagedir = task->parent_group->pagedir;
+    sigset_t wait_set = 0;
+    if (!copy_from_user_pagedir(pagedir, &wait_set, set_user, sizeof(wait_set))) return SYSCALL_FAULT_(EFAULT);
+    wait_set &= ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)));
+
+    bool finite = timeout_user != nullptr;
+    uint64_t timeout_ns = 0;
+    if (finite)
+    {
+        struct timespec timeout = {};
+        if (!copy_from_user_pagedir(pagedir, &timeout, timeout_user, sizeof(timeout))) return SYSCALL_FAULT_(EFAULT);
+        bool valid = false;
+        timeout_ns = timespec_to_ns_checked(&timeout, &valid);
+        if (!valid) return SYSCALL_FAULT_(EINVAL);
+    }
+    const uint64_t started = nanoTime();
+    for (;;)
+    {
+        uint64_t pending = __atomic_load_n(&task->signal, __ATOMIC_ACQUIRE);
+        uint64_t matching = pending & wait_set;
+        for (int signal_number = 1; signal_number <= 64; ++signal_number)
+        {
+            const uint64_t bit = 1ULL << (signal_number - 1);
+            if (!(matching & bit)) continue;
+
+            __atomic_fetch_and(&task->signal, ~bit, __ATOMIC_ACQ_REL);
+            if (info_user)
+            {
+                LinuxRtSiginfo info = {};
+                info.number = signal_number;
+                if (!copy_to_user_pagedir(pagedir, info_user, &info, sizeof(info)))
+                {
+                    __atomic_fetch_or(&task->signal, bit, __ATOMIC_RELEASE);
+                    return SYSCALL_FAULT_(EFAULT);
+                }
+            }
+            return signal_number;
+        }
+
+        if (signals_pending_quick(task)) return SYSCALL_FAULT_(EINTR);
+        uint64_t sleep_ns = 10000000ULL;
+        if (finite)
+        {
+            const uint64_t now = nanoTime();
+            const uint64_t elapsed = now >= started ? now - started : UINT64_MAX;
+            if (elapsed >= timeout_ns) return SYSCALL_FAULT_(EAGAIN);
+            if (timeout_ns - elapsed < sleep_ns) sleep_ns = timeout_ns - elapsed;
+        }
+        scheduler_sleep_ns(sleep_ns);
+    }
+}
+
 sys_(rt_sigaction, int sig, sigaction_t *action, sigaction_t *oldaction, size_t sigsetsize)
 {
     if (sigsetsize < sizeof(sigset_t)) return SYSCALL_FAULT_(EINVAL);
@@ -4456,6 +4751,25 @@ sys_(kill, int pid, int sig)
 sys_(tgkill, int tgid, int tid, int sig)
 {
     return signal_linux_tgkill(get_current_task()->parent_group, tgid, tid, sig);
+}
+
+sys_(rt_tgsigqueueinfo, int tgid, int tid, int sig, const void *info_user)
+{
+    tcb_t task = get_current_task();
+    if (!task || !task->parent_group || !task->parent_group->linux_abi) return SYSCALL_FAULT_(EINVAL);
+    if (sig <= 0 || sig > 64) return SYSCALL_FAULT_(EINVAL);
+    if (!info_user) return SYSCALL_FAULT_(EFAULT);
+
+    LinuxRtSiginfo info = {};
+    if (!copy_from_user_pagedir(task->parent_group->pagedir, &info, info_user, sizeof(info)))
+        return SYSCALL_FAULT_(EFAULT);
+    if (info.number != sig) return SYSCALL_FAULT_(EINVAL);
+    if (info.code > 0) return SYSCALL_FAULT_(EPERM);
+
+    // The current pending-signal ABI is a coalescing bitmap. Retain the
+    // thread-targeting and permission checks while preserving the supplied
+    // siginfo layout for validation at this boundary.
+    return signal_linux_tgkill(task->parent_group, tgid, tid, sig);
 }
 
 extern fd_file_handle *fd_dup(fd_file_handle *src);
@@ -4593,7 +4907,7 @@ sys_(fork)
 
 sys_(clone, uint64_t flags, uint64_t stack, int *parent_tid, int *child_tid, uint64_t tls)
 {
-    return thread_clone(regs, flags, stack, parent_tid, child_tid, tls);
+    return linux_desktop_sandbox_clone(flags, stack, parent_tid, child_tid, tls, regs);
 }
 
 sys_(clone3, struct clone_args *cl_args, size_t size)
@@ -4627,12 +4941,18 @@ sys_(clone3, struct clone_args *cl_args, size_t size)
     int     *child_tid  = (args.child_tid != 0)  ? (int *)(uintptr_t)args.child_tid  : NULL;
     uint64_t tls        = args.tls;
 
-    return thread_clone(regs, flags, stack, parent_tid, child_tid, tls);
+    return linux_desktop_sandbox_clone(flags, stack, parent_tid, child_tid, tls, regs);
 }
 
 sys_(unshare, uint64_t flags)
 {
-    return process_unshare_user_namespace(flags);
+    uint64_t result = process_unshare_user_namespace(flags);
+    tcb_t task = get_current_task();
+    if (linux_desktop_sandbox_trace(task))
+        try_write_serial_fmt("[codex-sandbox] unshare pid=%llu flags=%llx result=%lld\n",
+                             (unsigned long long)task->parent_group->pid,
+                             (unsigned long long)flags, (long long)result);
+    return result;
 }
 
 sys_(get_tid)
@@ -5612,8 +5932,8 @@ sys_(access, char *filename)
     if (!strncmp(path, "/proc/self/ns/", sizeof("/proc/self/ns/") - 1))
     {
         tcb_t task = get_current_task();
-        if (task && task->parent_group && !strcmp(task->parent_group->name, "code"))
-            try_write_serial_fmt("[linux-ns-access] pid=%llu path=%s ret=%lld\n",
+        if (linux_desktop_sandbox_trace(task))
+            try_write_serial_fmt("[codex-sandbox] access-ns pid=%llu path=%s ret=%lld\n",
                                  task->parent_group->pid, path, (long long)stat_ret);
     }
     free(path);
@@ -5981,7 +6301,21 @@ sys_(chroot, char *path)
 {
     tcb_t task = get_current_task();
     if (!task || !task->parent_group || !task->parent_group->linux_abi) return SYSCALL_FAULT_(ENOSYS);
-    if (!linux_task_can_chroot(*task->parent_group, task->linux_credential)) return SYSCALL_FAULT_(EPERM);
+    const bool sandbox_trace = linux_desktop_sandbox_trace(task);
+    if (sandbox_trace)
+    {
+        const LinuxAbiIds ids = linux_task_abi_ids(*task->parent_group, task->linux_credential);
+        try_write_serial_fmt("[codex-sandbox] chroot-attempt pid=%llu uid=%u restricted=%u\n",
+                             (unsigned long long)task->parent_group->pid, ids.uid.effective,
+                             task_fs_is_restricted(task) ? 1U : 0U);
+    }
+    if (!linux_task_can_chroot(*task->parent_group, task->linux_credential))
+    {
+        if (sandbox_trace)
+            try_write_serial_fmt("[codex-sandbox] chroot-denied pid=%llu reason=capability\n",
+                                 (unsigned long long)task->parent_group->pid);
+        return SYSCALL_FAULT_(EPERM);
+    }
     if (path == NULL) return SYSCALL_FAULT_(EINVAL);
 
     char *kpath = NULL;
@@ -6007,12 +6341,23 @@ sys_(chroot, char *path)
         node = vfs_open_scoped(paths.root(), paths.cwd(), kpath, true);
         if (!node) error = -vfs_last_error();
     }
-    free(kpath);
-    if (error) return SYSCALL_FAULT_(-error);
+    if (error)
+    {
+        if (sandbox_trace)
+            try_write_serial_fmt("[codex-sandbox] chroot-result pid=%llu path=%s result=%d\n",
+                                 (unsigned long long)task->parent_group->pid, kpath, error);
+        free(kpath);
+        return SYSCALL_FAULT_(-error);
+    }
 
     if (!(node->type & file_dir)) error = -ENOTDIR;
     else if (!vfs_check_access(node, NULL, IME_FILE_LIST)) error = -vfs_last_error();
     else error = task_fs_set_root(task, paths, node);
+    if (sandbox_trace)
+        try_write_serial_fmt("[codex-sandbox] chroot-result pid=%llu path=%s result=%d restricted=%u\n",
+                             (unsigned long long)task->parent_group->pid, kpath, error,
+                             task_fs_is_restricted(task) ? 1U : 0U);
+    free(kpath);
     vfs_close(node);
     return error ? SYSCALL_FAULT_(-error) : 0;
 }

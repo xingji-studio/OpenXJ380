@@ -585,13 +585,17 @@ native UID/GID pair under the permission lock. Procfs copies explicit IDs while
 holding the thread queue lock; it reads the native fallback after unlocking.
 Exec preserves the survivor's reference and detaches retired siblings' references
 under the queue lock. Final release belongs outside spin locks, after rollback
-or after a TCB is withdrawn or quiesced. No user syscall creates a user
-namespace yet. For a running thread already holding a noninitial credential,
-`capset` copies and validates its complete request, then prepares an immutable
-replacement before taking the thread queue lock. Only that thread can replace
-its own reference. Save and restore IRQ state around the short locked swap, and
-release the old reference outside the lock. Other threads' references stay
-unchanged.
+or after a TCB is withdrawn or quiesced. Supported `CLONE_NEWUSER` and
+`unshare(CLONE_NEWUSER)` operations derive a child credential from the
+authenticated non-root session and retain the existing filesystem context,
+including any restricted root. Namespace capabilities affect credential checks;
+they do not replace that root. A later `chroot` still resolves inside the
+retained root and `task_fs_set_root` accepts only a descendant. For a running
+thread already holding a noninitial credential, `capset` copies and validates
+its complete request, then prepares an immutable replacement before taking the
+thread queue lock. Only that thread can replace its own reference. Save and
+restore IRQ state around the short locked swap, and release the old reference
+outside the lock. Other threads' references stay unchanged.
 
 An explicit credential owns its user namespace, and each namespace owns its
 parent. A map open description retains the opening credential, so neither the

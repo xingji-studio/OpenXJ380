@@ -9,6 +9,7 @@
 #include <fs/vfs/vfs.h>
 #include <input_method.h>
 #include <krlibc.h>
+#include <proto.hpp>
 #include <stdio.h>
 
 // The product implements the trusted notification UI. The standalone provider
@@ -158,15 +159,26 @@ static uint64_t launch_principal_locked(pcb_t parent, ProcessCredentialSource so
 void permissions_process_init(pcb_t process, pcb_t parent, ProcessCredentialSource source)
 {
     tcb_t origin = get_current_task();
+    uint64_t active_principal = 0, parent_principal = 0;
+    bool active = false;
     spin_lock(&permission_lock);
     launch_user_locked(&process->permission_user, parent, source);
     process->linux_session_principal = launch_principal_locked(parent, source, origin);
+    active_principal = authenticated_session;
+    active = user_session_is_ready();
+    parent_principal = parent ? parent->linux_session_principal : 0;
     process->permission_revision = 1;
     process->permission_file_dialog = false;
     if (source == XPCS_INHERIT && parent && parent != kernel_group)
         memcpy(process->permission_directory, parent->permission_directory, sizeof(process->permission_directory));
     else process->permission_directory[0] = 0;
     spin_unlock(&permission_lock);
+    if (source == XPCS_AUTHENTICATED_SESSION || !strcmp(process->name, "linux-gui") ||
+        !strcmp(process->name, "elfrun") || !strcmp(process->name, "launcher"))
+        try_write_serial_fmt("[session-principal] process=%s source=%u parent=%u current=%u active=%u assigned=%u kernel-origin=%u\n",
+                             process->name, unsigned(source), parent_principal != 0, active_principal != 0, active,
+                             process->linux_session_principal != 0,
+                             origin && origin->task_level == TASK_KERNEL_LEVEL && origin->parent_group == kernel_group);
 }
 
 LinuxLegacyIds permissions_linux_legacy_ids(const process_control_block &process)

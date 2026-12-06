@@ -365,6 +365,7 @@ static int read_elf_file_range(vfs_node_t file, uint64_t offset, void *output, s
 
 struct ElfVfsSource
 {
+    static constexpr size_t TRANSFER_BYTES = 1024 * 1024;
     vfs_node_t file;
     uint64_t size;
     uint8_t *cache = nullptr;
@@ -390,7 +391,7 @@ struct ElfVfsSource
         // bounded, without putting a large buffer on the loader's kernel stack.
         while (length)
         {
-            size_t count = min(length, (size_t)65536);
+            size_t count = min(length, TRANSFER_BYTES);
             if (length <= PAGE_SIZE)
             {
                 if (!source.cache)
@@ -522,9 +523,12 @@ static int load_user_elf_image(ElfImageReader &image, pcb_t group, const char *n
     {
         Elf64_Phdr *programs = nullptr;
         uint8_t *transfer = nullptr;
+        uint64_t transfer_physical = 0;
+        size_t transfer_pages = 0;
         ~LoadBuffers()
         {
-            free(transfer);
+            if (transfer_physical) free_frames(transfer_physical, transfer_pages);
+            else free(transfer);
             free(programs);
         }
     } buffers;
@@ -583,8 +587,26 @@ static int load_user_elf_image(ElfImageReader &image, pcb_t group, const char *n
         return -ENOEXEC;
     }
 
-    static constexpr size_t ELF_TRANSFER_BYTES = 65536;
-    buffers.transfer = (uint8_t *)malloc(ELF_TRANSFER_BYTES);
+    size_t transfer_bytes = 64 * 1024;
+    const size_t preferred_transfers[] = {ElfVfsSource::TRANSFER_BYTES, 128 * 1024};
+    for (size_t bytes : preferred_transfers)
+    {
+        // A contiguous, page-aligned buffer lets the block layer DMA a full
+        // ext4 read run directly. Fall back to smaller buffers under pressure.
+        if (file_size < bytes) continue;
+        uint64_t physical = alloc_frames(bytes / PAGE_SIZE);
+        if (!physical) continue;
+        if (void *buffer = phys_to_virt(physical))
+        {
+            buffers.transfer = static_cast<uint8_t *>(buffer);
+            buffers.transfer_physical = physical;
+            buffers.transfer_pages = bytes / PAGE_SIZE;
+            transfer_bytes = bytes;
+            break;
+        }
+        free_frames(physical, bytes / PAGE_SIZE);
+    }
+    if (!buffers.transfer) buffers.transfer = (uint8_t *)malloc(transfer_bytes);
     if (!buffers.transfer) return -ENOMEM;
 
     // The caller pins this private address space until loading completes. Stop
@@ -611,6 +633,8 @@ static int load_user_elf_image(ElfImageReader &image, pcb_t group, const char *n
     // only in the permission pass below. Both paths own every inserted frame.
     uint64_t initial_flags = PTE_PRESENT | PTE_WRITEABLE | PTE_USER | PTE_FRAME_ALLOCATED |
                              (native_image ? PTE_NO_EXECUTE : 0);
+    const bool profile = file_size >= (64ULL << 20);
+    const uint64_t map_start_ns = profile ? bootNanoTime() : 0;
     for (uint64_t address = load_start; address < load_end; address += PAGE_SIZE)
     {
         uint64_t physical = alloc_frames(1);
@@ -622,7 +646,13 @@ static int load_user_elf_image(ElfImageReader &image, pcb_t group, const char *n
         }
         mapping.end = address + PAGE_SIZE;
     }
+    const uint64_t map_end_ns = profile ? bootNanoTime() : 0;
     if (!zero_user_elf_range(group->pagedir, load_start, load_end - load_start)) return -ENOMEM;
+    if (profile)
+        try_write_serial_fmt("[elf-timing] app=%s span=%llu map-ms=%llu zero-ms=%llu\n", name,
+                             (unsigned long long)(load_end - load_start),
+                             (unsigned long long)((map_end_ns - map_start_ns) / 1000000),
+                             (unsigned long long)((bootNanoTime() - map_end_ns) / 1000000));
 
     uint64_t phdr_addr = 0;
     for (int i = 0; i < ehdr->e_phnum; i++)
@@ -638,13 +668,30 @@ static int load_user_elf_image(ElfImageReader &image, pcb_t group, const char *n
         if (phdrs[i].p_type != PT_LOAD) continue;
 
         uint64_t seg_addr = load_bias + phdrs[i].p_vaddr;
+        uint64_t read_ns = 0, copy_ns = 0;
         for (uint64_t done = 0; done < phdrs[i].p_filesz;)
         {
-            size_t count = min(phdrs[i].p_filesz - done, (uint64_t)ELF_TRANSFER_BYTES);
-            if (!image.read(phdrs[i].p_offset + done, buffers.transfer, count)) return image.error;
+            uint64_t offset = phdrs[i].p_offset + done;
+            size_t count = min(phdrs[i].p_filesz - done, (uint64_t)transfer_bytes);
+            // PT_LOAD may start partway through a disk block. Read its head
+            // separately so each subsequent chunk can use whole blocks.
+            size_t within = offset & (PAGE_SIZE - 1);
+            if (within && count > PAGE_SIZE) count = PAGE_SIZE - within;
+            const uint64_t before_read = profile ? bootNanoTime() : 0;
+            if (!image.read(offset, buffers.transfer, count)) return image.error;
+            const uint64_t before_copy = profile ? bootNanoTime() : 0;
             if (!copy_to_user_pagedir(group->pagedir, (void *)(seg_addr + done), buffers.transfer, count))
                 return -ENOMEM;
+            if (profile)
+            {
+                read_ns += before_copy - before_read;
+                copy_ns += bootNanoTime() - before_copy;
+            }
             done += count;
+            if (profile && (done / (32ULL << 20) != (done - count) / (32ULL << 20) || done == phdrs[i].p_filesz))
+                try_write_serial_fmt("[elf-timing] app=%s segment=%d offset=%llu bytes=%llu read-ms=%llu copy-ms=%llu\n",
+                                     name, i, (unsigned long long)phdrs[i].p_offset, (unsigned long long)done,
+                                     (unsigned long long)(read_ns / 1000000), (unsigned long long)(copy_ns / 1000000));
         }
         if (phdrs[i].p_memsz > phdrs[i].p_filesz)
         {
@@ -925,6 +972,14 @@ int create_authenticated_session_process(const char *path)
     ProcessLaunchOptions options;
     options.credentials = XPCS_AUTHENTICATED_SESSION;
     return create_user_process_with_options(const_cast<char *>(path), NULL, NULL, options);
+}
+
+int create_authenticated_session_singleton_process(const char *path)
+{
+    if (!path) return -EINVAL;
+    pcb_t existing = found_process_by_exe_path(path);
+    if (existing) return (int)existing->pid;
+    return create_authenticated_session_process(path);
 }
 
 int create_user_process_with_options(char *path, pcb_t pcb, char *argv[], const ProcessLaunchOptions &options)

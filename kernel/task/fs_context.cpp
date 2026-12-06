@@ -2,6 +2,7 @@
 #include <task/fs_context.h>
 
 #include <errno.h>
+#include <dlinker.h>
 #include <fs/vfs/vfs.h>
 #include <krlibc.h>
 #include <user/permissions.h>
@@ -238,3 +239,5 @@ char *task_fs_cwd_path(tcb_t task, bool system_only)
     return snapshot.restricted() ? vfs_get_scoped_path(snapshot.root(), snapshot.cwd()) :
                                    vfs_get_fullpath(snapshot.cwd());
 }
+
+EXPORT_SYMBOL(task_fs_cwd_path);

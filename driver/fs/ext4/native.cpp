@@ -369,7 +369,7 @@ int Volume::read_inode_internal(uint32_t number, Inode &inode, bool orphan_membe
 }
 
 int Volume::map_extents(const Inode &inode, uint32_t logical, uint64_t &physical, bool &unwritten,
-                       BlockVisitor metadata, void *context) const
+                       BlockVisitor metadata, void *context, uint32_t *extent_blocks) const
 {
     uint8_t scratch[4096];
     const uint8_t *node = inode.block_map;
@@ -422,8 +422,11 @@ int Volume::map_extents(const Inode &inode, uint32_t logical, uint64_t &physical
         uint64_t start = little32(entry);
         if (!expected_depth)
         {
+            uint16_t encoded_length = little16(entry + 4);
             physical = (little32(entry + 8) | (uint64_t(little16(entry + 6)) << 32)) + logical - start;
-            unwritten = little16(entry + 4) > 32768;
+            unwritten = encoded_length > 32768;
+            if (extent_blocks)
+                *extent_blocks = (unwritten ? encoded_length - 32768U : encoded_length) - uint32_t(logical - start);
             return 0;
         }
         uint64_t next = little32(entry + 4) | (uint64_t(little16(entry + 8)) << 32);
@@ -490,7 +493,7 @@ int Volume::read(const Inode &inode, uint64_t offset, void *output, Size length,
                   unsigned maximum_transfer_blocks) const
 {
     completed = 0;
-    if (!maximum_transfer_blocks || maximum_transfer_blocks > 32) return -EINVAL;
+    if (!maximum_transfer_blocks || maximum_transfer_blocks > kMaximumReadBlocks) return -EINVAL;
     if (!ready_ || (!output && length)) return -EINVAL;
     if (!length || offset >= inode.size) return 0;
     uint16_t type = inode.mode & kTypeMask;
@@ -505,6 +508,8 @@ int Volume::read(const Inode &inode, uint64_t offset, void *output, Size length,
         return 0;
     }
     auto *destination = static_cast<uint8_t *>(output);
+    bool batch_extents = maximum_transfer_blocks > 1 && (inode.flags & kExtents);
+    unsigned legacy_run_limit = maximum_transfer_blocks < 32 ? maximum_transfer_blocks : 32;
     while (completed < length)
     {
         uint64_t logical = offset / block_size_;
@@ -512,28 +517,40 @@ int Volume::read(const Inode &inode, uint64_t offset, void *output, Size length,
         uint32_t within = uint32_t(offset % block_size_);
         Size take = block_size_ - within;
         if (take > length - completed) take = length - completed;
-        uint64_t physical;
-        bool unwritten;
-        int result = map_block(inode, uint32_t(logical), physical, unwritten);
+        uint64_t physical = 0;
+        bool unwritten = false;
+        uint32_t extent_blocks = 0;
+        int result = batch_extents ? map_extents(inode, uint32_t(logical), physical, unwritten, nullptr, nullptr,
+                                                 &extent_blocks)
+                                   : map_block(inode, uint32_t(logical), physical, unwritten);
         if (result) return result;
         if (!physical || unwritten) zero_bytes(destination + completed, take);
         else
         {
-            // Explicit read-only opt-in. Validate every logical mapping before
-            // joining adjacent physical blocks. Holes, unwritten extents, EOF
-            // and discontinuities end the run. The caller bounds each transfer;
-            // callers using the default retain single-block failure progress.
-            for (unsigned run = 1; run < maximum_transfer_blocks &&
-                 take < length - completed && logical + run <= 0xffffffffULL; ++run)
+            if (batch_extents)
             {
-                uint64_t next;
-                bool next_unwritten;
-                result = map_block(inode, uint32_t(logical + run), next, next_unwritten);
-                if (result) return result;
-                if (next_unwritten || !next || next != physical + run) break;
-                Size part = length - completed - take;
-                if (part > block_size_) part = block_size_;
-                take += part;
+                // The extent lookup already checked its complete logical and
+                // physical range. Stop at its boundary, EOF or the I/O limit.
+                uint32_t run = extent_blocks < maximum_transfer_blocks ? extent_blocks : maximum_transfer_blocks;
+                Size bytes = Size(run) * block_size_ - within;
+                take = bytes < length - completed ? bytes : length - completed;
+            }
+            else
+            {
+                // Legacy indirect pointers have no validated run length.
+                // Default callers retain the one-block failure boundary.
+                for (unsigned run = 1; run < legacy_run_limit &&
+                     take < length - completed && logical + run <= 0xffffffffULL; ++run)
+                {
+                    uint64_t next;
+                    bool next_unwritten;
+                    result = map_block(inode, uint32_t(logical + run), next, next_unwritten);
+                    if (result) return result;
+                    if (next_unwritten || !next || next != physical + run) break;
+                    Size part = length - completed - take;
+                    if (part > block_size_) part = block_size_;
+                    take += part;
+                }
             }
             result = fetch(physical * block_size_ + within, destination + completed, take);
             if (result) return result;

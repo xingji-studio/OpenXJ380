@@ -38,6 +38,7 @@ void user_session_use_login();
 bool user_session_is_ready();
 void user_session_set_ready(bool ready);
 int create_authenticated_session_process(const char *path);
+int create_authenticated_session_singleton_process(const char *path);
 
 extern UserInfo  root_user;
 extern UserInfo *current_user;

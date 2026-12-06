@@ -176,6 +176,13 @@ struct process_control_block
     uint64_t linux_rlimit_data_current;
     uint64_t linux_rlimit_data_max;
     bool linux_rlimit_data_initialized;
+    // The initial Crashpad ptrace handshake can stop a process and report the
+    // synthetic SIGSTOP through wait4(__WALL), without exposing user memory.
+    uint64_t linux_ptrace_tracer_pid;
+    uint32_t linux_ptrace_saved_status;
+    int32_t linux_ptrace_wait_pid;
+    int32_t linux_ptrace_wait_status;
+    uint32_t linux_ptrace_wait_pending;
 };
 #ifndef CONFIG_USER_ELF_HEADER_START
 #define CONFIG_USER_ELF_HEADER_START 0x0000300000000000UL

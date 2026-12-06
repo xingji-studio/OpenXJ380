@@ -368,7 +368,25 @@ ret:
     }
     else
     {
-        serial_wprintf("Failed to allocate memory!!!");
+        uint64_t free_pages[__MAX_NR_ZONES] = {};
+        uint64_t largest[__MAX_NR_ZONES] = {};
+        for (int index = 0; index < __MAX_NR_ZONES; ++index)
+        {
+            zone_t *zone = zones[index];
+            if (!zone) continue;
+            spin_lock(&zone->allocator.lock);
+            free_pages[index] = zone->free_pages;
+            for (size_t order = MAX_ORDER; order-- > MIN_ORDER;)
+            {
+                if (!zone->allocator.free_area[order_to_index(order)]) continue;
+                largest[index] = order_to_pages(order);
+                break;
+            }
+            spin_unlock(&zone->allocator.lock);
+        }
+        try_write_serial_fmt("[frame-failure] count=%zu rounded=%zu caller=%p free=%llu/%llu/%llu largest=%llu/%llu/%llu\n",
+                             count, required_pages, __builtin_return_address(0), free_pages[0], free_pages[1],
+                             free_pages[2], largest[0], largest[1], largest[2]);
     }
 
     return addr;

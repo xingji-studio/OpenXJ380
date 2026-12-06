@@ -241,6 +241,8 @@
 #define SYS_RT_SIGACTION  13
 #define SYS_RT_SIGPROCMASK 14
 #define SYS_RT_SIGRETURN  15
+#define SYS_RT_SIGTIMEDWAIT 128
+#define SYS_PTRACE 101
 
 #define SYS_IOCTL 16
 #define SYS_PREAD64 17
@@ -262,6 +264,7 @@
 #define SYS_DUP       32
 #define SYS_DUP2      33
 #define SYS_DUP3      292
+#define SYS_RT_TGSIGQUEUEINFO 297
 #define SYS_PAUSE     34
 #define SYS_NANOSLEEP 35
 
@@ -690,6 +693,7 @@ sys_(write, int fd, uint8_t *buffer, size_t size);
 sys_(read, int fd, uint8_t *buffer, size_t size);
 sys_(sigret);
 sys_(rt_sigaction, int sig, sigaction_t *action, sigaction_t *oldaction, size_t sigsetsize);
+sys_(rt_sigtimedwait, sigset_t *set, void *info, const struct timespec *timeout, size_t sigsetsize);
 sys_(getpid);
 sys_(socket, int domain, int type, int protocol);
 sys_(connect, int fd, const struct sockaddr *addr, socklen_t addrlen);
@@ -731,6 +735,7 @@ sys_(chdir, char *s);
 sys_(fchdir, int fd);
 
 sys_(wait4, unsigned long pid, int *status, int options, void *rusage);
+sys_(ptrace, unsigned long request, int32_t pid, void *addr, unsigned long data);
 sys_(waitid, int idtype, int id, void *info, int options, struct rusage *usage);
 sys_(exit_group, int exit_code);
 sys_(poll, struct pollfd *fds_user, size_t nfds, size_t timeout);
@@ -745,6 +750,7 @@ sys_(epoll_pwait, int epfd, struct epoll_event *events, int maxevents, int timeo
 sys_(sched_getaffinity, int pid, size_t cpusetsize, void *mask);
 sys_(getcpu, uint32_t *cpu, uint32_t *node, void *cache);
 sys_(rt_sigprocmask, int how, sigset_t *set, sigset_t *oldset);
+sys_(rt_tgsigqueueinfo, int tgid, int tid, int sig, const void *info);
 sys_(kill, int pid, int sig);
 sys_(tgkill, int tgid, int tid, int sig);
 sys_(dup2, int fd, int newfd);

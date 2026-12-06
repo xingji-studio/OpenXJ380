@@ -1,5 +1,4 @@
 #include <net/xnet_provider.h>
-#include <net/linux_net_scope.h>
 #include <user/permissions.h>
 #include <mm/uaccess.h>
 #include <screen_capture.h>
@@ -20,14 +19,10 @@
 #include <syscall/signal.h>
 #include <syscall/pxapi.h>
 #include <syscall/syscall.h>
-#include <syscall/seccomp.h>
+#include <syscall/linux_sandbox_dispatch.h>
 #include <syscall/native_launch_policy.h>
 #include <syscall/file_io_scope.h>
-#include <task/exit_status.h>
-#include <task/fs_context.h>
-#include <task/linux_task_identity.h>
 #include <task/termination.h>
-#include <user/linux_credentials.h>
 #include <user/linux_trace.h>
 #include <task/poll.h>
 
@@ -70,6 +65,8 @@ static const char *debug_syscall_name(uint64_t nr)
     case SYS_MADVISE: return "madvise";
     case SYS_RT_SIGACTION: return "rt_sigaction";
     case SYS_RT_SIGPROCMASK: return "rt_sigprocmask";
+    case SYS_RT_SIGTIMEDWAIT: return "rt_sigtimedwait";
+    case SYS_RT_TGSIGQUEUEINFO: return "rt_tgsigqueueinfo";
     case SYS_ACCESS: return "access";
     case SYS_PIPE: return "pipe";
     case SYS_DUP3: return "dup3";
@@ -270,48 +267,8 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
     }
 
     uint64_t syscall_number = regs->rax;
-    if (syscall_task != NULL && syscall_task->parent_group != NULL && syscall_task->linux_seccomp != NULL)
-    {
-        linux_seccomp_data data = {};
-        data.nr = static_cast<int32_t>(syscall_number);
-        data.arch = 0xc000003eU; // AUDIT_ARCH_X86_64
-        data.instruction_pointer = regs->rip;
-        data.args[0] = regs->rdi;
-        data.args[1] = regs->rsi;
-        data.args[2] = regs->rdx;
-        data.args[3] = regs->r10;
-        data.args[4] = regs->r8;
-        data.args[5] = regs->r9;
-        LinuxSeccompDecision decision = seccomp_chain_evaluate(syscall_task->linux_seccomp, &data);
-        if (decision.action == LINUX_SECCOMP_ERRNO)
-        {
-            regs->rax = static_cast<uint64_t>(-static_cast<int64_t>(decision.data));
-            return regs->rax;
-        }
-        if (decision.action == LINUX_SECCOMP_TRAP)
-        {
-            // Preserve the original syscall registers in the synchronous frame.
-            if (!signal_deliver_seccomp_trap(regs, data, decision.data))
-                kill_proc(syscall_task->parent_group, process_signal_exit(SIGSYS), true);
-            return regs->rax;
-        }
-        if (decision.action == LINUX_SECCOMP_KILL_PROCESS || decision.action == LINUX_SECCOMP_KILL_THREAD)
-        {
-            // Until per-thread SIGSYS delivery exists, KILL_THREAD also ends
-            // the process. Both actions suppress the requested syscall.
-            kill_proc_deferred(syscall_task->parent_group, 128 + 31);
-            regs->rax = static_cast<uint64_t>(-EPERM);
-            return regs->rax;
-        }
-    }
-    if (task_fs_is_restricted(syscall_task) && !linux_scoped_fs_syscall_allowed(syscall_number))
-    {
-        regs->rax = uint64_t(-EPERM);
-        return regs->rax;
-    }
-    const bool noninitial_linux_namespace = syscall_task &&
-        (linux_credential_user_namespace(syscall_task->linux_credential) ||
-         linux_process_scope(syscall_task->parent_group) || linux_process_net_scope(syscall_task->parent_group));
+    if (linux_sandbox_blocks_syscall(syscall_task, syscall_number, regs)) return regs->rax;
+    const bool noninitial_linux_namespace = linux_syscall_in_namespace(syscall_task);
     // Preserve the native launch and callback return conventions for
     // initial namespace callers. Other callers see no native syscall ABI.
     int native_launch_error;
@@ -322,6 +279,16 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
         return regs->rax;
     }
     FileIoSyscallScope file_io(syscall_number);
+    const bool trace_desktop_stdio = syscall_task && syscall_task->parent_group &&
+        !strcmp(syscall_task->parent_group->name, "codex") &&
+        ((((syscall_number == SYS_READ || syscall_number == SYS_READV) && regs->rdi == 0) ||
+          ((syscall_number == SYS_WRITE || syscall_number == SYS_WRITEV) && (regs->rdi == 1 || regs->rdi == 2))) ||
+         syscall_number == SYS_EXIT_GROUP);
+    const auto trace_stdio_pid = trace_desktop_stdio ? syscall_task->parent_group->pid : 0;
+    if (trace_desktop_stdio)
+        try_write_serial_fmt("[desktop-stdio] stage=enter pid=%llu ns=%llu nr=%llu arg0=%llu\n",
+                             (unsigned long long)trace_stdio_pid, (unsigned long long)bootNanoTime(),
+                             (unsigned long long)syscall_number, (unsigned long long)regs->rdi);
     bool trace_grep = debug_trace_grep_task();
     if (trace_grep)
     {
@@ -534,6 +501,10 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
         regs->rax =
             (uint64_t)sys_rt_sigprocmask(regs->rdi, (sigset_t *)regs->rsi, (sigset_t *)regs->rdx, 0, 0, 0, regs);
         break;
+    case SYS_RT_SIGTIMEDWAIT:
+        regs->rax = (uint64_t)sys_rt_sigtimedwait((sigset_t *)regs->rdi, (void *)regs->rsi,
+                                                 (const struct timespec *)regs->rdx, regs->r10, 0, 0, regs);
+        break;
     case SYS_RT_SIGRETURN: regs->rax = (uint64_t)sys_sigret(0, 0, 0, 0, 0, 0, regs); break;
     case SYS_SIGALTSTACK:
         regs->rax = (uint64_t)syscall_sigaltstack((stack_t *)regs->rdi, (stack_t *)regs->rsi);
@@ -557,6 +528,10 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
     case SYS_EXIT: sys_exit(regs->rdi, 0, 0, 0, 0, 0, regs); break;
     case SYS_EXIT_GROUP: sys_exit_group(regs->rdi, 0, 0, 0, 0, 0, regs); break;
     case SYS_TGKILL: regs->rax = (uint64_t)sys_tgkill(regs->rdi, regs->rsi, regs->rdx, 0, 0, 0, regs); break;
+    case SYS_RT_TGSIGQUEUEINFO:
+        regs->rax = (uint64_t)sys_rt_tgsigqueueinfo((int)regs->rdi, (int)regs->rsi, (int)regs->rdx,
+                                                   (const void *)regs->r10, 0, 0, regs);
+        break;
     case SYS_SCHED_YIELD: regs->rax = (uint64_t)sys_yield(0, 0, 0, 0, 0, 0, regs); break;
     case SYS_GETPID: regs->rax = (uint64_t)sys_getpid(0, 0, 0, 0, 0, 0, regs); break;
     case SYS_GETTID: regs->rax = (uint64_t)sys_get_tid(0, 0, 0, 0, 0, 0, regs); break;
@@ -971,6 +946,10 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
 #endif
     // Restore the syscall entry IRQ state before signal/TLS return bookkeeping.
     file_io.finish();
+    if (trace_desktop_stdio)
+        try_write_serial_fmt("[desktop-stdio] stage=return pid=%llu ns=%llu nr=%llu result=%lld\n",
+                             (unsigned long long)trace_stdio_pid, (unsigned long long)bootNanoTime(),
+                             (unsigned long long)syscall_number, (long long)regs->rax);
     if (debug_trace_xbps_task() && (int64_t)regs->rax < 0)
     {
         tcb_t task = get_current_task();

@@ -491,6 +491,48 @@ static bool notify_parent_exit(pcb_t child, int exit_code)
     return published;
 }
 
+static void linux_ptrace_process_exit(pcb_t process)
+{
+    if (!process || !pcb_group_queue) return;
+
+    bool reschedule = false;
+    spin_lock(&pcb_group_queue->lock);
+    process->linux_ptrace_wait_pid = 0;
+    process->linux_ptrace_wait_status = 0;
+    __atomic_store_n(&process->linux_ptrace_wait_pending, 0, __ATOMIC_RELEASE);
+
+    const uint64_t tracer_pid = process->linux_ptrace_tracer_pid;
+    if (tracer_pid) process->linux_ptrace_tracer_pid = 0;
+    queue_foreach(pcb_group_queue, node)
+    {
+        pcb_t candidate = static_cast<pcb_t>(node->data);
+        if (!candidate) continue;
+        if (candidate->linux_ptrace_tracer_pid == process->pid)
+        {
+            candidate->linux_ptrace_tracer_pid = 0;
+            if (candidate->status == FUTEX)
+                __atomic_store_n(&candidate->status, static_cast<TaskStatus>(candidate->linux_ptrace_saved_status),
+                                 __ATOMIC_RELEASE);
+            candidate->linux_ptrace_saved_status = 0;
+            reschedule = true;
+        }
+        if (tracer_pid && candidate->pid == tracer_pid)
+        {
+            const int32_t target_pid = linux_process_pid(process, linux_process_scope(candidate));
+            if (candidate->linux_ptrace_wait_pid == target_pid)
+            {
+                candidate->linux_ptrace_wait_pid = 0;
+                candidate->linux_ptrace_wait_status = 0;
+                __atomic_store_n(&candidate->linux_ptrace_wait_pending, 0, __ATOMIC_RELEASE);
+            }
+        }
+    }
+    spin_unlock(&pcb_group_queue->lock);
+
+    if (reschedule)
+        for (unsigned cpu = 0; cpu < get_cpu_num(); ++cpu) scheduler_request_reschedule(cpu);
+}
+
 void kill_proc(pcb_t pcb, int exit_code, bool is_zombie)
 {
     if (pcb == NULL) return;
@@ -503,6 +545,7 @@ void kill_proc(pcb_t pcb, int exit_code, bool is_zombie)
     const bool has_pid_scope = linux_process_scope(pcb) != nullptr;
     linux_pid_namespace_close(linux_process_init_scope(pcb));
     if (!process_request_termination(pcb, exit_code, is_zombie)) return;
+    linux_ptrace_process_exit(pcb);
 
     if (is_zombie)
     {
@@ -2568,8 +2611,16 @@ uint64_t process_execve(char *path, char **argv, char **envp)
     image.permission_user = process->permission_user;
     get_thread_name_from_filepath(norm_path, image.name);
 
+    const bool trace_desktop_exec = !strcmp(image.name, "codex") || !strcmp(image.name, "ChatGPT");
+    if (trace_desktop_exec)
+        try_write_serial_fmt("[desktop-exec] stage=load-start pid=%llu app=%s boot-ms=%llu\n",
+                             (unsigned long long)process->pid, image.name, (unsigned long long)(bootNanoTime() / 1000000));
     write_serial_fmt("execve process name :%s \n", image.name);
     uint64_t e_entry = (uint64_t)parse_elf_file(norm_path, &image);
+    if (trace_desktop_exec)
+        try_write_serial_fmt("[desktop-exec] stage=load-done pid=%llu app=%s boot-ms=%llu entry=%lld\n",
+                             (unsigned long long)process->pid, image.name, (unsigned long long)(bootNanoTime() / 1000000),
+                             (long long)e_entry);
     console_host.finish();
     int exec_ret = exec_image_error(e_entry, image.linux_abi, current_task->linux_credential);
     if (!exec_ret && !image.linux_abi && (linux_process_scope(process) || linux_process_net_scope(process)))
@@ -2768,6 +2819,9 @@ uint64_t process_execve(char *path, char **argv, char **envp)
     write_fsbase(0);
     scheduler_restore_depth(scheduler_depth);
     if (!no_interrupt) open_interrupt;
+    if (trace_desktop_exec)
+        try_write_serial_fmt("[desktop-exec] stage=user-entry pid=%llu app=%s boot-ms=%llu\n",
+                             (unsigned long long)process->pid, image.name, (unsigned long long)(bootNanoTime() / 1000000));
     switch_task_to_user_mode(current_task);
     return (uint64_t)-(EAGAIN);
 }
@@ -3151,26 +3205,35 @@ static uint64_t prepare_fork_process(tcb_t parent_task, const X64_REGS *frame, c
 {
     pcb_t parent = parent_task->parent_group;
     const bool new_user = (clone_flags & CLONE_NEWUSER_FLAG) != 0;
+    const bool sandbox_trace = new_user && parent && parent->linux_abi && !strcmp(parent->name, "ChatGPT");
+    auto trace_failure = [&](const char *stage, int error) -> uint64_t
+    {
+        if (sandbox_trace)
+            try_write_serial_fmt("[codex-sandbox] clone-fail pid=%llu stage=%s error=%d\n",
+                                 (unsigned long long)parent->pid, stage, error);
+        return uint64_t(error);
+    };
     if (clone_flags & CLONE_SUPPORTED_NAMESPACE_FLAGS)
     {
-        if (!parent->linux_abi || parent_task->task_level != TASK_APPLICATION_LEVEL) return uint64_t(-ENOSYS);
+        if (!parent->linux_abi || parent_task->task_level != TASK_APPLICATION_LEVEL)
+            return trace_failure("abi-eligibility", -ENOSYS);
         if (new_user && task_fs_is_restricted(parent_task)) return uint64_t(-EPERM);
         // A same-user-namespace PID clone (including a confined zygote)
         // requires authority in that namespace, never in the initial one.
         auto *credential = parent_task->linux_credential;
         if (!new_user && !linux_credential_has_capability(credential, linux_credential_user_namespace(credential),
                                                           LINUX_MAP_ADMIN_CAPABILITY))
-            return uint64_t(-EPERM);
+            return trace_failure("pid-namespace-authority", -EPERM);
     }
     ProcessPreparation *parent_pin = process_preparation_acquire(parent);
-    if (parent_pin == NULL) return uint64_t(-EAGAIN);
+    if (parent_pin == NULL) return trace_failure("parent-preparation", -EAGAIN);
     ProcessPreparationGuard parent_guard(parent_pin);
-    if (!parent->child_pcb) return uint64_t(-EFAULT);
+    if (!parent->child_pcb) return trace_failure("parent-child-list", -EFAULT);
     ForkFileTable files;
     if (!(clone_flags & CLONE_FILES_FLAG))
     {
         int error = files.prepare(parent);
-        if (error) return uint64_t(error);
+        if (error) return trace_failure("file-table-copy", error);
     }
     ForkProcessDraft draft(is_vfork, completion);
     draft.parent_directory = parent_pin->directory;
@@ -3189,25 +3252,33 @@ static uint64_t prepare_fork_process(tcb_t parent_task, const X64_REGS *frame, c
         child->parent_task = parent;
     }
     if (!child || !draft.pin || !draft.global_node || !draft.family_node || !draft.group_node ||
-        !draft.schedule_node) return uint64_t(-ENOMEM);
+        !draft.schedule_node) return trace_failure("draft-allocation", -ENOMEM);
 
     permissions_process_init(child, parent);
     draft.task = alloc_zeroed_tcb();
     tcb_t task = draft.task;
-    if (!task) return uint64_t(-ENOMEM);
+    if (!task) return trace_failure("task-allocation", -ENOMEM);
     child->linux_abi = parent->linux_abi;
     task->parent_group = child;
     task->task_level = TASK_APPLICATION_LEVEL;
     task->status = CREATE;
     int error = task_fs_inherit(task, parent_task, (clone_flags & CLONE_FS_FLAG) != 0);
-    if (error) return uint64_t(error);
+    if (error) return trace_failure("filesystem-context-copy", error);
     if (new_user)
     {
-        // A peer sharing the parent's old FS context could have narrowed it
-        // during the snapshot. Never grant new capabilities inside a chroot.
+        // A peer may have narrowed the shared context while we copied it.
         if (task_fs_is_restricted(task)) return uint64_t(-EPERM);
         error = prepare_linux_user_namespace(parent_task, child, task->linux_credential);
-        if (error) return uint64_t(error);
+        if (sandbox_trace)
+        {
+            const LinuxAbiIds ids = linux_task_abi_ids(*parent, parent_task->linux_credential);
+            LinuxCredential *credential = parent_task->linux_credential;
+            try_write_serial_fmt("[codex-sandbox] namespace-credential pid=%llu uid=%u gid=%u session=%u credential=%u scoped=%u error=%d\n",
+                                 (unsigned long long)parent->pid, ids.uid.effective, ids.gid.effective,
+                                 parent->linux_session_principal != 0, credential != nullptr,
+                                 linux_credential_user_namespace(credential) != nullptr, error);
+        }
+        if (error) return trace_failure("user-namespace-credential", error);
     }
     else
     {
@@ -3221,14 +3292,14 @@ static uint64_t prepare_fork_process(tcb_t parent_task, const X64_REGS *frame, c
     if (clone_flags & CLONE_NEWNET_FLAG)
     {
         error = linux_net_scope_reserve(child->linux_net_scope);
-        if (error) return uint64_t(error);
+        if (error) return trace_failure("network-scope", error);
     }
     auto *parent_scope = linux_process_scope(parent);
     error = (clone_flags & CLONE_NEWPID_FLAG) ?
         linux_pid_namespace_create(parent_scope, child->pid, child->linux_pid_identity) :
         linux_pid_identity_reserve(parent_scope, child->pid, child->linux_pid_identity);
-    if (error) return uint64_t(error);
-    if (!process_inherit_identity(child, parent)) return uint64_t(-EOVERFLOW);
+    if (error) return trace_failure("pid-identity", error);
+    if (!process_inherit_identity(child, parent)) return trace_failure("group-session-identity", -EOVERFLOW);
     const int parent_view = linux_process_pid(child, parent_scope);
     const int child_view = linux_process_pid(child, linux_process_scope(child));
     strcpy(child->name, parent->name);
@@ -3251,7 +3322,17 @@ static uint64_t prepare_fork_process(tcb_t parent_task, const X64_REGS *frame, c
         // Keep the page tables, VMA list, lazy reservations and allocation
         // cursors in one snapshot. Allocation/copy can be preempted throughout.
         MmOperationScope memory;
+        const bool trace_desktop_fork = !is_vfork && !strcmp(parent->name, "ChatGPT");
+        const uint64_t before = trace_desktop_fork ? bootNanoTime() : 0;
         child->pagedir = is_vfork ? parent_pin->directory : clone_pinned_user_directory(parent_pin->directory);
+        if (trace_desktop_fork)
+        {
+            const uint64_t now = bootNanoTime();
+            try_write_serial_fmt("[desktop-fork] parent=%llu child=%llu page-copy-ms=%llu boot-ms=%llu ok=%u\n",
+                                 (unsigned long long)parent->pid, (unsigned long long)child->pid,
+                                 (unsigned long long)((now - before) / 1000000), (unsigned long long)(now / 1000000),
+                                 child->pagedir != nullptr);
+        }
         if (!child->pagedir || !vma_manager_clone(&parent->vma_manager, &child->vma_manager))
             return uint64_t(-ENOMEM);
         child->virt_queue = copy_fork_lazy_queue(parent->virt_queue);

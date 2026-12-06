@@ -918,10 +918,12 @@ char *proc_gen_stat_file(pcb_t task, size_t *content_len) {
     uint64_t kstkesp = 0, ksteip = 0;
     uint32_t flags = task->linux_abi ? 0x00400000u : 0;
     int exit_signal = task->status == ZOMBIE ? SIGCHLD : 0;
-    int priority = task->task_level == TASK_KERNEL_LEVEL ? 5 : 6;
+    const long priority = task->task_level == TASK_KERNEL_LEVEL ? 5 : 6;
 
     char *buffer = (char*)malloc(PAGE_SIZE * 4);
     if (!buffer) { permissions_set_file_error(ENOMEM); return NULL; }
+    // The formatter consumes each counter at the width specified by the
+    // format. Passing an int for a long can mix stale stack bytes into it.
     int   len    = sprintf(buffer,
                            "%d (%s) %c %d %d %d %d %d %u %lu %lu %lu %lu %lu %lu %ld %ld %ld %ld "
                                 "%ld %ld %llu %lu %ld %lu %lu %lu %lu %lu %lu %lu %lu %lu %lu %lu %lu "
@@ -935,22 +937,22 @@ char *proc_gen_stat_file(pcb_t task, size_t *content_len) {
                            0,                                            // tty_nr
                            pids.pid,                                     // tpgid (legacy, no controlling tty)
                            flags,                                        // flags
-                           0,                                            // minflt
-                           0,                                            // cminflt
-                           0,                                            // majflt
-                           0,                                            // cmajflt
-                           0,                                            // utime
-                           0,                                            // stime
-                           0,                                            // cutime
-                           0,                                            // cstime
+                           0UL,                                          // minflt
+                           0UL,                                          // cminflt
+                           0UL,                                          // majflt
+                           0UL,                                          // cmajflt
+                           0UL,                                          // utime
+                           0UL,                                          // stime
+                           0L,                                           // cutime
+                           0L,                                           // cstime
                            priority,                                     // priority
-                           0,                                            // nice
-                           threads.count,                                // num_threads
-                           0,                                            // itrealvalue
-                           0,                                            // starttime
+                           0L,                                           // nice
+                           static_cast<long>(threads.count),             // num_threads
+                           0L,                                           // itrealvalue
+                           0ULL,                                         // starttime
                            vsize,                                        // vsize
                            rss,                                          // rss
-                           0,                                            // rsslim
+                           0UL,                                          // rsslim
                            start_code,                                   // startcode
                            end_code,                                     // endcode
                            threads.start_stack,                          // startstack
@@ -960,23 +962,23 @@ char *proc_gen_stat_file(pcb_t task, size_t *content_len) {
                            threads.blocked,                              // blocked
                            threads.ignored,                              // sigignore
                            threads.caught,                               // sigcatch
-                           0,                                            // wchan
-                           0,                                            // nswap
-                           0,                                            // cnswap
+                           0UL,                                          // wchan
+                           0UL,                                          // nswap
+                           0UL,                                          // cnswap
                            exit_signal,                                  // exit_signal
-                           threads.processor,                            // processor
-                           0,                                            // rt_priority
-                           0,                                            // policy
-                           0,                                            // delayacct_blkio_ticks
-                           0,                                            // guest_time
-                           0,                                            // cguest_time
+                           static_cast<int>(threads.processor),          // processor
+                           0U,                                           // rt_priority
+                           0U,                                           // policy
+                           0ULL,                                         // delayacct_blkio_ticks
+                           0UL,                                          // guest_time
+                           0L,                                           // cguest_time
                            start_data,                                   // start_data
                            end_data,                                     // end_data
                            task->brk_start,                              // start_brk
-                           0,                                            // arg_start
-                           0,                                            // arg_end
-                           0,                                            // env_start
-                           0,                                            // env_end
+                           0UL,                                          // arg_start
+                           0UL,                                          // arg_end
+                           0UL,                                          // env_start
+                           0UL,                                          // env_end
                            task->exit_code                               // exit_code
          );
 
