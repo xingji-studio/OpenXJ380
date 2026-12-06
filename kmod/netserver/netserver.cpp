@@ -5,6 +5,7 @@ extern "C" {
 #include "../../include/errno.h"
 #include "../../include/krlibc.h"
 #include "../../include/net/netdev_rx.h"
+#include "../../include/net/netdev_state.h"
 #include "../../include/net/socket.h"
 #include "../../include/net/xnet_provider.h"
 #include "../../include/netdev.h"
@@ -41,6 +42,7 @@ typedef struct xj380_lwip_socket {
 
 static struct netif g_netif;
 static netdev_t    *g_netdev              = NULL;
+static uint32_t     g_link_generation     = 0;
 static bool         g_stack_initialized   = false;
 static bool         g_stack_ready         = false;
 static bool         g_worker_started      = false;
@@ -181,7 +183,7 @@ static int xj380_apply_manual_ipv4_config(uint32_t addr, uint32_t netmask, uint3
 
     g_dhcp_started        = false;
     g_dhcp_ready_logged   = false;
-    g_stack_ready         = true;
+    g_stack_ready         = netif_is_up(&g_netif) && netif_is_link_up(&g_netif);
     g_ipv4_method         = SOCKET_IPV4_METHOD_MANUAL;
     g_manual_ipv4_addr    = addr;
     g_manual_ipv4_netmask = netmask;
@@ -207,12 +209,13 @@ static int xj380_apply_dhcp_ipv4_config(void)
         return xj380_err_to_errno(err);
     }
 
-    err = netifapi_dhcp_start(&g_netif);
-    if (err != ERR_OK) {
-        return xj380_err_to_errno(err);
+    bool link_up = netif_is_up(&g_netif) && netif_is_link_up(&g_netif);
+    if (link_up) {
+        err = netifapi_dhcp_start(&g_netif);
+        if (err != ERR_OK) return xj380_err_to_errno(err);
     }
 
-    g_dhcp_started        = true;
+    g_dhcp_started        = link_up;
     g_dhcp_ready_logged   = false;
     g_stack_ready         = false;
     g_ipv4_method         = SOCKET_IPV4_METHOD_DHCP;
@@ -267,7 +270,8 @@ static const char *xj380_dhcp_state_name(uint8_t state)
 
 static bool xj380_ipv4_ready(void)
 {
-    if (!g_stack_initialized) {
+    if (!g_stack_initialized || !netif_is_up(&g_netif) || !netif_is_link_up(&g_netif) ||
+        !netdev_link_up(static_cast<netdev_t *>(g_netif.state))) {
         return false;
     }
 
@@ -281,6 +285,7 @@ static err_t xj380_linkoutput(struct netif *netif, struct pbuf *p)
     if (dev == NULL || p == NULL) {
         return ERR_IF;
     }
+    if (!netdev_link_up(dev)) return ERR_IF;
 
     uint8_t linear[2048];
     const uint16_t length = p->tot_len;
@@ -310,10 +315,13 @@ static err_t xj380_linkoutput(struct netif *netif, struct pbuf *p)
 
 static err_t xj380_netif_init(struct netif *netif)
 {
-    netif->name[0]    = 'e';
-    netif->name[1]    = '0';
+    auto *device = static_cast<netdev_t *>(netif->state);
+    NetdevInfo info = {};
+    if (netdev_get_info(device, &info)) return ERR_IF;
+    netif->name[0]    = info.name[0];
+    netif->name[1]    = info.name[1];
     netif->hwaddr_len = ETH_HWADDR_LEN;
-    memcpy(netif->hwaddr, g_netdev->mac, ETH_HWADDR_LEN);
+    memcpy(netif->hwaddr, device->mac, ETH_HWADDR_LEN);
     netif->mtu        = 1500;
     netif->flags      = NETIF_FLAG_BROADCAST | NETIF_FLAG_ETHARP | NETIF_FLAG_ETHERNET;
 #if LWIP_IPV6 && LWIP_IPV6_MLD
@@ -1238,27 +1246,31 @@ static int xj380_provider_get_netinfo(socket_netinfo_t *out_info)
     }
 
     memset(out_info, 0, sizeof(*out_info));
+    if (!__atomic_load_n(&g_stack_initialized, __ATOMIC_ACQUIRE)) return 0;
+    LOCK_TCPIP_CORE();
 
-    if (g_netdev != NULL) {
-        memcpy(out_info->mac, g_netdev->mac, sizeof(out_info->mac));
-        out_info->mtu = g_netdev->mtu;
+    auto *device = static_cast<netdev_t *>(g_netif.state);
+    if (device != NULL) {
+        NetdevInfo device_info = {};
+        netdev_get_info(device, &device_info);
+        memcpy(out_info->mac, device->mac, sizeof(out_info->mac));
+        out_info->mtu = device->mtu;
+        size_t name_bytes = sizeof(out_info->ifname) < sizeof(device_info.name)
+                                ? sizeof(out_info->ifname) : sizeof(device_info.name);
+        memcpy(out_info->ifname, device_info.name, name_bytes);
+        out_info->ifname[sizeof(out_info->ifname) - 1] = '\0';
+        out_info->link_up = device_info.link_up;
     }
 
-    out_info->ifname[0] = 'e';
-    out_info->ifname[1] = '0';
-    out_info->ifname[2] = '\0';
-    out_info->stack_ready = native_network_ready() ? 1 : 0;
     out_info->ipv4_method = g_ipv4_method;
 
-    if (!out_info->stack_ready) { return 0; }
-
-    out_info->link_up = (netif_is_up(&g_netif) && netif_is_link_up(&g_netif)) ? 1 : 0;
+    out_info->link_up = (netif_is_up(&g_netif) && netif_is_link_up(&g_netif) && netdev_link_up(device)) ? 1 : 0;
     out_info->mtu     = g_netif.mtu;
     out_info->dhcp_state = xj380_current_dhcp_state();
     memcpy(out_info->mac, g_netif.hwaddr, sizeof(out_info->mac));
 
     const ip4_addr_t *ip = netif_ip4_addr(&g_netif);
-    if (ip != NULL && !ip4_addr_isany_val(*ip)) {
+    if (out_info->link_up && ip != NULL && !ip4_addr_isany_val(*ip)) {
         out_info->ip_ready     = 1;
         out_info->ipv4_addr    = ip->addr;
         out_info->ipv4_netmask = netif_ip4_netmask(&g_netif)->addr;
@@ -1267,7 +1279,7 @@ static int xj380_provider_get_netinfo(socket_netinfo_t *out_info)
 
 #if LWIP_IPV6
     for (u8_t i = 0; i < LWIP_IPV6_NUM_ADDRESSES; ++i) {
-        if (!ip6_addr_isvalid(netif_ip6_addr_state(&g_netif, i))) {
+        if (!out_info->link_up || !ip6_addr_isvalid(netif_ip6_addr_state(&g_netif, i))) {
             continue;
         }
 
@@ -1290,25 +1302,24 @@ static int xj380_provider_get_netinfo(socket_netinfo_t *out_info)
         }
     }
 
-    LOCK_TCPIP_CORE();
     for (u8_t i = 0; i < LWIP_ND6_NUM_ROUTERS; ++i)
     {
         const auto &router = default_router_list[i];
-        if (router.neighbor_entry != NULL && router.neighbor_entry->netif == &g_netif &&
+        if (out_info->link_up && router.neighbor_entry != NULL && router.neighbor_entry->netif == &g_netif &&
             router.invalidation_timer != 0)
         {
             xj380_copy_ip6_to_bytes(&router.neighbor_entry->next_hop_address, out_info->ipv6_gateway);
             break;
         }
     }
-    UNLOCK_TCPIP_CORE();
 #endif
 
     uint32_t dns_addr = 0;
     if (xj380_provider_get_dns_server(&dns_addr) == 0) {
         out_info->dns_server = dns_addr;
     }
-
+    out_info->stack_ready = out_info->link_up && out_info->ip_ready;
+    UNLOCK_TCPIP_CORE();
     return 0;
 }
 
@@ -1368,9 +1379,7 @@ static void xj380_update_net_state(void)
     UNLOCK_TCPIP_CORE();
 
     const ip4_addr_t *ip = netif_ip4_addr(&g_netif);
-    if (!g_stack_ready && xj380_ipv4_ready()) {
-        g_stack_ready = true;
-    }
+    g_stack_ready = xj380_ipv4_ready();
 
     if (!g_dhcp_ready_logged && dhcp_supplied_address(&g_netif) && !ip4_addr_isany_val(*ip)) {
         const ip4_addr_t *mask = netif_ip4_netmask(&g_netif);
@@ -1422,7 +1431,13 @@ static RxBatch xj380_poll_input(struct pbuf *&spare)
         spare = NULL;
         pbuf_realloc(packet, static_cast<uint16_t>(frame_len));
 
-        if (g_netif.input(packet, &g_netif) != ERR_OK) {
+        // Deliver under the same core mutex as interface changes. Queuing a
+        // pbuf with the reused &g_netif would otherwise let an old NIC's frame
+        // arrive after the active device and its MAC/address have changed.
+        LOCK_TCPIP_CORE();
+        err_t input_status = netdev_link_up(g_netdev) ? g_netif.input(packet, &g_netif) : ERR_IF;
+        UNLOCK_TCPIP_CORE();
+        if (input_status != ERR_OK) {
             pbuf_free(packet);
         } else {
             processed = true;
@@ -1431,32 +1446,28 @@ static RxBatch xj380_poll_input(struct pbuf *&spare)
     return {processed, true};
 }
 
-static int xj380_setup_stack(void)
+// Called with the lwIP core mutex. XNet's interface 1 remains the logical
+// active interface; physical device IDs belong to the netdev registry.
+static int xj380_attach_device(netdev_t *device)
 {
-    bool       tcpip_ready = false;
-
-    tcpip_init([](void *arg) { *(bool *)arg = true; }, &tcpip_ready);
-    while (!tcpip_ready) {
-        scheduler_sleep_ns(1000000ULL);
-    }
-
-    LOCK_TCPIP_CORE();
-
-    struct netif *added = netif_add(&g_netif, NULL, NULL, NULL, g_netdev, xj380_netif_init, tcpip_input);
+    NetdevInfo device_info = {};
+    if (netdev_get_info(device, &device_info)) return -ENODEV;
+    g_link_generation = device_info.link_generation;
+    struct netif *added = netif_add(&g_netif, NULL, NULL, NULL, device, xj380_netif_init, ethernet_input);
     if (added == NULL) {
-        UNLOCK_TCPIP_CORE();
         return -EIO;
     }
 
     netif_set_default(&g_netif);
-    netif_set_link_up(&g_netif);
     netif_set_up(&g_netif);
 
-    // The current lwIP port leaves admin/link flags and hwaddr_len inconsistent
-    // after init; force the ethernet netif state so ARP/TCP can run.
+    // Preserve the port's admin/hwaddr workaround, but obtain carrier state
+    // from the driver. A registered Wi-Fi NIC may still be scanning/authenticating.
     g_netif.hwaddr_len = ETH_HWADDR_LEN;
-    memcpy(g_netif.hwaddr, g_netdev->mac, ETH_HWADDR_LEN);
-    g_netif.flags |= (NETIF_FLAG_UP | NETIF_FLAG_LINK_UP);
+    memcpy(g_netif.hwaddr, device->mac, ETH_HWADDR_LEN);
+    g_netif.flags |= NETIF_FLAG_UP;
+    if (netdev_link_up(device)) netif_set_link_up(&g_netif);
+    else netif_set_link_down(&g_netif);
 #if LWIP_IPV6_AUTOCONFIG
     g_netif.ip6_autoconfig_enabled = 1;
 #endif
@@ -1481,32 +1492,98 @@ static int xj380_setup_stack(void)
     }
 #endif
 
-    err_t dhcp_err = dhcp_start(&g_netif);
-    if (dhcp_err != ERR_OK) {
-        printk("netserver: dhcp_start failed: %d\n", (int)dhcp_err);
-        UNLOCK_TCPIP_CORE();
-        return xj380_err_to_errno(dhcp_err);
+    g_dhcp_started = false;
+    if (g_ipv4_method == SOCKET_IPV4_METHOD_NONE) g_ipv4_method = SOCKET_IPV4_METHOD_DHCP;
+    if (g_ipv4_method == SOCKET_IPV4_METHOD_MANUAL)
+    {
+        ip4_addr_t ip = {g_manual_ipv4_addr}, mask = {g_manual_ipv4_netmask}, gw = {g_manual_ipv4_gateway};
+        netif_set_addr(&g_netif, &ip, &mask, &gw);
+    }
+    else if (netif_is_link_up(&g_netif))
+    {
+        err_t error = dhcp_start(&g_netif);
+        if (error != ERR_OK)
+        {
+            printk("netserver: dhcp_start failed: %d\n", (int)error);
+            // Keep the interface registered; the worker retries DHCP startup.
+        }
+        else
+            g_dhcp_started = true;
     }
 
-    if (g_dns_manual_override && g_dns_manual_addr != 0) {
+    if (g_dns_manual_override && g_dns_manual_addr != 0 && ip_addr_isany(&g_dns_manual_servers[0])) {
         xj380_apply_dns_server(g_dns_manual_addr);
         ip4_addr_t ip4;
         ip4.addr = g_dns_manual_addr;
         printk("netserver: default dns -> %u.%u.%u.%u\n",
                ip4_addr1(&ip4), ip4_addr2(&ip4), ip4_addr3(&ip4), ip4_addr4(&ip4));
     }
+    if (g_dns_manual_override)
+        for (unsigned i = 0; i < 2; ++i)
+            dns_setserver(i, i < g_dns_manual_count ? &g_dns_manual_servers[i] : NULL);
 
-    printk("netserver: dhcp client started on e0\n");
-
-    UNLOCK_TCPIP_CORE();
-
-    g_dhcp_started      = true;
+    if (g_dhcp_started)
+        printk("netserver: dhcp client started on %c%c\n", g_netif.name[0], g_netif.name[1]);
     g_dhcp_ready_logged = false;
-    g_ipv4_method       = SOCKET_IPV4_METHOD_DHCP;
     g_last_dhcp_state   = 0xff;
-    g_stack_initialized = true;
-    g_stack_ready = xj380_ipv4_ready();
     return 0;
+}
+
+static int xj380_setup_stack(void)
+{
+    uint32_t tcpip_ready = 0;
+    tcpip_init([](void *arg) { __atomic_store_n(static_cast<uint32_t *>(arg), 1U, __ATOMIC_RELEASE); }, &tcpip_ready);
+    while (!__atomic_load_n(&tcpip_ready, __ATOMIC_ACQUIRE)) scheduler_sleep_ns(1000000ULL);
+    LOCK_TCPIP_CORE();
+    int status = xj380_attach_device(g_netdev);
+    if (!status)
+    {
+        __atomic_store_n(&g_stack_initialized, true, __ATOMIC_RELEASE);
+        g_stack_ready = xj380_ipv4_ready();
+    }
+    UNLOCK_TCPIP_CORE();
+    return status;
+}
+
+static bool xj380_sync_device(void)
+{
+    netdev_t *selected = get_default_netdev();
+    if (!selected) return false;
+    LOCK_TCPIP_CORE();
+    bool device_changed = selected != g_netif.state;
+    NetdevInfo device_info = {};
+    netdev_get_info(selected, &device_info);
+    bool link_up = netdev_link_up(selected);
+    if (!device_changed && device_info.link_generation == g_link_generation &&
+        link_up == bool(netif_is_link_up(&g_netif)))
+    {
+        if (link_up && g_ipv4_method == SOCKET_IPV4_METHOD_DHCP && !g_dhcp_started)
+            g_dhcp_started = dhcp_start(&g_netif) == ERR_OK;
+        UNLOCK_TCPIP_CORE();
+        return false;
+    }
+
+    // Removing addresses tells lwIP to abort connections bound to the old
+    // network. The driver callbacks/storage remain pinned in the registry.
+    netif_set_link_down(&g_netif);
+    dhcp_stop(&g_netif);
+    dhcp_cleanup(&g_netif);
+    netif_set_addr(&g_netif, NULL, NULL, NULL);
+    netif_remove(&g_netif);
+    g_stack_ready = false;
+    g_dhcp_started = false;
+    if (!g_dns_manual_override)
+    {
+        dns_setserver(0, NULL);
+        dns_setserver(1, NULL);
+    }
+    memset(&g_netif, 0, sizeof(g_netif));
+    __atomic_store_n(&g_netdev, selected, __ATOMIC_RELEASE);
+    int status = xj380_attach_device(selected);
+    if (status) printk("netserver: active interface setup failed: %d\n", status);
+    else g_stack_ready = xj380_ipv4_ready();
+    UNLOCK_TCPIP_CORE();
+    return true;
 }
 
 static void netserver_thread(uint64_t arg)
@@ -1515,7 +1592,7 @@ static void netserver_thread(uint64_t arg)
     printk("netserver: worker started\n");
 
     while (g_netdev == NULL) {
-        g_netdev = get_default_netdev();
+        __atomic_store_n(&g_netdev, get_default_netdev(), __ATOMIC_RELEASE);
         if (g_netdev == NULL) {
             scheduler_sleep_ns(100000000ULL);
         }
@@ -1535,6 +1612,11 @@ static void netserver_thread(uint64_t arg)
     int irq_status = -EAGAIN;
     struct pbuf *spare = NULL;
     while (true) {
+        if (xj380_sync_device())
+        {
+            irq_status = -EAGAIN;
+            xnet_notify_readiness();
+        }
         if (irq_status == -EAGAIN)
         {
             irq_status = netdev_start_rx_irq(g_netdev);

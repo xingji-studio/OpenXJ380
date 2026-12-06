@@ -27,6 +27,7 @@
 #include <task/inotify.h>
 #include <rng.h>
 #include <mutex.h>
+#include <dlinker.h>
 
 // Optional filesystem properties stay outside vfs_callback's module ABI.
 static bool fs_readonly[256];
@@ -2506,6 +2507,10 @@ size_t vfs_read(vfs_node_t file, void *addr, size_t offset, size_t size) {
     if (file->type == file_dir) return VFS_STATUS_FAILED;
     return callbackof(file, read)(file->handle, addr, offset, size);
 }
+
+EXPORT_SYMBOL(vfs_open);
+EXPORT_SYMBOL(vfs_read);
+EXPORT_SYMBOL(vfs_close);
 
 size_t vfs_write(vfs_node_t file, void *addr, size_t offset, size_t size) {
     permissions_clear_file_error();

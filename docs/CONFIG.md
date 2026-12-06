@@ -16,5 +16,14 @@ outside `/config`.
 path. These directories are separate: there is no automatic alias, fallback,
 or migration between them.
 
+The Intel Wireless-AC 8260 driver reads its private WPA2-Personal profile from
+`/config/network/wifi.conf` during module startup. An administrator provisions
+the file on the system volume before boot; ordinary applications cannot read
+or modify it. It contains one `ssid=` line (up to 32 bytes) and one `psk=` line
+(an 8–63 byte passphrase or a 64-digit hexadecimal PMK), and is limited to 128
+bytes. The profile is stored as plain text on the system volume. AX200 and
+AX210 are detected but do not yet have working transports. See `docs/WIFI.md`
+for pinned firmware and hardware acceptance steps.
+
 Rebuilding an image installs the current directory layout and guide into that
 new image. It does not migrate configuration in an existing installation.

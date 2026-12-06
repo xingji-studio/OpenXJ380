@@ -285,6 +285,14 @@ def copy_modules(root: Path) -> None:
         rm_rf(destination / "xhci.sys")
     for module_name in module_names:
         cp(ROOT / "out" / module_name, destination)
+    supplied_wifi = env("IWLWIFI_FIRMWARE_DIR", "")
+    supplied_profile = env("IWLWIFI_PROFILE_FILE", "")
+    firmware_dir = ROOT / Path(supplied_wifi).expanduser() if supplied_wifi else None
+    profile_file = ROOT / Path(supplied_profile).expanduser() if supplied_profile else None
+    try:
+        KERNEL_MODULES.stage_wifi_material(root, firmware_dir, profile_file)
+    except (OSError, ValueError) as error:
+        raise SystemExit(f"Intel Wi-Fi image staging: {error}") from error
 
 
 def copy_license_material(root: Path, *, complete: bool) -> None:

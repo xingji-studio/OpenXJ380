@@ -6,6 +6,7 @@
     {"name":"Uinxed NTFS reader fragments","slug":"ntfs-uinxed","license":"Apache-2.0","license_files":["driver/fs/ntfs/UINXED_LICENSE.txt","driver/fs/ntfs/UINXED_NOTICE.txt","driver/fs/ntfs/PROVENANCE.md","driver/fs/ntfs/SOURCE.json","driver/fs/ntfs/REFERENCES.json"],"source_files":["driver/fs/ntfs/format.h"],"bundle_source":false},
     {"name":"musl ELF definitions","slug":"musl-elf","license":"MIT","license_files":["third_party/musl-elf/COPYRIGHT","third_party/musl-elf/SOURCE.md"],"source_files":["include/elf.h","third_party/musl-elf/SOURCE.md"],"bundle_source":false},
     {"name":"lwIP","slug":"lwip","license":"BSD-style","license_files":["licenses/lwip-notice-full.txt"],"source_files":["kmod/netserver/lwip"],"bundle_source":false},
+    {"name":"iwlwifi and OpenBSD iwm driver adaptations","slug":"iwlwifi","license":"BSD-3-Clause AND ISC","license_files":["kmod/wifi/NOTICE","kmod/wifi/NOTICE.iwm","kmod/wifi/upstream/SOURCE.json"],"source_files":["kmod/wifi"],"bundle_source":false},
     {"name":"FatFs","slug":"fatfs","license":"BSD-style","license_files":["licenses/fatfs.txt"],"source_files":["driver/fs/fatfs"],"bundle_source":false},
     {"name":"dr_mp3","slug":"dr-mp3","license":"MIT-0 OR Unlicense","license_files":["include/dr_mp3.h"],"source_files":["include/dr_mp3.h"],"bundle_source":false},
     {"name":"libvterm","slug":"libvterm","license":"MIT","license_files":["third_party/libvterm/LICENSE"],"source_files":["third_party/libvterm"],"bundle_source":false},

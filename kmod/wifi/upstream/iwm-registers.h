@@ -1,0 +1,440 @@
+/*	$OpenBSD: if_iwmreg.h,v 1.70 2024/09/01 03:08:59 jsg Exp $	*/
+
+/******************************************************************************
+ *
+ * This file is provided under a dual BSD/GPLv2 license.  When using or
+ * redistributing this file, you may do so under either license.
+ *
+ * GPL LICENSE SUMMARY
+ *
+ * Copyright(c) 2005 - 2014 Intel Corporation. All rights reserved.
+ *
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of version 2 of the GNU General Public License as
+ * published by the Free Software Foundation.
+ *
+ * This program is distributed in the hope that it will be useful, but
+ * WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110,
+ * USA
+ *
+ * The full GNU General Public License is included in this distribution
+ * in the file called COPYING.
+ *
+ * Contact Information:
+ *  Intel Linux Wireless <ilw@linux.intel.com>
+ * Intel Corporation, 5200 N.E. Elam Young Parkway, Hillsboro, OR 97124-6497
+ *
+ * BSD LICENSE
+ *
+ * Copyright(c) 2005 - 2014 Intel Corporation. All rights reserved.
+ * All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ *
+ *  * Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ *  * Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in
+ *    the documentation and/or other materials provided with the
+ *    distribution.
+ *  * Neither the name Intel Corporation nor the names of its
+ *    contributors may be used to endorse or promote products derived
+ *    from this software without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+ * "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+ * LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+ * A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+ * OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+ * SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+ * LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+ * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+ * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ *
+ *****************************************************************************/
+
+#pragma once
+
+/* Extracted by tools/sync_wifi_registers.py; BSD alternative selected. */
+#define IWM_CSR_HW_IF_CONFIG_REG    (0x000) /* hardware interface config */
+#define IWM_CSR_INT_COALESCING      (0x004) /* accum ints, 32-usec units */
+#define IWM_CSR_INT                 (0x008) /* host interrupt status/ack */
+#define IWM_CSR_INT_MASK            (0x00c) /* host interrupt enable */
+#define IWM_CSR_FH_INT_STATUS       (0x010) /* busmaster int status/ack*/
+#define IWM_CSR_HW_REV              (0x028)
+#define IWM_CSR_UCODE_DRV_GP1_CLR   (0x05c)
+#define IWM_CSR_MAC_SHADOW_REG_CTRL	(0x0A8) /* 6000 and up */
+#define IWM_CSR_HW_IF_CONFIG_REG_MSK_MAC_DASH	(0x00000003)
+#define IWM_CSR_HW_IF_CONFIG_REG_MSK_MAC_STEP	(0x0000000C)
+#define IWM_CSR_HW_IF_CONFIG_REG_BIT_MAC_SI	(0x00000100)
+#define IWM_CSR_HW_IF_CONFIG_REG_BIT_RADIO_SI	(0x00000200)
+#define IWM_CSR_HW_IF_CONFIG_REG_MSK_PHY_TYPE	(0x00000C00)
+#define IWM_CSR_HW_IF_CONFIG_REG_MSK_PHY_DASH	(0x00003000)
+#define IWM_CSR_HW_IF_CONFIG_REG_MSK_PHY_STEP	(0x0000C000)
+#define IWM_CSR_HW_IF_CONFIG_REG_POS_MAC_DASH	(0)
+#define IWM_CSR_HW_IF_CONFIG_REG_POS_MAC_STEP	(2)
+#define IWM_CSR_HW_IF_CONFIG_REG_POS_PHY_TYPE	(10)
+#define IWM_CSR_HW_IF_CONFIG_REG_POS_PHY_DASH	(12)
+#define IWM_CSR_HW_IF_CONFIG_REG_POS_PHY_STEP	(14)
+#define IWM_CSR_INT_BIT_FH_RX	(1U << 31) /* Rx DMA, cmd responses, FH_INT[17:16] */
+#define IWM_CSR_INT_BIT_HW_ERR	(1 << 29) /* DMA hardware error FH_INT[31] */
+#define IWM_CSR_INT_BIT_RX_PERIODIC	(1 << 28) /* Rx periodic */
+#define IWM_CSR_INT_BIT_FH_TX	(1 << 27) /* Tx DMA FH_INT[1:0] */
+#define IWM_CSR_INT_BIT_SW_ERR	(1 << 25) /* uCode error */
+#define IWM_CSR_INT_BIT_SW_RX	(1 << 3)  /* Rx, command responses */
+#define IWM_CSR_FH_INT_BIT_HI_PRIOR  (1 << 30) /* High priority Rx, bypass coalescing */
+#define IWM_CSR_FH_INT_BIT_RX_CHNL1  (1 << 17) /* Rx channel 1 */
+#define IWM_CSR_FH_INT_BIT_RX_CHNL0  (1 << 16) /* Rx channel 0 */
+#define IWM_CSR_FH_INT_BIT_TX_CHNL1  (1 << 1)  /* Tx channel 1 */
+#define IWM_CSR_FH_INT_BIT_TX_CHNL0  (1 << 0)  /* Tx channel 0 */
+#define IWM_CSR_FH_INT_RX_MASK	(IWM_CSR_FH_INT_BIT_HI_PRIOR | \
+				IWM_CSR_FH_INT_BIT_RX_CHNL1 | \
+				IWM_CSR_FH_INT_BIT_RX_CHNL0)
+#define IWM_CSR_FH_INT_TX_MASK	(IWM_CSR_FH_INT_BIT_TX_CHNL1 | \
+				IWM_CSR_FH_INT_BIT_TX_CHNL0)
+#define IWM_CSR_HW_REV_DASH(_val)          (((_val) & 0x0000003) >> 0)
+#define IWM_CSR_HW_REV_STEP(_val)          (((_val) & 0x000000C) >> 2)
+#define IWM_CSR_UCODE_SW_BIT_RFKILL                     (0x00000002)
+#define IWM_CSR_UCODE_DRV_GP1_BIT_CMD_BLOCKED           (0x00000004)
+#define IWM_FH_UCODE_LOAD_STATUS	0x1af0
+#define IWM_FH_MEM_TB_MAX_LENGTH	0x20000
+#define IWM_FW_MEM_EXTENDED_START       0x40000
+#define IWM_FW_MEM_EXTENDED_END         0x57FFF
+#define IWM_LMPM_CHICK				0xa01ff8
+#define IWM_LMPM_CHICK_EXTENDED_ADDR_SPACE	0x01
+#define IWM_HBUS_BASE	(0x400)
+#define IWM_WFMP_MAC_ADDR_0			0xa03080
+#define IWM_WFMP_MAC_ADDR_1			0xa03084
+#define IWM_HBUS_TARG_WRPTR         (IWM_HBUS_BASE+0x060)
+#define IWM_HOST_INT_TIMEOUT_DEF	(0x40)
+#define IWM_UCODE_TLV_FLAGS_DW_BC_TABLE		(1 << 4)
+#define IWM_UCODE_TLV_API_WIFI_MCC_UPDATE	9
+#define IWM_UCODE_TLV_API_STA_TYPE		30
+#define IWM_UCODE_TLV_API_ADAPTIVE_DWELL	32
+#define IWM_UCODE_TLV_API_QUOTA_LOW_LATENCY	38
+#define IWM_UCODE_TLV_API_ADAPTIVE_DWELL_V2	42
+#define IWM_UCODE_TLV_API_SCAN_EXT_CHAN_VER	58
+#define IWM_UCODE_TLV_CAPA_LAR_SUPPORT			1
+#define IWM_UCODE_TLV_CAPA_UMAC_SCAN			2
+#define IWM_UCODE_TLV_CAPA_DQA_SUPPORT			12
+#define IWM_UCODE_TLV_CAPA_LAR_MULTI_MCC		29
+#define IWM_UCODE_TLV_CAPA_BINDING_CDB_SUPPORT		39
+#define IWM_UCODE_TLV_CAPA_CDB_SUPPORT			40
+#define IWM_UCODE_TLV_CAPA_DYNAMIC_QUOTA                44
+#define IWM_UCODE_TLV_CAPA_LAR_SUPPORT_V3		73
+#define IWM_FW_PHY_CFG_RADIO_TYPE_POS	0
+#define IWM_FW_PHY_CFG_RADIO_TYPE	(0x3 << IWM_FW_PHY_CFG_RADIO_TYPE_POS)
+#define IWM_FW_PHY_CFG_RADIO_STEP_POS	2
+#define IWM_FW_PHY_CFG_RADIO_STEP	(0x3 << IWM_FW_PHY_CFG_RADIO_STEP_POS)
+#define IWM_FW_PHY_CFG_RADIO_DASH_POS	4
+#define IWM_FW_PHY_CFG_RADIO_DASH	(0x3 << IWM_FW_PHY_CFG_RADIO_DASH_POS)
+#define IWM_FW_PHY_CFG_TX_CHAIN_POS	16
+#define IWM_FW_PHY_CFG_TX_CHAIN		(0xf << IWM_FW_PHY_CFG_TX_CHAIN_POS)
+#define IWM_FW_PHY_CFG_RX_CHAIN_POS	20
+#define IWM_FW_PHY_CFG_RX_CHAIN		(0xf << IWM_FW_PHY_CFG_RX_CHAIN_POS)
+#define IWM_PRPH_BASE	(0x00000)
+#define IWM_RELEASE_CPU_RESET		0x300c
+#define IWM_RELEASE_CPU_RESET_BIT	0x1000000
+#define IWM_SCD_MEM_LOWER_BOUND		(0x0000)
+#define IWM_SCD_FRAME_LIMIT				64
+#define IWM_SCD_QUEUE_STTS_REG_POS_TXF		(0)
+#define IWM_SCD_QUEUE_STTS_REG_POS_ACTIVE	(3)
+#define IWM_SCD_QUEUE_STTS_REG_POS_WSL		(4)
+#define IWM_SCD_QUEUE_STTS_REG_POS_SCD_ACT_EN	(19)
+#define IWM_SCD_QUEUE_STTS_REG_MSK		(0x017F0000)
+#define IWM_SCD_QUEUE_CTX_REG2_WIN_SIZE_POS	(0)
+#define IWM_SCD_QUEUE_CTX_REG2_FRAME_LIMIT_POS	(16)
+#define IWM_SCD_GP_CTRL_ENABLE_31_QUEUES	(1 << 0)
+#define IWM_SCD_GP_CTRL_AUTO_ACTIVE_MODE	(1 << 18)
+#define IWM_SCD_CONTEXT_MEM_LOWER_BOUND	(IWM_SCD_MEM_LOWER_BOUND + 0x600)
+#define IWM_SCD_TRANS_TBL_MEM_UPPER_BOUND (IWM_SCD_MEM_LOWER_BOUND + 0x808)
+#define IWM_SCD_CONTEXT_QUEUE_OFFSET(x)\
+	(IWM_SCD_CONTEXT_MEM_LOWER_BOUND + ((x) * 8))
+#define IWM_SCD_BASE			(IWM_PRPH_BASE + 0xa02c00)
+#define IWM_SCD_SRAM_BASE_ADDR	(IWM_SCD_BASE + 0x0)
+#define IWM_SCD_DRAM_BASE_ADDR	(IWM_SCD_BASE + 0x8)
+#define IWM_SCD_TXFACT		(IWM_SCD_BASE + 0x10)
+#define IWM_SCD_CHAINEXT_EN	(IWM_SCD_BASE + 0x244)
+#define IWM_SCD_AGGR_SEL	(IWM_SCD_BASE + 0x248)
+#define IWM_SCD_GP_CTRL		(IWM_SCD_BASE + 0x1a8)
+#define IWM_SCD_EN_CTRL		(IWM_SCD_BASE + 0x254)
+#define IWM_FH_MEM_LOWER_BOUND                   (0x1000)
+#define IWM_FH_KW_MEM_ADDR_REG		     (IWM_FH_MEM_LOWER_BOUND + 0x97C)
+#define IWM_FH_MEM_CBBC_0_15_LOWER_BOUND	(IWM_FH_MEM_LOWER_BOUND + 0x9D0)
+#define IWM_FH_MEM_CBBC_16_19_LOWER_BOUND	(IWM_FH_MEM_LOWER_BOUND + 0xBF0)
+#define IWM_FH_MEM_CBBC_20_31_LOWER_BOUND	(IWM_FH_MEM_LOWER_BOUND + 0xB20)
+#define IWM_FH_MEM_RSCSR_LOWER_BOUND	(IWM_FH_MEM_LOWER_BOUND + 0xBC0)
+#define IWM_FH_MEM_RSCSR_CHNL0		(IWM_FH_MEM_RSCSR_LOWER_BOUND)
+#define IWM_FH_RSCSR_CHNL0_STTS_WPTR_REG	(IWM_FH_MEM_RSCSR_CHNL0)
+#define IWM_FH_RSCSR_CHNL0_RBDCB_BASE_REG	(IWM_FH_MEM_RSCSR_CHNL0 + 0x004)
+#define IWM_FH_RSCSR_CHNL0_RBDCB_WPTR_REG	(IWM_FH_MEM_RSCSR_CHNL0 + 0x008)
+#define IWM_FH_RSCSR_CHNL0_WPTR		(IWM_FH_RSCSR_CHNL0_RBDCB_WPTR_REG)
+#define IWM_FW_RSCSR_CHNL0_RXDCB_RDPTR_REG	(IWM_FH_MEM_RSCSR_CHNL0 + 0x00c)
+#define IWM_FH_RSCSR_CHNL0_RDPTR		IWM_FW_RSCSR_CHNL0_RXDCB_RDPTR_REG
+#define IWM_FH_MEM_RCSR_LOWER_BOUND      (IWM_FH_MEM_LOWER_BOUND + 0xC00)
+#define IWM_FH_MEM_RCSR_CHNL0            (IWM_FH_MEM_RCSR_LOWER_BOUND)
+#define IWM_FH_MEM_RCSR_CHNL0_CONFIG_REG	(IWM_FH_MEM_RCSR_CHNL0)
+#define IWM_FH_MEM_RCSR_CHNL0_RBDCB_WPTR	(IWM_FH_MEM_RCSR_CHNL0 + 0x8)
+#define IWM_FH_MEM_RCSR_CHNL0_FLUSH_RB_REQ	(IWM_FH_MEM_RCSR_CHNL0 + 0x10)
+#define IWM_FH_RCSR_RX_CONFIG_RBDCB_SIZE_POS	(20)
+#define IWM_FH_RCSR_RX_CONFIG_REG_IRQ_RBTH_POS	(4)
+#define IWM_RX_RB_TIMEOUT	(0x11)
+#define IWM_FH_RCSR_RX_CONFIG_CHNL_EN_ENABLE_VAL        (0x80000000)
+#define IWM_FH_RCSR_RX_CONFIG_REG_VAL_RB_SIZE_4K    (0x00000000)
+#define IWM_FH_RCSR_CHNL0_RX_IGNORE_RXF_EMPTY              (0x00000004)
+#define IWM_FH_RCSR_CHNL0_RX_CONFIG_IRQ_DEST_INT_HOST_VAL  (0x00001000)
+#define IWM_FH_MEM_RSSR_LOWER_BOUND     (IWM_FH_MEM_LOWER_BOUND + 0xC40)
+#define IWM_FH_MEM_RSSR_RX_STATUS_REG	(IWM_FH_MEM_RSSR_LOWER_BOUND + 0x004)
+#define IWM_FH_RSSR_CHNL0_RX_STATUS_CHNL_IDLE	(0x01000000)
+#define IWM_FH_MEM_TFDIB_REG1_ADDR_BITSHIFT	28
+#define IWM_FH_TFDIB_LOWER_BOUND       (IWM_FH_MEM_LOWER_BOUND + 0x900)
+#define IWM_FH_TFDIB_CTRL0_REG(_chnl)  (IWM_FH_TFDIB_LOWER_BOUND + 0x8 * (_chnl))
+#define IWM_FH_TFDIB_CTRL1_REG(_chnl)  (IWM_FH_TFDIB_LOWER_BOUND + 0x8 * (_chnl) + 0x4)
+#define IWM_FH_TCSR_LOWER_BOUND  (IWM_FH_MEM_LOWER_BOUND + 0xD00)
+#define IWM_FH_TCSR_CHNL_NUM                            (8)
+#define IWM_FH_TCSR_CHNL_TX_CONFIG_REG(_chnl)	\
+		(IWM_FH_TCSR_LOWER_BOUND + 0x20 * (_chnl))
+#define IWM_FH_TCSR_CHNL_TX_BUF_STS_REG(_chnl)	\
+		(IWM_FH_TCSR_LOWER_BOUND + 0x20 * (_chnl) + 0x8)
+#define IWM_FH_TCSR_TX_CONFIG_REG_VAL_DMA_CREDIT_DISABLE	(0x00000000)
+#define IWM_FH_TCSR_TX_CONFIG_REG_VAL_DMA_CREDIT_ENABLE		(0x00000008)
+#define IWM_FH_TCSR_TX_CONFIG_REG_VAL_CIRQ_HOST_ENDTFD	(0x00100000)
+#define IWM_FH_TCSR_TX_CONFIG_REG_VAL_DMA_CHNL_PAUSE		(0x00000000)
+#define IWM_FH_TCSR_TX_CONFIG_REG_VAL_DMA_CHNL_ENABLE		(0x80000000)
+#define IWM_FH_TCSR_CHNL_TX_BUF_STS_REG_VAL_TFDB_VALID	(0x00000003)
+#define IWM_FH_TCSR_CHNL_TX_BUF_STS_REG_POS_TB_NUM		(20)
+#define IWM_FH_TCSR_CHNL_TX_BUF_STS_REG_POS_TB_IDX		(12)
+#define IWM_FH_SRVC_CHNL		(9)
+#define IWM_FH_SRVC_LOWER_BOUND	(IWM_FH_MEM_LOWER_BOUND + 0x9C8)
+#define IWM_FH_SRVC_CHNL_SRAM_ADDR_REG(_chnl) \
+		(IWM_FH_SRVC_LOWER_BOUND + ((_chnl) - 9) * 0x4)
+#define IWM_FH_TX_CHICKEN_BITS_REG	(IWM_FH_MEM_LOWER_BOUND + 0xE98)
+#define IWM_FH_TX_CHICKEN_BITS_SCD_AUTO_RETRY_EN	(0x00000002)
+#define IWM_TFD_QUEUE_SIZE_MAX		(256)
+#define IWM_TFD_QUEUE_SIZE_BC_DUP	(64)
+#define IWM_TFD_QUEUE_BC_SIZE		(IWM_TFD_QUEUE_SIZE_MAX + \
+					IWM_TFD_QUEUE_SIZE_BC_DUP)
+#define IWM_TX_CRC_SIZE 4
+#define IWM_TX_DELIMITER_SIZE 4
+#define IWM_MAX_QUEUES	31
+#define IWM_DQA_CMD_QUEUE		0
+#define IWM_DQA_AUX_QUEUE		1
+#define IWM_DQA_MIN_MGMT_QUEUE		5
+#define IWM_MAX_TID_COUNT	8
+#define IWM_CMD_QUEUE		9
+#define IWM_TX_FIFO_BE	1
+#define IWM_TX_FIFO_MCAST	5
+#define IWM_TX_FIFO_CMD	7
+#define IWM_STATION_COUNT	16
+#define IWM_ALIVE		0x1
+#define IWM_INIT_COMPLETE_NOTIF	0x4
+#define IWM_PHY_CONTEXT_CMD	0x8
+#define IWM_SCAN_CFG_CMD			0xc
+#define IWM_SCAN_REQ_UMAC			0xd
+#define IWM_SCAN_COMPLETE_UMAC			0xf
+#define IWM_ADD_STA	0x18
+#define IWM_TX_CMD		0x1c
+#define IWM_SCD_QUEUE_CFG	0x1d
+#define IWM_MAC_CONTEXT_CMD		0x28
+#define IWM_TIME_EVENT_CMD		0x29 /* both CMD and response */
+#define IWM_BINDING_CONTEXT_CMD		0x2b
+#define IWM_TIME_QUOTA_CMD		0x2c
+#define IWM_FW_PAGING_BLOCK_CMD	0x4f
+#define IWM_PHY_CONFIGURATION_CMD		0x6a
+#define IWM_CALIB_RES_NOTIF_PHY_DB		0x6b
+#define IWM_PHY_DB_CMD				0x6c
+#define IWM_POWER_TABLE_CMD				0x77
+#define IWM_NVM_ACCESS_CMD	0x88
+#define IWM_TX_ANT_CONFIGURATION_CMD	0x98
+#define IWM_BT_CONFIG			0x9b
+#define IWM_REPLY_RX_PHY_CMD	0xc0
+#define IWM_REPLY_RX_MPDU_CMD	0xc1
+#define IWM_MCC_UPDATE_CMD	0xc8
+#define IWM_REPLY_SF_CFG_CMD		0xd1
+#define IWM_MCAST_FILTER_CMD	0xd0
+#define IWM_LONG_GROUP		0x1
+#define IWM_DATA_PATH_GROUP	0x5
+#define IWM_DQA_ENABLE_CMD	0x00
+#define IWM_PHY_DB_CFG 			1
+#define IWM_PHY_DB_CALIB_NCH		2
+#define IWM_PHY_DB_CALIB_CHG_PAPD	4
+#define IWM_PHY_DB_CALIB_CHG_TXP	5
+#define IWM_MAC_ADDRESS_OVERRIDE_8000	1
+#define IWM_RADIO_CFG_8000	0
+#define IWM_SKU_8000		2
+#define IWM_NVM_LAR_OFFSET_8000_OLD	0x4C7
+#define IWM_NVM_LAR_OFFSET_8000		0x507
+#define IWM_NVM_LAR_ENABLED_8000	0x7
+#define IWM_NVM_SKU_CAP_BAND_24GHZ	(1 << 0)
+#define IWM_NVM_SKU_CAP_BAND_52GHZ	(1 << 1)
+#define IWM_NVM_RF_CFG_TX_ANT_MSK_8000(x)	((x >> 24) & 0xF)
+#define IWM_NVM_RF_CFG_RX_ANT_MSK_8000(x)	((x >> 28) & 0xF)
+#define IWM_NVM_CHANNEL_VALID	(1 << 0)
+#define IWM_NVM_CHANNEL_ACTIVE	(1 << 3)
+#define IWM_NVM_CHANNEL_RADAR	(1 << 4)
+#define IWM_NVM_ACCESS_TARGET_CACHE	0
+#define IWM_NVM_SECTION_TYPE_SW			1
+#define IWM_NVM_SECTION_TYPE_REGULATORY		3
+#define IWM_NVM_SECTION_TYPE_HW_8000		10
+#define IWM_NVM_SECTION_TYPE_MAC_OVERRIDE	11
+#define IWM_NVM_SECTION_TYPE_PHY_SKU		12
+#define IWM_PAGE_2_EXP_SIZE 12 /* 4K == 2^12 */
+#define IWM_FW_PAGING_SIZE (1 << IWM_PAGE_2_EXP_SIZE) /* page size is 4KB */
+#define IWM_PAGE_PER_GROUP_2_EXP_SIZE 3
+#define IWM_NUM_OF_PAGE_PER_GROUP (1 << IWM_PAGE_PER_GROUP_2_EXP_SIZE)
+#define IWM_PAGING_BLOCK_SIZE (IWM_NUM_OF_PAGE_PER_GROUP * IWM_FW_PAGING_SIZE)
+#define IWM_BLOCK_2_EXP_SIZE (IWM_PAGE_2_EXP_SIZE + IWM_PAGE_PER_GROUP_2_EXP_SIZE)
+#define IWM_BLOCK_PER_IMAGE_2_EXP_SIZE 5
+#define IWM_NUM_OF_BLOCK_PER_IMAGE (1 << IWM_BLOCK_PER_IMAGE_2_EXP_SIZE)
+#define IWM_MAX_PAGING_IMAGE_SIZE (IWM_NUM_OF_BLOCK_PER_IMAGE * IWM_PAGING_BLOCK_SIZE)
+#define IWM_PAGING_CMD_IS_SECURED (1 << 9)
+#define IWM_PAGING_CMD_IS_ENABLED (1 << 8)
+#define IWM_PAGING_CMD_NUM_OF_PAGES_IN_LAST_GRP_POS 0
+#define IWM_NUM_OF_FW_PAGING_BLOCKS	33 /* 32 for data and 1 block for CSS */
+#define IWM_ALIVE_STATUS_OK 0xCAFE
+#define IWM_FW_CTXT_INVALID	(0xffffffff)
+#define IWM_FW_CTXT_ACTION_ADD		1
+#define IWM_FW_CTXT_ACTION_MODIFY	2
+#define IWM_TE_BSS_STA_AGGRESSIVE_ASSOC	0
+#define IWM_TE_V2_FRAG_NONE		0
+#define IWM_T2_V2_START_IMMEDIATELY		(1 << 11)
+#define IWM_LMAC_24G_INDEX		0
+#define IWM_LMAC_5G_INDEX		1
+#define IWM_MAX_QUOTA 128
+#define IWM_PHY_BAND_5  (0)
+#define IWM_PHY_BAND_24 (1)
+#define IWM_PHY_VHT_CHANNEL_MODE20	(0x0)
+#define IWM_PHY_VHT_CTRL_POS_1_BELOW  (0x0)
+#define IWM_PHY_RX_CHAIN_VALID_POS		(1)
+#define IWM_PHY_RX_CHAIN_CNT_POS		(10)
+#define IWM_PHY_RX_CHAIN_MIMO_CNT_POS	(12)
+#define IWM_NUM_PHY_CTX	3
+#define IWM_RX_INFO_ENERGY_ANT_ABC_IDX 1
+#define IWM_RX_MPDU_RES_STATUS_CRC_OK			(1 << 0)
+#define IWM_RX_MPDU_RES_STATUS_OVERRUN_OK		(1 << 1)
+#define IWM_SF_INIT_OFF		3
+#define IWM_SF_NUM_SCENARIO		5
+#define IWM_SF_NUM_TIMEOUT_TYPES 2	/* Aging timer and Idle timer */
+#define IWM_SF_W_MARK_MIMO2 8192
+#define IWM_SF_W_MARK_SCAN 4096
+#define IWM_SF_SINGLE_UNICAST_IDLE_TIMER_DEF 160	/* 150 uSec  */
+#define IWM_SF_SINGLE_UNICAST_AGING_TIMER_DEF 400	/* 0.4 mSec */
+#define IWM_SF_LONG_DELAY_AGING_TIMER 1000000	/* 1 Sec */
+#define IWM_MAC_INDEX_AUX		4
+#define IWM_MAC_FLG_SHORT_SLOT		(1 << 4)
+#define IWM_MAC_FLG_SHORT_PREAMBLE	(1 << 5)
+#define IWM_FW_MAC_TYPE_BSS_STA		5
+#define IWM_TSF_ID_A	0
+#define IWM_MAC_FILTER_ACCEPT_GRP		(1 << 2)
+#define IWM_MAC_FILTER_DIS_DECRYPT		(1 << 3)
+#define IWM_MAC_FILTER_DIS_GRP_DECRYPT		(1 << 4)
+#define IWM_MAC_FILTER_IN_BEACON		(1 << 6)
+#define IWM_DEVICE_POWER_FLAGS_POWER_SAVE_ENA_MSK	(1 << 0)
+#define IWM_RATE_6M_PLCP 	13
+#define IWM_RATE_9M_PLCP 	15
+#define IWM_RATE_12M_PLCP	5
+#define IWM_RATE_18M_PLCP	7
+#define IWM_RATE_24M_PLCP	9
+#define IWM_RATE_36M_PLCP	11
+#define IWM_RATE_48M_PLCP	1
+#define IWM_RATE_54M_PLCP	3
+#define IWM_RATE_1M_PLCP 	10
+#define IWM_RATE_2M_PLCP 	20
+#define IWM_RATE_5M_PLCP 	55
+#define IWM_RATE_11M_PLCP	110
+#define IWM_RATE_MCS_CCK_POS 9
+#define IWM_RATE_MCS_CCK_MSK (1 << IWM_RATE_MCS_CCK_POS)
+#define IWM_RATE_MCS_ANT_POS		14
+#define IWM_TX_CMD_FLG_ACK		(1 << 3)
+#define IWM_TX_CMD_FLG_BT_DIS		(1 << 12)
+#define IWM_TX_CMD_FLG_SEQ_CTL		(1 << 13)
+#define IWM_TX_CMD_LIFE_TIME_INFINITE	0xFFFFFFFF
+#define IWM_TID_NON_QOS		0
+#define IWM_TID_MGMT		15
+#define IWM_MGMT_DFAULT_RETRY_LIMIT		3
+#define IWM_RTS_DFAULT_RETRY_LIMIT		3
+#define IWM_LOW_RETRY_LIMIT			7
+#define IWM_TX_STATUS_MSK		0x000000ff
+#define IWM_TX_STATUS_SUCCESS		0x01
+#define IWM_TX_STATUS_DIRECT_DONE	0x02
+#define IWM_PROBE_OPTION_MAX		20
+#define IWM_SCAN_OFFLOAD_PROBE_REQ_SIZE	512
+#define IWM_MAX_SCHED_SCAN_PLANS 2
+#define IWM_SCAN_PRIORITY_HIGH		2
+#define IWM_SCAN_OFFLOAD_COMPLETED	1
+#define IWM_SCAN_CONFIG_FLAG_ACTIVATE			(1 << 0)
+#define IWM_SCAN_CONFIG_FLAG_ALLOW_CHUB_REQS		(1 << 3)
+#define IWM_SCAN_CONFIG_FLAG_SET_TX_CHAINS		(1 << 8)
+#define IWM_SCAN_CONFIG_FLAG_SET_RX_CHAINS		(1 << 9)
+#define IWM_SCAN_CONFIG_FLAG_SET_AUX_STA_ID		(1 << 10)
+#define IWM_SCAN_CONFIG_FLAG_SET_ALL_TIMES		(1 << 11)
+#define IWM_SCAN_CONFIG_FLAG_SET_CHANNEL_FLAGS		(1 << 13)
+#define IWM_SCAN_CONFIG_FLAG_SET_LEGACY_RATES		(1 << 14)
+#define IWM_SCAN_CONFIG_FLAG_SET_MAC_ADDR		(1 << 15)
+#define IWM_SCAN_CONFIG_FLAG_CLEAR_FRAGMENTED		(1 << 17)
+#define IWM_SCAN_CONFIG_N_CHANNELS(n) ((n) << 26)
+#define IWM_SCAN_CONFIG_RATE_6M		(1 << 0)
+#define IWM_SCAN_CONFIG_RATE_9M		(1 << 1)
+#define IWM_SCAN_CONFIG_RATE_12M	(1 << 2)
+#define IWM_SCAN_CONFIG_RATE_18M	(1 << 3)
+#define IWM_SCAN_CONFIG_RATE_24M	(1 << 4)
+#define IWM_SCAN_CONFIG_RATE_36M	(1 << 5)
+#define IWM_SCAN_CONFIG_RATE_48M	(1 << 6)
+#define IWM_SCAN_CONFIG_RATE_54M	(1 << 7)
+#define IWM_SCAN_CONFIG_RATE_1M		(1 << 8)
+#define IWM_SCAN_CONFIG_RATE_2M		(1 << 9)
+#define IWM_SCAN_CONFIG_RATE_5M		(1 << 10)
+#define IWM_SCAN_CONFIG_RATE_11M	(1 << 11)
+#define IWM_SCAN_CONFIG_SUPPORTED_RATE(rate)	((rate) << 16)
+#define IWM_UMAC_SCAN_UID_SEQ_OFFSET		8
+#define IWM_UMAC_SCAN_GEN_FLAGS_PASS_ALL	(1 << 2)
+#define IWM_UMAC_SCAN_GEN_FLAGS_PASSIVE		(1 << 3)
+#define IWM_UMAC_SCAN_GEN_FLAGS_ITER_COMPLETE	(1 << 5)
+#define IWM_UMAC_SCAN_GEN_FLAGS_ADAPTIVE_DWELL		(1 << 13)
+#define IWM_SCAN_REQ_UMAC_SIZE_V7 48
+#define IWM_STA_FLG_FAT_EN_MSK		(3 << 26)
+#define IWM_STA_FLG_MIMO_EN_MSK		(3 << 28)
+#define IWM_ADD_STA_STATUS_MASK		0xFF
+#define IWM_STA_LINK		0
+#define IWM_STA_AUX_ACTIVITY	4
+#define IWM_ADD_STA_SUCCESS			0x1
+#define IWM_BT_COEX_WIFI		0x3
+#define IWM_BT_COEX_HIGH_BAND_RET	(1 << 4)
+#define IWM_MCC_RESP_NEW_CHAN_PROFILE			0
+#define IWM_MCC_RESP_SAME_CHAN_PROFILE			1
+#define IWM_MCC_SOURCE_GET_CURRENT		0x10
+#define IWM_FRAME_LIMIT	64
+#define IWM_WIDE_ID(grp, opcode) ((grp << 8) | opcode)
+#define	IWM_FH_RSCSR_FRAME_SIZE_MSK	0x00003fff
+#define	IWM_FH_RSCSR_FRAME_INVALID	0x55550000
+#define	IWM_FH_RSCSR_FRAME_ALIGN	0x40
+static inline unsigned int IWM_FH_MEM_CBBC_QUEUE(unsigned int chnl)
+{
+	if (chnl < 16)
+		return IWM_FH_MEM_CBBC_0_15_LOWER_BOUND + 4 * chnl;
+	if (chnl < 20)
+		return IWM_FH_MEM_CBBC_16_19_LOWER_BOUND + 4 * (chnl - 16);
+	return IWM_FH_MEM_CBBC_20_31_LOWER_BOUND + 4 * (chnl - 20);
+}
+static inline unsigned int IWM_SCD_QUEUE_RDPTR(unsigned int chnl)
+{
+	if (chnl < 20)
+		return IWM_SCD_BASE + 0x68 + chnl * 4;
+	return IWM_SCD_BASE + 0x2B4 + chnl * 4;
+}
+static inline unsigned int IWM_SCD_QUEUE_STATUS_BITS(unsigned int chnl)
+{
+	if (chnl < 20)
+		return IWM_SCD_BASE + 0x10c + chnl * 4;
+	return IWM_SCD_BASE + 0x334 + chnl * 4;
+}

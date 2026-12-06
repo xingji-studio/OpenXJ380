@@ -1,0 +1,47 @@
+{
+  "schema": 1,
+  "driver_baseline": "Linux v6.6, ffc253263a1375a65fa6c9f62a893e9767fbebfa",
+  "source": "https://gitlab.com/kernel-firmware/linux-firmware/-/tree/20231030",
+  "license": {
+    "name": "LICENCE.iwlwifi_firmware",
+    "size": 2046,
+    "sha256": "16d5040c7cf851fc693b7542e20870935b99802533ea1bfd231c377a2305e5c5"
+  },
+  "models": {
+    "8260": {
+      "api": 36,
+      "files": [
+        {
+          "name": "iwlwifi-8000C-36.ucode",
+          "size": 2428004,
+          "sha256": "a830767818a47b5c51ae3a763fa7a65b03703ce38d3ef5918d8cd7ba82859c64"
+        }
+      ]
+    },
+    "AX200": {
+      "api": 77,
+      "files": [
+        {
+          "name": "iwlwifi-cc-a0-77.ucode",
+          "size": 1366184,
+          "sha256": "758014f63ea46b32697b002718d9e3a395c1cd35ae947d6cf1368df26f48b424"
+        }
+      ]
+    },
+    "AX210": {
+      "api": 83,
+      "files": [
+        {
+          "name": "iwlwifi-ty-a0-gf-a0-83.ucode",
+          "size": 1683076,
+          "sha256": "c90da88a6dc8b159e14e378f66d52f52eb553dacdb90f053da612fc68668b7a6"
+        },
+        {
+          "name": "iwlwifi-ty-a0-gf-a0.pnvm",
+          "size": 55484,
+          "sha256": "b0979b1b822dc4ab13dcf3c7861cea987647f4f41e454f4e73d1d15c76d94b52"
+        }
+      ]
+    }
+  }
+}
