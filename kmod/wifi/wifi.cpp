@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "control.h"
 #include "station8260.h"
 #include "wpa2.h"
 
@@ -14,6 +15,7 @@ extern "C"
 #include <cpu/lock.h>
 #include <errno.h>
 #include <net/netdev_state.h>
+#include <net/xnet_wifi_provider.h>
 #include <rng.h>
 
 namespace wifi
@@ -77,6 +79,12 @@ struct Profile
     size_t ssid_bytes;
     uint8_t pmk[WPA2_PMK_BYTES];
     ~Profile() { erase_secret(pmk, sizeof(pmk)); }
+
+    void clear()
+    {
+        erase_secret(pmk, sizeof(pmk));
+        ssid_bytes = 0;
+    }
 };
 
 struct Device
@@ -84,12 +92,111 @@ struct Device
     pci_device_t *pci;
     const Model *model;
     volatile uint32_t *mmio;
-    unsigned number;
     Port *port;
     bool scan_published;
 };
 
-Device devices[PCI_DEVICE_MAX];
+Device device;
+
+// The control API manages the primary supported adapter. Only its worker
+// touches firmware, DMA and station state. Other tasks can only copy a
+// snapshot or publish a single bounded command.
+spin_t control_lock = SPIN_INIT;
+XNetWifiStatus status;
+uint32_t pending;
+XNetWifiConnectDesc pending_connect;
+bool worker_available, recovering;
+bool manual_control;
+
+bool command_pending()
+{
+    return __atomic_load_n(&pending, __ATOMIC_ACQUIRE) != static_cast<uint32_t>(Action::None);
+}
+
+void set_pending(Action action)
+{
+    __atomic_store_n(&pending, static_cast<uint32_t>(action), __ATOMIC_RELEASE);
+}
+
+void set_state(uint32_t state, uint32_t error = 0, const XNetWifiAccessPoint *target = nullptr)
+{
+    spin_lock(&control_lock);
+    if (!command_pending())
+    {
+        status.state = state;
+        status.error = error;
+        if (target) status.target = *target;
+        else if (state == XNET_WIFI_IDLE || state == XNET_WIFI_FAILED || state == XNET_WIFI_SCANNING)
+            status.target = {};
+    }
+    spin_unlock(&control_lock);
+}
+
+int wifi_status(XNetWifiStatus *out)
+{
+    spin_lock(&control_lock);
+    *out = status;
+    spin_unlock(&control_lock);
+    return 0;
+}
+
+int submit(Action action, const XNetWifiConnectDesc *request = nullptr)
+{
+    int error = 0;
+    spin_lock(&control_lock);
+    auto state = status.state;
+    XNetWifiAccessPoint target = {};
+    if (state == XNET_WIFI_UNSUPPORTED) error = -EOPNOTSUPP;
+    else if (!worker_available) error = -ENODEV;
+    else if (recovering || state == XNET_WIFI_DISCONNECTING) error = -EBUSY;
+    else if (action == Action::Disconnect)
+    {
+        if (state != XNET_WIFI_CONNECTED && state != XNET_WIFI_CONNECTING) error = -ENOTCONN;
+    }
+    else if (command_pending() || state == XNET_WIFI_CONNECTING || state == XNET_WIFI_SCANNING)
+        error = -EBUSY;
+    else if (action == Action::Scan && state == XNET_WIFI_CONNECTED) error = -EISCONN;
+    else if (action == Action::Connect) error = select_target(status, *request, target);
+
+    if (!error)
+    {
+        manual_control = true;
+        // Disconnect can supersede a connect that the worker has not consumed.
+        erase_secret(&pending_connect, sizeof(pending_connect));
+        if (action == Action::Connect)
+        {
+            pending_connect = *request;
+            status.target = target;
+        }
+        else status.target = {};
+        status.error = 0;
+        status.state = action == Action::Scan ? XNET_WIFI_SCANNING :
+                       action == Action::Connect ? XNET_WIFI_CONNECTING : XNET_WIFI_DISCONNECTING;
+        set_pending(action);
+    }
+    spin_unlock(&control_lock);
+    return error;
+}
+
+Action take_command(XNetWifiConnectDesc &request, XNetWifiAccessPoint &target, bool &manual)
+{
+    spin_lock(&control_lock);
+    manual = manual_control;
+    auto action = static_cast<Action>(__atomic_load_n(&pending, __ATOMIC_RELAXED));
+    if (action == Action::Connect)
+    {
+        request = pending_connect;
+        target = status.target;
+        erase_secret(&pending_connect, sizeof(pending_connect));
+    }
+    set_pending(Action::None);
+    spin_unlock(&control_lock);
+    return action;
+}
+
+int wifi_scan() { return submit(Action::Scan); }
+int wifi_connect(const XNetWifiConnectDesc *request) { return submit(Action::Connect, request); }
+int wifi_disconnect() { return submit(Action::Disconnect); }
 
 struct ScanReport
 {
@@ -166,7 +273,7 @@ void publish_scan_report(Device &device, const ScanResults8260 &scan)
     endpoint.flag = 1;
     endpoint.read = read_scan_report;
     endpoint.write = write_scan_report;
-    snprintf(endpoint.drive_name, sizeof(endpoint.drive_name), "wifi%u", device.number);
+    snprintf(endpoint.drive_name, sizeof(endpoint.drive_name), "wifi0");
     int id = regist_device(nullptr, endpoint);
     if (id < 0)
     {
@@ -333,11 +440,22 @@ uint8_t *read_firmware(const Model &model, FirmwareView &view)
     return nullptr;
 }
 
-int hex_digit(uint8_t digit)
+bool configure_profile(Profile &profile, const uint8_t *ssid, size_t ssid_bytes, const uint8_t *psk, size_t psk_bytes)
 {
-    if (digit >= '0' && digit <= '9') return digit - '0';
-    digit |= 0x20;
-    return digit >= 'a' && digit <= 'f' ? digit - 'a' + 10 : -1;
+    if (!ssid || !ssid_bytes || ssid_bytes > sizeof(profile.ssid) || psk_bytes < 8 || psk_bytes > 64) return false;
+    if (psk_bytes == 64)
+    {
+        for (unsigned i = 0; i < WPA2_PMK_BYTES; ++i)
+        {
+            int high = hex_digit(psk[2 * i]), low = hex_digit(psk[2 * i + 1]);
+            if (high < 0 || low < 0) return false;
+            profile.pmk[i] = uint8_t((high << 4) | low);
+        }
+    }
+    else if (!derive_pmk(psk, psk_bytes, ssid, ssid_bytes, profile.pmk)) return false;
+    __builtin_memcpy(profile.ssid, ssid, ssid_bytes);
+    profile.ssid_bytes = ssid_bytes;
+    return true;
 }
 
 bool parse_profile(const uint8_t *data, size_t bytes, Profile &profile)
@@ -367,20 +485,7 @@ bool parse_profile(const uint8_t *data, size_t bytes, Profile &profile)
         else if (length) return false;
         start = end + 1;
     }
-    if (!ssid || ssid_bytes > sizeof(profile.ssid) || psk_bytes < 8 || psk_bytes > 64) return false;
-    if (psk_bytes == 64)
-    {
-        for (unsigned i = 0; i < WPA2_PMK_BYTES; ++i)
-        {
-            int high = hex_digit(psk[2 * i]), low = hex_digit(psk[2 * i + 1]);
-            if (high < 0 || low < 0) return false;
-            profile.pmk[i] = uint8_t((high << 4) | low);
-        }
-    }
-    else if (!derive_pmk(psk, psk_bytes, ssid, ssid_bytes, profile.pmk)) return false;
-    __builtin_memcpy(profile.ssid, ssid, ssid_bytes);
-    profile.ssid_bytes = ssid_bytes;
-    return true;
+    return psk && configure_profile(profile, ssid, ssid_bytes, psk, psk_bytes);
 }
 
 void load_profile(Profile &profile)
@@ -399,15 +504,54 @@ void load_profile(Profile &profile)
     erase_secret(buffer, sizeof(buffer));
 }
 
-const AccessPoint8260 *find_access_point(const Nvm8260 &nvm, const ScanResults8260 &scan, const Profile &profile)
+XNetWifiAccessPoint describe_point(const Nvm8260 &nvm, const AccessPoint8260 &ap)
+{
+    XNetWifiAccessPoint point = {};
+    __builtin_memcpy(point.bssid, ap.bssid, sizeof(point.bssid));
+    __builtin_memcpy(point.ssid, ap.ssid, ap.ssid_bytes);
+    point.ssid_bytes = ap.ssid_bytes;
+    point.channel = ap.channel;
+    point.rssi_dbm = ap.rssi_dbm;
+    point.security = !(ap.capabilities & 0x10) ? XNET_WIFI_OPEN :
+                     supports_wpa2(ap.rsn, ap.rsn_bytes) ? XNET_WIFI_WPA2_PERSONAL : XNET_WIFI_PROTECTED;
+    point.connectable = point.security == XNET_WIFI_WPA2_PERSONAL && ap.ssid_bytes &&
+                        ap.dtim_period && ap.rates && !ap.unsupported_basic_rate && can_associate8260(nvm, ap.channel);
+    return point;
+}
+
+void publish_scan(const Nvm8260 &nvm, const ScanResults8260 &scan)
+{
+    XNetWifiAccessPoint sorted[XNET_WIFI_MAX_APS];
+    for (unsigned i = 0; i < scan.count; ++i)
+    {
+        auto point = describe_point(nvm, scan.points[i]);
+        unsigned j = i;
+        while (j && (point.connectable > sorted[j - 1].connectable ||
+                     (point.connectable == sorted[j - 1].connectable && point.rssi_dbm > sorted[j - 1].rssi_dbm)))
+        {
+            sorted[j] = sorted[j - 1];
+            --j;
+        }
+        sorted[j] = point;
+    }
+    spin_lock(&control_lock);
+    ++status.scan_generation;
+    status.count = scan.count;
+    __builtin_memset(status.points, 0, sizeof(status.points));
+    __builtin_memcpy(status.points, sorted, scan.count * sizeof(sorted[0]));
+    spin_unlock(&control_lock);
+}
+
+const AccessPoint8260 *find_access_point(const Nvm8260 &nvm, const ScanResults8260 &scan, const Profile &profile,
+                                        const XNetWifiAccessPoint *target)
 {
     const AccessPoint8260 *best = nullptr;
     for (unsigned i = 0; i < scan.count; ++i)
     {
         const auto &ap = scan.points[i];
         if (ap.ssid_bytes != profile.ssid_bytes || __builtin_memcmp(ap.ssid, profile.ssid, ap.ssid_bytes) ||
-            !(ap.capabilities & 0x10) || !ap.dtim_period || !ap.rates || ap.unsupported_basic_rate ||
-            !can_associate8260(nvm, ap.channel) || !supports_wpa2(ap.rsn, ap.rsn_bytes)) continue;
+            (target && !same_mac(ap.bssid, target->bssid)) || !describe_point(nvm, ap).connectable)
+            continue;
         if (!best || ap.rssi_dbm > best->rssi_dbm) best = &ap;
     }
     return best;
@@ -449,6 +593,13 @@ bool register_port(Device &device, const uint8_t *mac)
         return false;
     }
     device.port = port;
+    NetdevInfo info = {};
+    if (!netdev_get_info(port->netdev, &info))
+    {
+        spin_lock(&control_lock);
+        __builtin_memcpy(status.interface_name, info.name, sizeof(info.name));
+        spin_unlock(&control_lock);
+    }
     return true;
 }
 
@@ -495,19 +646,22 @@ BootError send_eapol(Station8260 &station, Wpa2 &security, const uint8_t *mac, c
 }
 
 BootError run_link(Device &device, PcieTransport &transport, Station8260 &station, FrameQueue<MAX_WIFI_DATA> &incoming,
-                   const Nvm8260 &nvm, const AccessPoint8260 &ap, const Profile &profile)
+                   const Nvm8260 &nvm, const AccessPoint8260 &ap, Profile &profile, bool one_shot)
 {
     uint8_t nonce[WPA2_NONCE_BYTES];
     if (!get_secure_random_bytes(nonce, sizeof(nonce))) return BootError::WpaFailed;
     Wpa2 security(nvm.mac, ap.bssid, profile.pmk, nonce, ap.rsn, ap.rsn_bytes);
+    if (one_shot) profile.clear();
     erase_secret(nonce, sizeof(nonce));
     const uint64_t start = transport.now_us();
     auto &port = *device.port;
     bool online = false;
     for (;;)
     {
+        if (command_pending()) return BootError::None;
         auto error = station.poll();
-        if (error != BootError::None) return error;
+        if (error != BootError::None)
+            return !online && error == BootError::Disconnected ? BootError::WpaFailed : error;
         if (!online && transport.now_us() - start >= 10000000) return BootError::WpaTimeout;
         uint8_t frame[MAX_WIFI_DATA];
         EthernetFrame ethernet;
@@ -527,8 +681,10 @@ BootError run_link(Device &device, PcieTransport &transport, Station8260 &statio
                 if (error != BootError::None) return error;
                 if (reply.authorizes_port && !online)
                 {
+                    if (command_pending()) return BootError::None;
                     online = true;
                     set_port_link(port, true);
+                    set_state(XNET_WIFI_CONNECTED);
                     write_serial_fmt("wifi: %s: WPA2 port authorized on channel %u\n", device.model->name,
                                      unsigned(ap.channel));
                 }
@@ -560,8 +716,8 @@ BootError run_link(Device &device, PcieTransport &transport, Station8260 &statio
     }
 }
 
-void scan_and_connect(Device &device, PcieTransport &transport, Boot8260 &boot, const FirmwareView &firmware,
-                      const Profile &profile)
+uint32_t scan_and_connect(Device &device, PcieTransport &transport, Boot8260 &boot, const FirmwareView &firmware,
+                          Profile &profile, const XNetWifiAccessPoint *target)
 {
     Mvm8260 mvm(boot, transport);
     auto error = mvm.initialize(firmware);
@@ -571,69 +727,85 @@ void scan_and_connect(Device &device, PcieTransport &transport, Boot8260 &boot, 
             hardware_error_string(mvm.hardware_error() != HardwareError::None ? mvm.hardware_error() : boot.hardware_error()) :
             boot_error_string(error);
         write_serial_fmt("wifi: %s: %s failed: %s\n", device.model->name, mvm.step(), description);
-        return;
+        return error == BootError::RadioDisabled ? XNET_WIFI_ERROR_RADIO : XNET_WIFI_ERROR_DRIVER;
     }
     const auto &nvm = mvm.nvm();
     write_serial_fmt("wifi: %s: runtime PHY ready, firmware %u.%u, NVM %04x\n", device.model->name,
                      boot.alive().version_major, boot.alive().version_minor, unsigned(nvm.version));
+    if (command_pending()) return 0;
     Scan8260 scan(boot, transport);
     ScanResults8260 results;
     error = scan.run(firmware, nvm, results);
     if (error != BootError::None)
     {
         write_serial_fmt("wifi: %s: %s failed: %s\n", device.model->name, scan.step(), boot_error_string(error));
-        return;
+        return error == BootError::RadioDisabled ? XNET_WIFI_ERROR_RADIO : XNET_WIFI_ERROR_SCAN;
     }
+    publish_scan(nvm, results);
     publish_scan_report(device, results);
-    if (!profile.ssid_bytes) return;
-    const auto *ap = find_access_point(nvm, results, profile);
+    if (!profile.ssid_bytes || command_pending()) return 0;
+    // Revalidate against a fresh beacon after each transport restart. During
+    // a switch, never silently migrate to a different BSSID with the same SSID.
+    const auto *ap = find_access_point(nvm, results, profile, target);
     if (!ap)
     {
         write_serial_fmt("wifi: %s: configured WPA2 network not found on an active channel\n", device.model->name);
-        return;
+        return XNET_WIFI_ERROR_NOT_FOUND;
     }
+    const auto selected = describe_point(nvm, *ap);
+    set_state(XNET_WIFI_CONNECTING, 0, &selected);
+    if (command_pending()) return 0;
     if (!register_port(device, nvm.mac))
     {
         write_serial_fmt("wifi: %s: could not register Ethernet service with XNet\n", device.model->name);
-        return;
+        return XNET_WIFI_ERROR_DRIVER;
     }
     FrameQueue<MAX_WIFI_DATA> incoming;
     incoming.read = incoming.count = 0;
     Station8260 station(boot, transport, nvm, *ap);
     error = station.associate(firmware, WPA2_RSN_IE, sizeof(WPA2_RSN_IE), queue_mpdu, &incoming);
     const char *step = station.step();
-    if (error == BootError::None)
+    if (error == BootError::None && !command_pending())
     {
         step = "WPA2 station";
-        error = run_link(device, transport, station, incoming, nvm, *ap, profile);
+        error = run_link(device, transport, station, incoming, nvm, *ap, profile, target != nullptr);
     }
     // Registration can select the first netdev before association completes.
     // Always clear that candidate on failure and let a live Ethernet device
     // take over; successful sessions also leave through this same path.
     set_port_link(*device.port, false);
-    write_serial_fmt("wifi: %s: %s: %s\n", device.model->name, step,
-                     error == BootError::Hardware ? hardware_error_string(boot.hardware_error()) : boot_error_string(error));
+    if (error != BootError::None)
+        write_serial_fmt("wifi: %s: %s: %s\n", device.model->name, step,
+                         error == BootError::Hardware ? hardware_error_string(boot.hardware_error()) :
+                                                       boot_error_string(error));
+    switch (error)
+    {
+    case BootError::None: return 0;
+    case BootError::RadioDisabled: return XNET_WIFI_ERROR_RADIO;
+    case BootError::WpaTimeout:
+    case BootError::WpaFailed: return XNET_WIFI_ERROR_WPA;
+    case BootError::Disconnected: return XNET_WIFI_ERROR_LINK_LOST;
+    case BootError::AssociationTimeout:
+    case BootError::AssociationRejected: return XNET_WIFI_ERROR_ASSOCIATION;
+    default: return XNET_WIFI_ERROR_DRIVER;
+    }
 }
 
-void wifi_worker(void *context)
+uint32_t run_attempt(Device &device, Profile &profile, const XNetWifiAccessPoint *target)
 {
-    auto &device = *static_cast<Device *>(context);
     FirmwareView firmware;
     auto *image = read_firmware(*device.model, firmware);
-    if (!image) return;
+    if (!image) return XNET_WIFI_ERROR_FIRMWARE;
 
-    Profile profile = {};
-    if (!device.number) load_profile(profile);
-    do
+    uint32_t error = XNET_WIFI_ERROR_DRIVER;
+    if (!prepare_pci(device))
+        write_serial_fmt("wifi: %s: could not enable PCI BAR0\n", device.model->name);
+    else
     {
-        if (!prepare_pci(device))
-        {
-            write_serial_fmt("wifi: %s: could not enable PCI BAR0\n", device.model->name);
-            break;
-        }
         PcieTransport transport(*device.model, {&device, read_register, write_register, delay_us, now_us});
         Boot8260 boot(transport, {nullptr, allocate_dma, release_dma});
-        scan_and_connect(device, transport, boot, firmware, profile);
+        error = scan_and_connect(device, transport, boot, firmware, profile, target);
+        if (target) profile.clear();
 
         const auto &pci = *device.pci;
         auto stop = boot.shutdown();
@@ -642,6 +814,16 @@ void wifi_worker(void *context)
         if (stop != HardwareError::None)
         {
             write_serial_fmt("wifi: %s: %s\n", device.model->name, hardware_error_string(stop));
+            spin_lock(&control_lock);
+            recovering = true;
+            // A switch may have been queued while the old link was stopping.
+            // Fail it now; recovery can keep waiting for DMA indefinitely.
+            erase_secret(&pending_connect, sizeof(pending_connect));
+            set_pending(Action::None);
+            status.state = XNET_WIFI_FAILED;
+            status.error = XNET_WIFI_ERROR_DRIVER;
+            status.target = {};
+            spin_unlock(&control_lock);
             // Keep ownership metadata and every published DMA page available
             // for a later stop acknowledgement from the controller.
             do
@@ -649,10 +831,55 @@ void wifi_worker(void *context)
                 scheduler_sleep_ns(1000000000ULL);
                 stop = boot.shutdown();
             } while (stop != HardwareError::None);
+            spin_lock(&control_lock);
+            recovering = false;
+            spin_unlock(&control_lock);
+            error = XNET_WIFI_ERROR_DRIVER;
         }
-        if (profile.ssid_bytes) scheduler_sleep_ns(5000000000ULL);
-    } while (profile.ssid_bytes);
+    }
     free(image);
+    return error;
+}
+
+void wifi_worker(void *context)
+{
+    auto &device = *static_cast<Device *>(context);
+    Profile boot_profile = {};
+    load_profile(boot_profile);
+    bool first_scan = true;
+    uint64_t retry_after = 0;
+    for (;;)
+    {
+        XNetWifiConnectDesc request = {};
+        XNetWifiAccessPoint target = {};
+        bool manual;
+        auto action = take_command(request, target, manual);
+        if (manual && boot_profile.ssid_bytes) boot_profile.clear();
+        if (action == Action::Disconnect)
+        {
+            // run_attempt has already stopped the station and published link-down.
+            set_state(XNET_WIFI_IDLE);
+            continue;
+        }
+        if (action == Action::None && !first_scan &&
+            (!boot_profile.ssid_bytes || bootNanoTime() < retry_after))
+        {
+            scheduler_sleep_ns(100000000ULL);
+            continue;
+        }
+        first_scan = false;
+        if (action != Action::Connect) set_state(XNET_WIFI_SCANNING);
+
+        Profile one_shot = {};
+        bool valid = action != Action::Connect ||
+                     configure_profile(one_shot, target.ssid, target.ssid_bytes, request.password, request.password_bytes);
+        erase_secret(&request, sizeof(request));
+        if (command_pending()) continue;
+        uint32_t error = valid ? run_attempt(device, action == Action::Connect ? one_shot : boot_profile,
+                                            action == Action::Connect ? &target : nullptr) : XNET_WIFI_ERROR_WPA;
+        set_state(error ? XNET_WIFI_FAILED : XNET_WIFI_IDLE, error);
+        retry_after = bootNanoTime() + 5000000000ULL;
+    }
 }
 }
 }
@@ -661,7 +888,7 @@ extern "C" __attribute__((used, visibility("default"))) int dlmain(void)
 {
     pci_device_t *candidates[PCI_DEVICE_MAX];
     uint32_t count = 0;
-    unsigned next_number = 0;
+    const wifi::Model *unsupported = nullptr;
     pci_find_class_n(candidates, &count, wifi::WIFI_PCI_CLASS);
     for (uint32_t i = 0; i < count; ++i)
     {
@@ -672,17 +899,35 @@ extern "C" __attribute__((used, visibility("default"))) int dlmain(void)
         if (!model) continue;
         if (model->family != wifi::DeviceFamily::Intel8000)
         {
+            if (!unsupported || model->family == wifi::DeviceFamily::IntelAx210) unsupported = model;
             write_serial_fmt("wifi: %s: device detected, transport unavailable\n", model->name);
             continue;
         }
 
-        auto &device = wifi::devices[i];
-        if (device.pci) continue;
-        device = {pci, model, nullptr, next_number++, nullptr, false};
-        auto tid = create_kernel_thread(reinterpret_cast<void *>(wifi::wifi_worker), &device, (char *)"wifi", nullptr);
+        if (!wifi::device.pci) wifi::device = {pci, model, nullptr, nullptr, false};
+    }
+    auto &status = wifi::status;
+    status.size = sizeof(status);
+    status.version = XNET_ABI_VERSION;
+    status.state = wifi::device.pci ? XNET_WIFI_SCANNING : count ? XNET_WIFI_UNSUPPORTED : XNET_WIFI_NO_ADAPTER;
+    const auto *model = wifi::device.pci ? wifi::device.model : unsupported;
+    if (model) snprintf(status.adapter, sizeof(status.adapter), "%s", model->name);
+    const XNetWifiProvider provider = {sizeof(provider), XNET_ABI_VERSION, wifi::wifi_status,
+                                     wifi::wifi_scan, wifi::wifi_connect, wifi::wifi_disconnect};
+    int result = xnet_register_wifi_provider(&provider);
+    if (result) return result;
+    if (wifi::device.pci)
+    {
+        spin_lock(&wifi::control_lock);
+        wifi::worker_available = true;
+        spin_unlock(&wifi::control_lock);
+        auto tid = create_kernel_thread(reinterpret_cast<void *>(wifi::wifi_worker), &wifi::device, (char *)"wifi", nullptr);
         if (static_cast<intptr_t>(tid) <= 0)
         {
-            device = {};
+            spin_lock(&wifi::control_lock);
+            wifi::worker_available = false;
+            spin_unlock(&wifi::control_lock);
+            wifi::set_state(XNET_WIFI_FAILED, XNET_WIFI_ERROR_DRIVER);
             write_serial_fmt("wifi: %s: could not start driver worker\n", model->name);
         }
     }

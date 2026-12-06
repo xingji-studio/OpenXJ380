@@ -34,11 +34,17 @@ Staging verifies the pinned size and hash, installs the binary under
 `/system/licenses/iwlwifi/`. The Intel firmware license has its own terms;
 review them before redistributing an image that includes the optional binary.
 
-## Wi-Fi profile
+## Interactive Wi-Fi and boot profile
 
-The driver reads `/config/network/wifi.conf` at module startup. Provision this
-file before boot; no network window or runtime profile editor is currently
-provided. For a newly built image, create a profile outside the repository and
+The XNet Wi-Fi control API reports the latest scan and radio status. Clients
+can scan, select a BSSID from that scan, and connect or disconnect at runtime
+with ChangeSettings permission. Interactive credentials are kept in memory
+for one connection attempt and are never saved. A successful manual command
+replaces automatic retries for the rest of the boot. XJ380 exposes these
+controls in Control Center → Network, before the existing IP settings.
+
+The driver reads the optional `/config/network/wifi.conf` at module startup
+for automatic connection. For a newly built image, create a profile outside the repository and
 pass its path to image staging. The default system volume is ext4, and staging
 writes the profile with mode `0600` so ordinary accounts cannot read it. Do not
 use a FAT32 system volume for a profile containing a real password because
@@ -74,20 +80,23 @@ suites are not supported. Treat the profile as a secret: the PSK is stored in
 plain text on the system volume, protected by the ext4 mode above.
 
 With a configured profile, the driver scans and retries association after
-failures. A completed scan snapshot is available at `/dev/wifi0`; it contains
+failures. The first successful scan is available as a snapshot at `/dev/wifi0`; it contains
 BSSID, channel, signal level, security type, and escaped SSID. The station
 becomes the selected network interface after WPA2 authorization. DHCP and DNS
 then use XNet's regular configuration and lease handling. If no profile is
-present, the driver performs a scan and exits without joining a network.
+present, the driver performs a scan and waits for an interactive connection.
+Disconnect before rescanning; while connected, you can select another access
+point from the last scan.
 
 ## Bring-up and acceptance
 
 On a machine with an 8260, modules enabled, and the pinned firmware installed,
 check the serial log for `runtime PHY ready`, a completed scan, and
 `WPA2 port authorized`. Inspect `/dev/wifi0` to confirm the target access point
-appears. Then verify the Wi-Fi interface obtained a DHCP lease and DNS works.
-For the internet acceptance test, disconnect Ethernet, reboot with the profile
-present, and use the browser or `httpget` to fetch an HTTPS page. Confirm the
+appears. Connect using the control API (or boot with a configured profile).
+Then verify the Wi-Fi interface obtained an IPv4 address and DNS works.
+For the internet acceptance test, disconnect Ethernet and use the browser or
+`httpget` to fetch an HTTPS page. Confirm the
 active interface is Wi-Fi and that DNS resolution and the HTTPS request both
 complete without the wired interface.
 

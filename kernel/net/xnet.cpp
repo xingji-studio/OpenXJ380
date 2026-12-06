@@ -6,6 +6,7 @@
 #include "xnet_settings.h"
 #include <dlinker.h>
 #include <net/xnet_provider.h>
+#include <net/xnet_wifi_provider.h>
 #include <syscall/signal.h>
 #include <syscall/xapi_user.h>
 #include <task/futex.h>
@@ -65,6 +66,7 @@ union Payload
     XNetChange          change;
     XNetSavedConfig     saved;
     XNetConfigStatus    config_status;
+    XNetWifiConnectDesc wifi_connect;
 };
 struct Job
 {
@@ -94,6 +96,8 @@ Job                 *jobs;
 uint32_t             worker_generation;
 XNetProvider         provider;
 bool                 registered;
+XNetWifiProvider     wifi_provider;
+bool                 wifi_registered;
 int                  worker_state;
 uint64_t             next_id, turn;
 XNetInterfaceInfo    interface_info;
@@ -169,6 +173,12 @@ void transfer_cancel(Job *job, Object *o)
     spin_unlock(&registry_lock);
 }
 
+void erase_wifi_request(Job *job)
+{
+    volatile uint8_t *bytes = job->payload.wifi_connect.password;
+    for (unsigned i = 0; i < XNET_WIFI_MAX_PASSWORD; ++i) bytes[i] = 0;
+}
+
 void destroy_job(Job *job)
 {
     spin_lock(&registry_lock);
@@ -180,6 +190,7 @@ void destroy_job(Job *job)
     for (uint32_t i = 0; i < job->call.count && i < XNET_MAX_WAIT_ITEMS; ++i)
         if (job->call.operation == XNET_OP_WAIT) unpin_locked(job->watched[i]);
     spin_unlock(&registry_lock);
+    if (job->call.operation == XNET_OP_WIFI_CONNECT) erase_wifi_request(job);
     free(job->data);
     free(job);
 }
@@ -698,6 +709,22 @@ bool execute(Job *j)
     case XNET_OP_CONFIG_SAVE: j->result = xnet_settings_save(j->payload.saved); return true;
     case XNET_OP_CONFIG_RELOAD: j->result = reload_settings(); return true;
     case XNET_OP_CONFIG_STATUS: j->payload.config_status = config_status; return true;
+    case XNET_OP_WIFI_STATUS:
+    case XNET_OP_WIFI_SCAN:
+    case XNET_OP_WIFI_CONNECT:
+    case XNET_OP_WIFI_DISCONNECT:
+        if (!__atomic_load_n(&wifi_registered, __ATOMIC_ACQUIRE))
+            j->result = -ENODEV;
+        else if (op == XNET_OP_WIFI_STATUS)
+            j->result = wifi_provider.status(static_cast<XNetWifiStatus *>(j->data));
+        else if (op == XNET_OP_WIFI_SCAN)
+            j->result = wifi_provider.scan();
+        else if (op == XNET_OP_WIFI_CONNECT)
+            j->result = wifi_provider.connect(&j->payload.wifi_connect);
+        else
+            j->result = wifi_provider.disconnect();
+        if (op == XNET_OP_WIFI_CONNECT) erase_wifi_request(j);
+        return true;
     case XNET_OP_WATCH_READ:
         if (o->seen == generation)
         {
@@ -835,7 +862,7 @@ int endpoint_input(Job *j, XNetEndpoint &endpoint, uint64_t address)
 
 int validate_call(const XNetCall &c)
 {
-    if (c.size != sizeof(c) || c.version != XNET_ABI_VERSION || c.flags || c.operation > XNET_OP_CONFIG_STATUS)
+    if (c.size != sizeof(c) || c.version != XNET_ABI_VERSION || c.flags || c.operation > XNET_OP_WIFI_DISCONNECT)
         return -EINVAL;
     if (c.io.size != sizeof(c.io) || c.io.version != XNET_ABI_VERSION || c.io.reserved || c.io.timeout_ms < -1)
         return -EINVAL;
@@ -990,6 +1017,24 @@ int prepare(Job *j)
         error        = input(j, j->payload.config_status, c.output);
         output_bytes = sizeof(XNetConfigStatus);
         break;
+    case XNET_OP_WIFI_STATUS:
+    {
+        uint32_t header[2];
+        if (!copy_from_user_pagedir(j->image, header, (void *)c.output, sizeof(header))) return -EFAULT;
+        if (header[0] != sizeof(XNetWifiStatus) || header[1] != XNET_ABI_VERSION) return -EINVAL;
+        output_bytes = sizeof(XNetWifiStatus);
+        j->data = calloc(1, output_bytes);
+        if (!j->data) return -ENOMEM;
+        break;
+    }
+    case XNET_OP_WIFI_SCAN:
+    case XNET_OP_WIFI_DISCONNECT:
+        if (!permissions_have(XPERM_CS)) return -EACCES;
+        break;
+    case XNET_OP_WIFI_CONNECT:
+        if (!permissions_have(XPERM_CS)) return -EACCES;
+        error = input(j, j->payload.wifi_connect, c.input);
+        break;
     case XNET_OP_WATCH_READ:
         error        = input(j, j->payload.change, c.output);
         output_bytes = sizeof(XNetChange);
@@ -1114,6 +1159,7 @@ int copy_result(Job *j)
     case XNET_OP_DNS_GET: return put(c.output, &j->payload.dns, sizeof(XNetDnsConfig));
     case XNET_OP_CONFIG_READ: return put(c.output, &j->payload.saved, sizeof(XNetSavedConfig));
     case XNET_OP_CONFIG_STATUS: return put(c.output, &j->payload.config_status, sizeof(XNetConfigStatus));
+    case XNET_OP_WIFI_STATUS: return put(c.output, j->data, sizeof(XNetWifiStatus));
     case XNET_OP_WATCH_READ: return put(c.output, &j->payload.change, sizeof(XNetChange));
     case XNET_OP_TCP_GET: return put(c.output, &j->payload.tcp, sizeof(XNetTcpOptions));
     case XNET_OP_UDP_GET: return put(c.output, &j->payload.udp, sizeof(XNetUdpOptions));
@@ -1143,6 +1189,24 @@ extern "C" int xnet_register_provider(const XNetProvider *p)
 }
 
 EXPORT_SYMBOL(xnet_register_provider);
+
+extern "C" int xnet_register_wifi_provider(const XNetWifiProvider *p)
+{
+    if (!p || p->size != sizeof(*p) || p->version != XNET_ABI_VERSION ||
+        !p->status || !p->scan || !p->connect || !p->disconnect)
+        return -EINVAL;
+    spin_lock(&registry_lock);
+    int result = wifi_registered ? -EEXIST : 0;
+    if (!result)
+    {
+        wifi_provider = *p;
+        __atomic_store_n(&wifi_registered, true, __ATOMIC_RELEASE);
+    }
+    spin_unlock(&registry_lock);
+    return result;
+}
+
+EXPORT_SYMBOL(xnet_register_wifi_provider);
 
 extern "C" void xnet_notify_readiness()
 {
