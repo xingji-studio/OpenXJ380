@@ -14,6 +14,7 @@ typedef struct pty_handle {
     vfs_node_t          master_node;
     vfs_node_t          slave_node;
     struct termios      term;
+    uint32_t            input_speed, output_speed;
     struct winsize      win;
     struct vt_mode      vt_mode;
     spin_t              lock;

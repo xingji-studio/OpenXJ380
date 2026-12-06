@@ -228,6 +228,7 @@ bool vfs_check_child_creation(vfs_node_t parent, const char *name)
 vfs_node_t rootdir = NULL;
 
 tty_t *defualt_tty = NULL;
+static spin_t tty_termios_lock = SPIN_INIT;
 int    tty_mode = KD_TEXT;
 int    tty_kbmode = K_XLATE;
 struct vt_mode current_vt_mode = {0};
@@ -2993,7 +2994,9 @@ static size_t stdin_read(int drive, uint8_t *buffer, size_t number, size_t lba) 
         }
         if (c == '\0') { break; }
         tty_t *tty = current_tty();
+        spin_lock(&tty_termios_lock);
         uint32_t lflag = tty != NULL ? tty->termios.c_lflag : 0;
+        spin_unlock(&tty_termios_lock);
         if (c == 0x9) { c = '\t'; }
         if (terminal == NULL && (c == 0x7f || c == '\b') && (lflag & ICANON)) {
             if (tty != NULL && (lflag & ECHO)) write_serial_fmt("\b \b");
@@ -3077,18 +3080,28 @@ static errno_t tty_ioctl(device_t *device, size_t req, void *arg)
     }
     case TCGETS:
     {
-        struct termios *termios = (struct termios *)arg;
-        if (termios == NULL) return -EFAULT;
-        memcpy(termios, &tty->termios, sizeof(struct termios));
+        auto *out = static_cast<TtyTermiosArg *>(arg);
+        if (!out) return -EFAULT;
+        spin_lock(&tty_termios_lock);
+        out->term = tty->termios;
+        out->input_speed = tty->input_speed;
+        out->output_speed = tty->output_speed;
+        spin_unlock(&tty_termios_lock);
         break;
     }
     case TCSETS:
     case TCSETSF:
     case TCSETSW:
     {
-        const struct termios *termios = (const struct termios *)arg;
-        if (termios == NULL) return -EFAULT;
-        memcpy(&tty->termios, termios, sizeof(struct termios));
+        const auto *in = static_cast<const TtyTermiosArg *>(arg);
+        if (!in) return -EFAULT;
+        auto next = *in;
+        spin_lock(&tty_termios_lock);
+        next.resolve(tty->termios, tty->input_speed, tty->output_speed);
+        tty->termios = next.term;
+        tty->input_speed = next.input_speed;
+        tty->output_speed = next.output_speed;
+        spin_unlock(&tty_termios_lock);
         break;
     }
     case TIOCGPGRP:

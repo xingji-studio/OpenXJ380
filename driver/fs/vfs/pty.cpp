@@ -146,6 +146,7 @@ static void ptmx_open(void *parent, const char *name, vfs_node_t node)
 
     llist_init_head(&pair->list_node);
     pty_termios_default(&pair->term);
+    pair->input_speed = pair->output_speed = 38400;
     pair->win.ws_row    = 24;
     pair->win.ws_col    = 80;
     pair->tty_kbmode    = K_XLATE;
@@ -686,6 +687,8 @@ static errno_t pts_ioctl(void *handle, size_t request, void *arg)
 
     uint32_t req = (uint32_t)request;
     errno_t ret = EOK;
+    // PTY writes go directly to the master's receive buffer.
+    // Termios drain requests can apply while that data is still unread.
     spin_lock(&pair->lock);
     switch (req)
     {
@@ -709,23 +712,39 @@ static errno_t pts_ioctl(void *handle, size_t request, void *arg)
         pts_ctrl_assign(pair);
         break;
     case TCGETS:
-        if (arg == NULL)
+    case TCGETS2:
+    {
+        auto *out = static_cast<TtyTermiosArg *>(arg);
+        if (!out)
         {
             ret = -EFAULT;
             break;
         }
-        memcpy(arg, &pair->term, sizeof(pair->term));
+        out->term = pair->term;
+        out->input_speed = pair->input_speed;
+        out->output_speed = pair->output_speed;
         break;
+    }
     case TCSETS:
     case TCSETSW:
     case TCSETSF:
-        if (arg == NULL)
+    case TCSETS2:
+    case TCSETSW2:
+    case TCSETSF2:
+    {
+        const auto *in = static_cast<const TtyTermiosArg *>(arg);
+        if (!in)
         {
             ret = -EFAULT;
             break;
         }
-        pty_set_termios(pair, (const struct termios *)arg, req == TCSETSF);
+        auto next = *in;
+        next.resolve(pair->term, pair->input_speed, pair->output_speed);
+        pty_set_termios(pair, &next.term, req == TCSETSF || req == TCSETSF2);
+        pair->input_speed = next.input_speed;
+        pair->output_speed = next.output_speed;
         break;
+    }
     case TIOCGPGRP:
         if (arg == NULL)
         {
