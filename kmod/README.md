@@ -12,6 +12,7 @@ image's `/system/mod` directory.
 | `virtio-net/` | Legacy/transitional VirtIO NIC |
 | `netserver/` | lwIP OS port, IPv4/IPv6, sockets, native network provider |
 | `xhci/` | xHCI controller and USB core/hub/storage support |
+| `gpu/` | GPU device backends shared with XJ380 |
 | `dlinker_test/` | Dynamic-linker fixtures, not built by default |
 
 `tools/kernel_modules.py` is the shared source manifest and compile/link rule
@@ -20,7 +21,8 @@ module artifact list. Common modules compile against OpenXJ380's ABI headers.
 Product graphics remain in the parent's `kmod/graphics/` and are absent from
 the standalone build.
 
-Generate the standalone graph in this repository and build its `kmods` target.
+Initialize the submodules with `git submodule update --init --recursive`, then
+generate the standalone graph in this repository and build its `kmods` target.
 When working inside the parent checkout, use the parent's guarded Ninja entry:
 
 ```sh
@@ -33,6 +35,19 @@ removes a stale `xhci.sys` from `/system/mod`. `BUILTIN_XHCI=0` stages the modul
 instead. Set the same value for generation, build, and staging. The module
 artifact is always built with separate PIC objects, never with built-in flags.
 Staging also removes legacy `.km` files for the managed modules.
+
+The standalone build includes `gpu.sys` by default. Run `./kmod/gpu/build.sh`
+from the OpenXJ380 checkout to build just the GPU module. Set `GPU_MODULE=0`
+for graph generation, build, and staging to omit the GPU module and its kernel
+platform support. For example, from the standalone checkout:
+
+```sh
+GPU_MODULE=0 python3 tools/gen_ninja.py --out build.ninja
+GPU_MODULE=0 ninja -f build.ninja vdisk
+```
+
+OpenXJ380 loads the module and enumerates display devices. XJ380 provides the
+desktop rendering services and selects `kmod/gpu` from its own checkout.
 
 The unified netserver preserves the parent's IPv6 and native provider support,
 log policy, OS-port waits, and socket options. Its lwIP vendor tree remains the

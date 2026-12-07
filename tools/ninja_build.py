@@ -276,13 +276,19 @@ _module_spec.loader.exec_module(KERNEL_MODULES)
 
 def copy_modules(root: Path) -> None:
     builtin_xhci = env_bool("BUILTIN_XHCI", "1")
-    module_names = KERNEL_MODULES.module_artifacts(builtin_xhci)
+    enable_gpu = env_bool("GPU_MODULE", "1")
+    module_names = KERNEL_MODULES.module_artifacts(builtin_xhci, enable_gpu=enable_gpu)
     destination = root / "system/mod"
     mkdir(destination)
     for name in KERNEL_MODULES.MODULE_NAMES:
         rm_rf(destination / f"{name}.km")
     if builtin_xhci:
         rm_rf(destination / "xhci.sys")
+    if enable_gpu:
+        KERNEL_MODULES.copy_gpu_licenses(ROOT, root)
+    else:
+        rm_rf(destination / "gpu.sys")
+        rm_rf(root / KERNEL_MODULES.GPU_LICENSE_DESTINATION)
     for module_name in module_names:
         cp(ROOT / "out" / module_name, destination)
 

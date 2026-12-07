@@ -75,6 +75,22 @@ struct sockaddr {
     char        sa_data[14];
 };
 
+// Linux x86-64 address storage also accommodates sockaddr_un.
+struct sockaddr_storage
+{
+    sa_family_t   ss_family;
+    unsigned char padding[118];
+    uint64_t      alignment;
+};
+
+struct socket_peercred
+{
+    int32_t  pid;
+    uint32_t uid, gid;
+};
+
+#define SO_PEERCRED 17
+
 struct sockaddr_nl {
     sa_family_t nl_family;
     uint16_t    nl_pad;

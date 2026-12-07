@@ -5,6 +5,7 @@
 #define PTE_USER            (0x1 << 2)
 #define PTE_FLAG_U          (0x1 << 3)
 #define PTE_HUGE            (0x1 << 7)
+#define PTE_SHARED_FRAME    (0x1 << 9) // Software-owned shared-frame registry reference.
 #define PTE_FRAME_ALLOCATED (((uint64_t)0x1) << 62)
 #define PTE_NO_EXECUTE      (((uint64_t)0x1) << 63)
 #define PTE_ADDR_MASK       0x000ffffffffff000ULL
@@ -99,9 +100,11 @@ void page_table_clear(page_table_t *table);
  */
 void page_map_to(page_directory_t *directory, uint64_t addr, uint64_t frame, uint64_t flags);
 
-// Map a new low-half user page in an exclusively prepared address space.
+// Map a new low-half user page in an exclusively prepared address space or
+// under the preemptible VM writer gate of a live process.
 // Never overwrites an existing entry; leaves frame ownership with the caller
-// on failure, including intermediate page-table allocation failures.
+// on failure, including intermediate page-table allocation failures. Retiring
+// newly created tables completes remote invalidation before frame reclamation.
 bool page_map_new_user_page(page_directory_t *directory, uint64_t addr, uint64_t frame, uint64_t flags);
 
 /**
@@ -192,7 +195,12 @@ void unmap_page(page_directory_t *directory, uint64_t vaddr);
  * @param out_flags 输出的标志
  * @return 是否成功获取
  */
+// Includes owned PROT_NONE leaves. A successful lookup alone grants no access;
+// callers checking user accessibility must also require PTE_PRESENT.
 bool page_table_get_flags(page_directory_t *directory, uint64_t addr, uint64_t *out_flags);
+// Find the next retained leaf/huge mapping while skipping missing page tables.
+// Callers keep page tables stable with the existing memory-operation scope.
+bool page_table_next_mapped(page_directory_t *directory, uint64_t start, uint64_t end, uint64_t *out_addr);
 
 /**
  * 设置指定地址的页表项标志

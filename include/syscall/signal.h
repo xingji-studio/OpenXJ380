@@ -190,6 +190,7 @@ typedef struct process_control_block *pcb_t;
 
 bool signals_pending_quick(tcb_t task);
 int  signal_setmask(int how, const sigset_t *nset, sigset_t *oset);
+void signal_finish_wait(sigset_t saved_mask, bool interrupted);
 int  syscall_ssetmask(int how, sigset_t *nset, sigset_t *oset);
 int  syscall_sig_action(int sig, sigaction_t *action, sigaction_t *oldaction);
 int  syscall_sigaltstack(stack_t *ss, stack_t *old_ss);

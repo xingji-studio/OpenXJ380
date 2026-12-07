@@ -54,6 +54,9 @@ static const char *debug_syscall_name(uint64_t nr)
     case SYS_PREAD64: return "pread64";
     case SYS_PWRITE64: return "pwrite64";
     case SYS_POLL: return "poll";
+    case SYS_FALLOCATE: return "fallocate";
+    case SYS_MEMFD_CREATE: return "memfd_create";
+    case SYS_PPOLL: return "ppoll";
     case SYS_LSEEK: return "lseek";
     case SYS_MMAP: return "mmap";
     case SYS_MPROTECT: return "mprotect";
@@ -286,6 +289,16 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
     case SYS_OPEN: regs->rax = (uint64_t)sys_open((char *)regs->rdi, regs->rsi, regs->rdx, 0, 0, 0, regs); break;
     case SYS_CLOSE: regs->rax = (uint64_t)sys_close(regs->rdi, 0, 0, 0, 0, 0, regs); break;
     case SYS_CLOSE_RANGE: regs->rax = (uint64_t)sys_close_range(regs->rdi, regs->rsi, regs->rdx, 0, 0, 0, regs); break;
+    case SYS_PPOLL:
+        regs->rax = sys_ppoll((struct pollfd *)regs->rdi, regs->rsi, (struct timespec *)regs->rdx,
+                             (sigset_t *)regs->r10, regs->r8, 0, regs);
+        break;
+    case SYS_MEMFD_CREATE:
+        regs->rax = (uint64_t)sys_memfd_create((const char *)regs->rdi, (unsigned)regs->rsi, 0, 0, 0, 0, regs);
+        break;
+    case SYS_FALLOCATE:
+        regs->rax = (uint64_t)sys_fallocate(regs->rdi, regs->rsi, regs->rdx, regs->r10, 0, 0, regs);
+        break;
     case SYS_POLL:
         regs->rax = (uint64_t)sys_poll((struct pollfd *)regs->rdi, regs->rsi, regs->rdx, 0, 0, 0, regs);
         break;

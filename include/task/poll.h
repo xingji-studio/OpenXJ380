@@ -67,3 +67,7 @@ bool           select_bitmap(const uint8_t *map, int index);
 void           select_bitmap_set(uint8_t *map, int index);
 uint32_t       poll_to_epoll_comp(uint32_t poll_events);
 uint32_t       epoll_to_poll_comp(uint32_t epoll_events);
+
+uint32_t poll_readiness_snapshot();
+void     poll_notify_readiness();
+void     poll_wait_readiness(uint32_t observed, uint64_t deadline, bool notifying);

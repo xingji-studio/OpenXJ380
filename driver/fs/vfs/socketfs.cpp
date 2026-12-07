@@ -325,6 +325,13 @@ static int socketfs_alloc_fd(void *impl, uint64_t flags)
 
 #include <net/unixsock.h>
 
+unix_sock *socket_unix_endpoint(fd_file_handle *file)
+{
+    if (!file || !file->node || file->node->fsid != socketfs_id) return nullptr;
+    auto *handle = socketfs_get_handle(file->node);
+    return handle && handle->provider.create == unix_create ? static_cast<unix_sock *>(handle->socket) : nullptr;
+}
+
 extern socket_provider_t g_unix_provider;
 extern void init_unix_provider(void);
 

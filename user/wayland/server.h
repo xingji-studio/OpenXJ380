@@ -81,11 +81,16 @@ struct RequestInfo
     uint32_t object, opcode, size, argument_count, arguments[4];
 };
 Session *create(const Backend &backend);
-// Optional render-node discovery for the private Xwayland session. The caller
+// Optional legacy wl_drm discovery. The caller
 // validates that this is an accessible DRM render node with the same import
 // backend. Configure before feeding any requests; ordinary sessions omit it.
 // Only PRIME FDs are accepted; GEM names and DRM-master authentication are not.
 bool enable_render_node(Session *session, const char *path);
+// Enable linux-dmabuf v4 feedback for the same device that imports buffers.
+// device is the Linux st_rdev of its DRM node. Before any requests, provide a
+// callback that returns an independent, mmap-readable copy of the format table.
+// The session closes that FD after emit_fd borrows it.
+bool enable_dmabuf_feedback(Session *session, uint64_t device, int (*create_table)(void *, const void *, size_t));
 // Opt in before the first request only when the adapter supplies independent,
 // unclipped motion deltas. Absolute window coordinates are not sufficient.
 // Ordinary native adapters leave this disabled until their input path is ready.

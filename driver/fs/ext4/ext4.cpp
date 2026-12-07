@@ -15,6 +15,8 @@
 #include <wsod_storage.h>
 #include <krlibc.h>
 #include <mutex.h>
+#include <mm/page.h>
+#include <mm/shared_frame.h>
 #include <rtc.h>
 #include <syscall/syscall.h>
 #include <task/scheduler.h>
@@ -41,6 +43,20 @@ struct CompatibilityWriter
     xjext4::WriteStorage storage;
 };
 
+struct SharedFilePage
+{
+    uint64_t offset, physical;
+    SharedFilePage *next;
+};
+
+struct SharedFile
+{
+    uint32_t inode;
+    vfs_node_t node; // A normal vnode pin preserves open-unlinked inode identity.
+    SharedFilePage *pages;
+    SharedFile *next;
+};
+
 struct Mount
 {
     xjext4::Volume volume;
@@ -58,6 +74,7 @@ struct Mount
     BlockAccessToken lease;
     Mount *quarantined_next;
     bool quarantined;
+    SharedFile *shared_files;
 };
 
 struct FormatContext
@@ -187,6 +204,135 @@ static int failure(int error)
 {
     if (error < 0) permissions_set_file_error(-error);
     return error;
+}
+
+// An ext4 cache pin keeps the inode alive after close and unlink. PTE
+// references are dropped by the VM without acquiring the filesystem Guard.
+static void prune_shared_files(Mount *mount)
+{
+    SharedFile **file_link = &mount->shared_files;
+    while (*file_link)
+    {
+        SharedFile *file = *file_link;
+        SharedFilePage **page_link = &file->pages;
+        while (*page_link)
+        {
+            SharedFilePage *page = *page_link;
+            if (shared_frame_references(page->physical) > 1)
+            {
+                page_link = &page->next;
+                continue;
+            }
+            *page_link = page->next;
+            shared_frame_release(page->physical);
+            free(page);
+        }
+        if (file->pages)
+        {
+            file_link = &file->next;
+            continue;
+        }
+        *file_link = file->next;
+        vfs_node_t node = file->node;
+        free(file);
+        // Releasing an unlinked vnode can reenter the recursive ext4 Guard.
+        vfs_close(node);
+    }
+}
+
+static SharedFile *shared_file(Node *handle)
+{
+    Mount *mount = handle->mount;
+    for (SharedFile *file = mount->shared_files; file; file = file->next)
+        if (file->inode == handle->inode.number) return file;
+    if (!handle->node) return NULL;
+    auto *file = static_cast<SharedFile *>(calloc(1, sizeof(SharedFile)));
+    if (!file) return NULL;
+    vfs_child_lock();
+    bool retained = handle->node->refcount && handle->node->refcount != __UINT32_MAX__;
+    if (retained) ++handle->node->refcount;
+    vfs_child_unlock();
+    if (!retained) { free(file); return NULL; }
+    file->inode = handle->inode.number;
+    file->node = handle->node;
+    file->next = mount->shared_files;
+    mount->shared_files = file;
+    return file;
+}
+
+static uint64_t shared_file_page(Node *handle, SharedFile *file, uint64_t offset, int &error)
+{
+    for (SharedFilePage *page = file->pages; page; page = page->next)
+        if (page->offset == offset) return page->physical;
+    auto *page = static_cast<SharedFilePage *>(calloc(1, sizeof(SharedFilePage)));
+    if (!page) { error = -ENOMEM; return 0; }
+    page->physical = shared_frame_allocate();
+    if (!page->physical) { free(page); error = -ENOMEM; return 0; }
+    page->offset = offset;
+    xjext4::Size completed = 0;
+    error = view(handle->mount).read(handle->inode, offset, phys_to_virt(page->physical), PAGE_SIZE, completed);
+    uint64_t expected = handle->inode.size > offset ? handle->inode.size - offset : 0;
+    if (expected > PAGE_SIZE) expected = PAGE_SIZE;
+    if (!error && completed != expected) error = -EIO;
+    if (error)
+    {
+        shared_frame_release(page->physical);
+        free(page);
+        return 0;
+    }
+    // shared_frame_allocate zeroes the last partial page before publication.
+    page->next = file->pages;
+    file->pages = page;
+    return page->physical;
+}
+
+static void update_shared_file(Mount *mount, uint32_t inode, uint64_t offset, const void *data, size_t length)
+{
+    for (SharedFile *file = mount->shared_files; file; file = file->next)
+    {
+        if (file->inode != inode) continue;
+        for (SharedFilePage *page = file->pages; page; page = page->next)
+        {
+            uint64_t begin = page->offset > offset ? page->offset : offset;
+            uint64_t end = page->offset + PAGE_SIZE;
+            if (end > offset + length) end = offset + length;
+            if (begin >= end) continue;
+            memcpy(static_cast<uint8_t *>(phys_to_virt(page->physical)) + begin - page->offset,
+                   static_cast<const uint8_t *>(data) + begin - offset, size_t(end - begin));
+        }
+    }
+}
+
+static bool shared_file_can_resize(Mount *mount, uint32_t inode, uint64_t size)
+{
+    uint64_t backed = size / PAGE_SIZE + (size % PAGE_SIZE != 0);
+    for (SharedFile *file = mount->shared_files; file; file = file->next)
+        if (file->inode == inode)
+            for (SharedFilePage *page = file->pages; page; page = page->next)
+                if (page->offset / PAGE_SIZE >= backed && shared_frame_references(page->physical) > 1) return false;
+    return true;
+}
+
+static void resize_shared_file(Mount *mount, uint32_t inode, uint64_t old_size, uint64_t size)
+{
+    for (SharedFile *file = mount->shared_files; file; file = file->next)
+    {
+        if (file->inode != inode) continue;
+        for (SharedFilePage *page = file->pages; page; page = page->next)
+        {
+            if (size > old_size)
+            {
+                uint64_t begin = old_size > page->offset ? old_size : page->offset;
+                uint64_t end = size < page->offset + PAGE_SIZE ? size : page->offset + PAGE_SIZE;
+                if (begin < end)
+                    memset(static_cast<uint8_t *>(phys_to_virt(page->physical)) + begin - page->offset,
+                           0, size_t(end - begin));
+            }
+            if (size >= page->offset + PAGE_SIZE) continue;
+            size_t begin = size > page->offset ? size_t(size - page->offset) : 0;
+            memset(static_cast<uint8_t *>(phys_to_virt(page->physical)) + begin, 0, PAGE_SIZE - begin);
+        }
+    }
 }
 
 static bool read_device(void *context, uint64_t offset, void *buffer, xjext4::Size size)
@@ -709,8 +855,15 @@ static size_t write_node(void *context, const void *data, size_t offset, size_t 
     if (!handle || handle->deleted) { failure(-ENOENT); return (size_t)-1; }
     Mount *mount = handle->mount;
     int error = mutable_mount(mount);
+    uint64_t old_size = handle->inode.size;
     xjext4::Size completed = 0;
     if (!error) error = mount->writer->pwrite(handle->inode.number, offset, data, length, seconds_now(), completed);
+    if (completed)
+    {
+        if (offset + completed > old_size)
+            resize_shared_file(mount, handle->inode.number, old_size, offset + completed);
+        update_shared_file(mount, handle->inode.number, offset, data, completed);
+    }
     if (mount->writer && !mount->writer->failed() && (!error || completed))
     {
         int refresh_error = refresh(mount, handle->inode.number);
@@ -966,8 +1119,14 @@ static void resize_node(void *context, uint64_t size)
     if (!handle) { failure(-EINVAL); return; }
     Mount *mount = handle->mount;
     int error = mutable_mount(mount);
+    uint64_t old_size = handle->inode.size;
+    if (!error && !shared_file_can_resize(mount, handle->inode.number, size)) error = -EOPNOTSUPP;
     if (!error) error = mount->writer->truncate(handle->inode.number, size, seconds_now());
-    if (!error) error = refresh(mount, handle->inode.number);
+    if (!error)
+    {
+        resize_shared_file(mount, handle->inode.number, old_size, size);
+        error = refresh(mount, handle->inode.number);
+    }
     mutation_result(mount, error);
 }
 
@@ -1091,14 +1250,44 @@ static int poll_node(void *, size_t) { return -EOPNOTSUPP; }
 static vfs_node_t duplicate_node(vfs_node_t) { failure(-EOPNOTSUPP); return NULL; }
 static void *map_node(void *context, void *address, size_t offset, size_t length, size_t prot, size_t flags)
 {
-    // general_map supplies private snapshots and has no dirty-page writeback.
-    // Shared mappings also require coherence and later mprotect/writeback.
-    if ((flags & 3U) != MAP_PRIVATE)
+    if ((flags & 3U) == MAP_PRIVATE)
+        return general_map(read_node, context, (uint64_t)address, length, prot, flags, offset);
+    Guard guard;
+    auto *handle = static_cast<Node *>(context);
+    auto fail = [](int code) -> void * { failure(-code); return reinterpret_cast<void *>(int64_t(-code)); };
+    if (!handle || !address || !length || (offset & (PAGE_SIZE - 1)) || (length & (PAGE_SIZE - 1)) ||
+        (prot & ~size_t(7)) || (flags & 3U) != MAP_SHARED) return fail(EINVAL);
+    Mount *mount = handle->mount;
+    if (operation_has_failed() || mount->io_failed) return fail(EIO);
+    if (handle->deleted) return fail(ENOENT);
+    if ((handle->inode.mode & 0170000) != 0100000) return fail(ENODEV);
+    // The cache tracks filesystem writes. User writes require writeback support.
+    if (!prot || (prot & PROT_WRITE)) return fail(EOPNOTSUPP);
+    uint64_t pages = handle->inode.size / PAGE_SIZE + (handle->inode.size % PAGE_SIZE != 0);
+    uint64_t first = offset / PAGE_SIZE;
+    if (first >= pages || length / PAGE_SIZE > pages - first) return fail(EOPNOTSUPP);
+    prune_shared_files(mount);
+    SharedFile *file = shared_file(handle);
+    if (!file) return fail(ENOMEM);
+    uint64_t pte_flags = PTE_USER | PTE_PRESENT | PTE_SHARED_FRAME;
+    if (!(prot & PROT_EXEC)) pte_flags |= PTE_NO_EXECUTE;
+    auto *directory = get_current_task()->parent_group->pagedir;
+    size_t done = 0;
+    while (done < length)
     {
-        failure(-EOPNOTSUPP);
-        return (void *)-EOPNOTSUPP;
+        int error = 0;
+        uint64_t physical = shared_file_page(handle, file, offset + done, error);
+        bool retained = physical && shared_frame_retain(physical);
+        if (!retained || !page_map_new_user_page(directory, uint64_t(address) + done, physical, pte_flags))
+        {
+            if (retained) shared_frame_release(physical);
+            unmap_page_range(directory, uint64_t(address), done);
+            prune_shared_files(mount);
+            return fail(error ? -error : ENOMEM);
+        }
+        done += PAGE_SIZE;
     }
-    return general_map(read_node, context, (uint64_t)address, length, prot, flags, offset);
+    return address;
 }
 
 static bool format_fail_io(FormatContext *context)
@@ -1642,6 +1831,16 @@ void ext4fs_init()
     }
 }
 
+int ext4fs_prepare_mapping_unmount(vfs_node_t root)
+{
+    if (!ext4fs_owns_node(root) || !root->handle) return -EINVAL;
+    Guard guard;
+    Mount *mount = static_cast<Node *>(root->handle)->mount;
+    if (operation_has_failed() || mount->io_failed) return -EIO;
+    prune_shared_files(mount);
+    return mount->shared_files ? -EBUSY : 0;
+}
+
 bool ext4fs_owns_node(vfs_node_t node)
 {
     return node && ((filesystem_id > 0 && node->fsid == filesystem_id) ||
@@ -1708,6 +1907,7 @@ int ext4fs_pwrite_existing(vfs_node_t node, uint64_t offset, const void *bytes, 
     {
         xjext4::Size done = 0;
         int error = mount->writer->pwrite(handle->inode.number, offset, bytes, length, seconds, done);
+        if (done) update_shared_file(mount, handle->inode.number, offset, bytes, done);
         if (!error) error = refresh(mount, handle->inode.number);
         *completed = done;
         return mutation_result(mount, error);
@@ -1736,6 +1936,7 @@ int ext4fs_pwrite_existing(vfs_node_t node, uint64_t offset, const void *bytes, 
     bool opened = error == 0;
     xjext4::Size done = 0;
     if (!error) error = session->pwrite(handle->inode.number, offset, bytes, length, seconds, done);
+    if (done) update_shared_file(mount, handle->inode.number, offset, bytes, done);
     if (opened && !session->failed())
     {
         int close_error = session->close();
@@ -1846,7 +2047,9 @@ int ext4fs_sync_all()
     int first_error = 0;
     for (Mount *mount : mounts)
     {
-        if (!mount || !mount->writable) continue;
+        if (!mount) continue;
+        if (!operation_has_failed() && !mount->io_failed) prune_shared_files(mount);
+        if (!mount->writable) continue;
         int error = mutable_mount(mount);
         if (!error) error = mount->writer->sync();
         error = mutation_result(mount, error);

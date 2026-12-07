@@ -2,6 +2,7 @@
 #include <cpu/longm.h>
 #include <mm/uaccess.h>
 #include <syscall/signal.h>
+#include <task/exit_status.h>
 #include <task/pcb.h>
 
 struct user_signal_frame {
@@ -140,6 +141,17 @@ int signal_setmask(int how, const sigset_t *nset, sigset_t *oset)
         }
     }
     return EOK;
+}
+
+void signal_finish_wait(sigset_t saved_mask, bool interrupted)
+{
+    tcb_t task = get_current_task();
+    if (!task) return;
+    // A signal unblocked only during ppoll must reach its handler before the
+    // original mask is restored. Its rt_sigreturn frame carries that mask.
+    task->wait_saved_sigmask = saved_mask;
+    task->wait_restore_sigmask = interrupted;
+    if (!interrupted) signal_setmask(SIG_SETMASK, &saved_mask, NULL);
 }
 
 int syscall_ssetmask(int how, sigset_t *nset, sigset_t *oset) {
@@ -331,7 +343,7 @@ static bool deliver_linux_signal(X64_REGS *regs, int sig, const sigaction_t &act
     LinuxSignalFrame frame = {};
     frame.restorer = (uint64_t)action.sa_restorer;
     frame.context.stack = {task->sas_ss_sp, task->sas_ss_flags, task->sas_ss_size};
-    frame.context.mask = task->blocked;
+    frame.context.mask = task->wait_restore_sigmask ? task->wait_saved_sigmask : task->blocked;
     frame.info.number = sig;
     frame.info.code = code;
     frame.info.address = address;
@@ -407,7 +419,7 @@ static bool deliver_pending(X64_REGS *regs, const void *saved_fpu)
             task->status = FUTEX;
             return false;
         }
-        kill_proc(task->parent_group, 128 + sig, true);
+        kill_proc(task->parent_group, linux_task(task) ? process_signal_exit(sig) : 128 + sig, true);
         open_interrupt;
         while (true) __asm__ volatile("hlt");
     }
@@ -424,7 +436,7 @@ static bool deliver_pending(X64_REGS *regs, const void *saved_fpu)
     user_signal_frame frame;
     frame.magic   = SIGNAL_FRAME_MAGIC;
     frame.sig     = sig;
-    frame.oldmask = task->blocked;
+    frame.oldmask = task->wait_restore_sigmask ? task->wait_saved_sigmask : task->blocked;
     memcpy(&frame.regs, regs, sizeof(*regs));
 
     bool use_altstack = (action->sa_flags & SA_ONSTACK) &&
@@ -458,7 +470,27 @@ static bool deliver_pending(X64_REGS *regs, const void *saved_fpu)
 
 bool signal_deliver_pending(X64_REGS *regs)
 {
-    return deliver_pending(regs, entry_fpstate(regs));
+    tcb_t task = get_current_task();
+    if (!task || !task->wait_restore_sigmask || !regs || (regs->cs & 3) != 3)
+        return deliver_pending(regs, entry_fpstate(regs));
+
+    // Ignored signals can precede the one that interrupted the wait. Consume
+    // them under the temporary mask, then either publish one handler frame or
+    // restore the original mask before returning directly to user mode.
+    for (unsigned attempt = 0; attempt < MAX_SIGNALS; ++attempt)
+    {
+        uint64_t before = __atomic_load_n(&task->signal, __ATOMIC_ACQUIRE);
+        if (deliver_pending(regs, entry_fpstate(regs)))
+        {
+            task->wait_restore_sigmask = false;
+            return true;
+        }
+        if (__atomic_load_n(&task->signal, __ATOMIC_ACQUIRE) == before) break;
+    }
+    sigset_t saved_mask = task->wait_saved_sigmask;
+    task->wait_restore_sigmask = false;
+    signal_setmask(SIG_SETMASK, &saved_mask, NULL);
+    return false;
 }
 
 template <typename Destination, typename Source>
