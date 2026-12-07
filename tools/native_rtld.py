@@ -13,7 +13,7 @@ def emit(n, base="."):
     base = Path(base)
     source = base / "user/rtld"
     includes = base / "include"
-    flags = ("-O2 -g -std=c11 -ffreestanding -fno-builtin -fno-stack-protector "
+    flags = ("-O2 $DEBUG_FLAG -std=c11 -ffreestanding -fno-builtin -fno-stack-protector "
              "-fno-asynchronous-unwind-tables -mno-red-zone -fPIC -Wall -Wextra -Werror")
     n.rule("native_rtld_cc", "mkdir -p $$(dirname $out) && $user_cc " + flags +
            " $visibility $tls_model -I" + includes.as_posix() + " -I" + source.as_posix() +
@@ -115,7 +115,7 @@ def emit_xapi(n, base=".", product=False, extra_sources=(), extra_dependencies=(
     base = Path(base)
     source = base / "user/rtld"
     includes = Path("user/xapi/include")
-    flags = ("-O2 -g -ffreestanding -fno-builtin -fno-stack-protector -fno-strict-aliasing "
+    flags = ("-O2 $DEBUG_FLAG -ffreestanding -fno-builtin -fno-stack-protector -fno-strict-aliasing "
              "-fno-asynchronous-unwind-tables -mno-red-zone -fPIC -fshort-wchar -nostdinc "
              "-Wall -Wextra -Wno-write-strings -DXAPI_SHARED_RUNTIME=1 -I" + includes.as_posix())
     n.rule("xapi_shared_cxx", "mkdir -p $$(dirname $out) && $user_cxx " + flags +

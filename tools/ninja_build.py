@@ -528,13 +528,17 @@ def format_sources() -> None:
 
 def check_sources() -> None:
     c_files, cpp_files, _ = root_sources()
+    nodebug = env_bool("XJ380_NODEBUG_MODE", "0")
+    optimized = nodebug or env_bool("XJ380_FINAL_RELEASE_MODE", "0")
+    optimization_flag = "-O2" if optimized else "-O0"
+    debug_flag = "" if nodebug else "-g"
     c_flags = (
-        "-O0 -g -mno-red-zone -mstackrealign -nostdlib -ffreestanding -fno-builtin "
+        f"{optimization_flag} {debug_flag} -mno-red-zone -mstackrealign -nostdlib -ffreestanding -fno-builtin "
         "-m64 -fno-stack-protector -fno-exceptions -std=c11 -fshort-wchar -nostdinc "
         "-mno-80387 -I./include"
     ).split()
     cpp_flags = (
-        "-O0 -g -mno-red-zone -mstackrealign -nostdlib -ffreestanding -fno-builtin "
+        f"{optimization_flag} {debug_flag} -mno-red-zone -mstackrealign -nostdlib -ffreestanding -fno-builtin "
         "-m64 -fno-stack-protector -fno-exceptions -fno-rtti -std=gnu++17 -fshort-wchar "
         "-nostdinc -fno-use-cxa-atexit -fno-threadsafe-statics -mno-80387 "
         "-Wno-int-to-pointer-cast -Wno-macro-redefined -Wno-c11-extensions "
