@@ -149,6 +149,8 @@ constexpr unsigned COMMAND_BUFFER_BYTES = 4092;
 constexpr unsigned STATION_QUEUE = IWM_DQA_MIN_MGMT_QUEUE;
 constexpr unsigned FRAME_HEADER_BYTES = 24;
 constexpr unsigned MAX_FRAME_BYTES = FRAME_HEADER_BYTES + 2304 + 16; // With software CCMP.
+constexpr uint32_t RX_CAUSES = IWM_CSR_INT_BIT_FH_RX | IWM_CSR_INT_BIT_SW_RX | IWM_CSR_INT_BIT_RX_PERIODIC;
+constexpr uint32_t FAULT_CAUSES = IWM_CSR_INT_BIT_HW_ERR | IWM_CSR_INT_BIT_SW_ERR;
 
 struct __attribute__((packed)) TxCommand
 {
@@ -237,21 +239,58 @@ bool Boot8260::peripheral_bits(uint32_t address, uint32_t set, uint32_t clear)
     uint32_t value;
     hardware_error_ = transport_.read_peripheral(address, &value);
     if (hardware_error_ != HardwareError::None) return false;
+    if (unreadable_register(value))
+    {
+        hardware_error_ = HardwareError::DeviceGone;
+        return false;
+    }
     hardware_error_ = transport_.write_peripheral(address, (value & ~clear) | set);
     return hardware_error_ == HardwareError::None;
 }
 
-BootError Boot8260::configure_queues(uint32_t phy_config)
+void Boot8260::report_progress() const
 {
-    uint32_t revision = transport_.read_csr(IWM_CSR_HW_REV);
+    if (progress_handler_) progress_handler_(progress_context_, progress_);
+}
+
+BootError Boot8260::configure_revision(uint32_t phy_config)
+{
+    progress_.revision = transport_.read_csr(IWM_CSR_HW_REV);
+    if (unreadable_register(progress_.revision))
+    {
+        hardware_error_ = HardwareError::DeviceGone;
+        return BootError::Hardware;
+    }
+
+    // The 8000 family moved the MAC step to bits 0-1 and removed MAC dash.
+    // AUX_MISC distinguishes C silicon even if CSR_HW_REV reports another step.
+    progress_.mac_step = IWM_CSR_HW_REV_STEP(progress_.revision << 2);
+    hardware_error_ = transport_.acquire_nic();
+    if (hardware_error_ != HardwareError::None) return BootError::Hardware;
+    if (peripheral_bits(IWM_WFPM_CTRL_REG, IWM_ENABLE_WFPM))
+        hardware_error_ = transport_.read_peripheral(IWM_AUX_MISC_REG, &progress_.aux_misc);
+    transport_.release_nic();
+    if (hardware_error_ != HardwareError::None) return BootError::Hardware;
+    if (unreadable_register(progress_.aux_misc))
+    {
+        hardware_error_ = HardwareError::DeviceGone;
+        return BootError::Hardware;
+    }
+    constexpr uint32_t C_STEP = 2;
+    if (((progress_.aux_misc >> IWM_HW_STEP_LOCATION_BITS) & 0xfU) == 3) progress_.mac_step = C_STEP;
+
     uint32_t value = transport_.read_csr(IWM_CSR_HW_IF_CONFIG_REG);
+    if (unreadable_register(value))
+    {
+        hardware_error_ = HardwareError::DeviceGone;
+        return BootError::Hardware;
+    }
     const uint32_t mask = IWM_CSR_HW_IF_CONFIG_REG_MSK_MAC_DASH | IWM_CSR_HW_IF_CONFIG_REG_MSK_MAC_STEP |
                           IWM_CSR_HW_IF_CONFIG_REG_MSK_PHY_TYPE | IWM_CSR_HW_IF_CONFIG_REG_MSK_PHY_STEP |
                           IWM_CSR_HW_IF_CONFIG_REG_MSK_PHY_DASH | IWM_CSR_HW_IF_CONFIG_REG_BIT_RADIO_SI |
                           IWM_CSR_HW_IF_CONFIG_REG_BIT_MAC_SI;
     value &= ~mask;
-    value |= IWM_CSR_HW_REV_STEP(revision) << IWM_CSR_HW_IF_CONFIG_REG_POS_MAC_STEP;
-    value |= IWM_CSR_HW_REV_DASH(revision) << IWM_CSR_HW_IF_CONFIG_REG_POS_MAC_DASH;
+    value |= progress_.mac_step << IWM_CSR_HW_IF_CONFIG_REG_POS_MAC_STEP;
     value |= ((phy_config & IWM_FW_PHY_CFG_RADIO_TYPE) >> IWM_FW_PHY_CFG_RADIO_TYPE_POS)
               << IWM_CSR_HW_IF_CONFIG_REG_POS_PHY_TYPE;
     value |= ((phy_config & IWM_FW_PHY_CFG_RADIO_STEP) >> IWM_FW_PHY_CFG_RADIO_STEP_POS)
@@ -259,14 +298,27 @@ BootError Boot8260::configure_queues(uint32_t phy_config)
     value |= ((phy_config & IWM_FW_PHY_CFG_RADIO_DASH) >> IWM_FW_PHY_CFG_RADIO_DASH_POS)
               << IWM_CSR_HW_IF_CONFIG_REG_POS_PHY_DASH;
     transport_.write_csr(IWM_CSR_HW_IF_CONFIG_REG, value);
+    progress_.interface_config = value;
+    report_progress();
+    return BootError::None;
+}
 
+BootError Boot8260::configure_queues()
+{
     hardware_error_ = transport_.acquire_nic();
     if (hardware_error_ != HardwareError::None) return BootError::Hardware;
     transport_.write_csr(IWM_FH_MEM_RCSR_CHNL0_CONFIG_REG, 0);
     bool idle = false;
     for (unsigned i = 0; i < 1000; ++i)
     {
-        if (transport_.read_csr(IWM_FH_MEM_RSSR_RX_STATUS_REG) & IWM_FH_RSSR_CHNL0_RX_STATUS_CHNL_IDLE)
+        const uint32_t status = transport_.read_csr(IWM_FH_MEM_RSSR_RX_STATUS_REG);
+        if (unreadable_register(status))
+        {
+            transport_.release_nic();
+            hardware_error_ = HardwareError::DeviceGone;
+            return BootError::Hardware;
+        }
+        if (status & IWM_FH_RSSR_CHNL0_RX_STATUS_CHNL_IDLE)
         {
             idle = true;
             break;
@@ -292,7 +344,7 @@ BootError Boot8260::configure_queues(uint32_t phy_config)
                          IWM_FH_RCSR_CHNL0_RX_CONFIG_IRQ_DEST_INT_HOST_VAL |
                          (IWM_RX_RB_TIMEOUT << IWM_FH_RCSR_RX_CONFIG_REG_IRQ_RBTH_POS) |
                          IWM_FH_RCSR_RX_CONFIG_REG_VAL_RB_SIZE_4K | (8U << IWM_FH_RCSR_RX_CONFIG_RBDCB_SIZE_POS));
-    value = transport_.read_csr(IWM_CSR_INT_COALESCING);
+    uint32_t value = transport_.read_csr(IWM_CSR_INT_COALESCING);
     transport_.write_csr(IWM_CSR_INT_COALESCING, (value & ~0xffU) | IWM_HOST_INT_TIMEOUT_DEF);
     transport_.release_nic();
     transport_.write_csr(IWM_FH_RSCSR_CHNL0_WPTR, 8);
@@ -313,9 +365,26 @@ BootError Boot8260::configure_queues(uint32_t phy_config)
     return BootError::None;
 }
 
+BootError Boot8260::check_interrupts(uint32_t &causes)
+{
+    causes = transport_.read_csr(IWM_CSR_INT);
+    const uint32_t fh = transport_.read_csr(IWM_CSR_FH_INT_STATUS);
+    if (unreadable_register(causes) || unreadable_register(fh))
+    {
+        hardware_error_ = HardwareError::DeviceGone;
+        return BootError::Hardware;
+    }
+    if ((causes & IWM_CSR_INT_BIT_HW_ERR) || (fh & IWM_CSR_FH_INT_BIT_ERR)) return BootError::DmaFault;
+    if (causes & IWM_CSR_INT_BIT_SW_ERR) return BootError::FirmwareFault;
+    return BootError::None;
+}
+
 BootError Boot8260::load_chunk(uint32_t address, const uint8_t *data, uint32_t bytes)
 {
     if (!bytes || bytes > firmware_dma_.bytes) return BootError::InvalidArgument;
+    uint32_t pending;
+    auto fault = check_interrupts(pending);
+    if (fault != BootError::None) return fault;
     __builtin_memcpy(firmware_dma_.data, data, bytes);
     __atomic_thread_fence(__ATOMIC_RELEASE);
     bool extended = address >= IWM_FW_MEM_EXTENDED_START && address <= IWM_FW_MEM_EXTENDED_END;
@@ -344,16 +413,10 @@ BootError Boot8260::load_chunk(uint32_t address, const uint8_t *data, uint32_t b
     uint64_t started = transport_.now_us();
     for (unsigned i = 0; i < 1000; ++i)
     {
-        uint32_t pending = transport_.read_csr(IWM_CSR_INT);
-        if (pending == 0xffffffffU)
+        fault = check_interrupts(pending);
+        if (fault != BootError::None)
         {
-            hardware_error_ = HardwareError::DeviceGone;
-            error = BootError::Hardware;
-            break;
-        }
-        if (pending & (IWM_CSR_INT_BIT_HW_ERR | IWM_CSR_INT_BIT_SW_ERR))
-        {
-            error = BootError::FirmwareFault;
+            error = fault;
             break;
         }
         if (pending & IWM_CSR_INT_BIT_FH_TX)
@@ -366,7 +429,8 @@ BootError Boot8260::load_chunk(uint32_t address, const uint8_t *data, uint32_t b
         if (transport_.now_us() - started >= 1000000) break;
         transport_.delay_us(1000);
     }
-    if (extended && !peripheral_bits(IWM_LMPM_CHICK, 0, IWM_LMPM_CHICK_EXTENDED_ADDR_SPACE) && error == BootError::None)
+    if (error == BootError::None && extended &&
+        !peripheral_bits(IWM_LMPM_CHICK, 0, IWM_LMPM_CHICK_EXTENDED_ADDR_SPACE))
         error = BootError::Hardware;
     return error;
 }
@@ -378,15 +442,24 @@ BootError Boot8260::load_cpu(const FirmwareImage &image, unsigned cpu, unsigned 
     {
         const auto &section = image.sections[cursor];
         if (section.offset == CPU_SEPARATOR || section.offset == PAGING_SEPARATOR) break;
+        progress_.stage = BootStage8260::Transfer;
+        progress_.cpu = cpu + 1;
+        progress_.section = cursor;
+        progress_.destination = section.offset;
+        progress_.bytes = section.length;
         if (++count > 16 || !section.length || !section.data) return BootError::InvalidArgument;
+        report_progress();
         for (uint32_t offset = 0; offset < section.length;)
         {
             uint32_t bytes = section.length - offset;
             if (bytes > IWM_FH_MEM_TB_MAX_LENGTH) bytes = IWM_FH_MEM_TB_MAX_LENGTH;
-            auto error = load_chunk(section.offset + offset, section.data + offset, bytes);
+            progress_.destination = section.offset + offset;
+            progress_.bytes = bytes;
+            auto error = load_chunk(progress_.destination, section.data + offset, bytes);
             if (error != BootError::None) return error;
             offset += bytes;
         }
+        progress_.stage = BootStage8260::Commit;
         hardware_error_ = transport_.acquire_nic();
         if (hardware_error_ != HardwareError::None) return BootError::Hardware;
         uint32_t status = transport_.read_csr(IWM_FH_UCODE_LOAD_STATUS);
@@ -396,6 +469,8 @@ BootError Boot8260::load_cpu(const FirmwareImage &image, unsigned cpu, unsigned 
     if (!count) return BootError::InvalidArgument;
     hardware_error_ = transport_.acquire_nic();
     if (hardware_error_ != HardwareError::None) return BootError::Hardware;
+    if (cpu)
+        transport_.write_csr(IWM_CSR_INT_MASK, RX_CAUSES | FAULT_CAUSES | IWM_CSR_INT_BIT_ALIVE);
     transport_.write_csr(IWM_FH_UCODE_LOAD_STATUS, cpu ? 0xffffffffU : 0xffffU);
     transport_.release_nic();
     return BootError::None;
@@ -421,10 +496,12 @@ BootError Boot8260::drain_rx(bool &alive_received)
             if (id == IWM_ALIVE)
             {
                 using namespace protocol;
+                alive_bytes_ = notification.bytes;
+                if (notification.bytes >= sizeof(uint16_t))
+                    alive_status_ = uint16_t(notification.data[0] | uint16_t(notification.data[1]) << 8);
                 if (notification.bytes != sizeof(iwl_alive_ntf_v3)) return BootError::MalformedRx;
                 const uint8_t *body = notification.data;
-                if ((uint16_t(body[0]) | uint16_t(body[1]) << 8) != IWM_ALIVE_STATUS_OK)
-                    return BootError::FirmwareRejected;
+                if (alive_status_ != IWM_ALIVE_STATUS_OK) return BootError::FirmwareRejected;
                 size_t lmac = __builtin_offsetof(iwl_alive_ntf_v3, lmac_data);
                 size_t umac = __builtin_offsetof(iwl_alive_ntf_v3, umac_data);
                 size_t debug = lmac + __builtin_offsetof(iwl_lmac_alive, dbg_ptrs);
@@ -452,11 +529,11 @@ BootError Boot8260::drain_rx(bool &alive_received)
 
 BootError Boot8260::receive(bool &alive_received)
 {
-    uint32_t status = transport_.read_csr(IWM_CSR_INT);
-    if (status == 0xffffffffU || (status & (IWM_CSR_INT_BIT_HW_ERR | IWM_CSR_INT_BIT_SW_ERR)))
-        return BootError::FirmwareFault;
-    constexpr uint32_t rx_causes = IWM_CSR_INT_BIT_FH_RX | IWM_CSR_INT_BIT_SW_RX | IWM_CSR_INT_BIT_RX_PERIODIC;
-    if (status & rx_causes) transport_.write_csr(IWM_CSR_INT, status & rx_causes);
+    uint32_t status;
+    auto error = check_interrupts(status);
+    if (error != BootError::None) return error;
+    constexpr uint32_t ack = RX_CAUSES | IWM_CSR_INT_BIT_ALIVE;
+    if (status & ack) transport_.write_csr(IWM_CSR_INT, status & ack);
     if (status & IWM_CSR_INT_BIT_FH_RX) transport_.write_csr(IWM_CSR_FH_INT_STATUS, IWM_CSR_FH_INT_RX_MASK);
     return drain_rx(alive_received);
 }
@@ -545,6 +622,9 @@ bool Boot8260::handle_command_reply(const RxNotification &packet)
 {
     if (!command_pending_ || packet.sequence != pending_sequence_) return false;
 
+    last_command_.replied = true;
+    last_command_.reply_id = packet.id;
+    last_command_.reply_bytes = packet.bytes;
     if (packet.id != pending_id_) command_result_ = BootError::CommandRejected;
     else if (pending_reply_)
     {
@@ -778,6 +858,7 @@ BootError Boot8260::send_command(uint32_t id, const void *payload, size_t bytes,
     command_pending_ = true;
     pending_sequence_ = uint16_t((command_queue_ << 8) | index);
     pending_id_ = uint16_t(id);
+    last_command_ = {id, pending_sequence_, 0, 0, false};
     pending_reply_ = reply;
     __atomic_thread_fence(__ATOMIC_RELEASE);
     command_cursor_ = (index + 1) & (TFD_COUNT - 1);
@@ -830,6 +911,11 @@ BootError Boot8260::boot(const FirmwareView &firmware, ImageType image)
     const auto &sections = firmware.images[unsigned(image)];
     if (!sections.count || sections.count > MAX_FIRMWARE_SECTIONS) return BootError::InvalidArgument;
     if (allocated_ || published_) return BootError::InvalidState;
+    progress_ = {};
+    progress_.image = image;
+    progress_.stage = BootStage8260::Power;
+    last_command_ = {};
+    alive_bytes_ = alive_status_ = 0;
     if (!allocate_queues())
     {
         release_buffers();
@@ -839,23 +925,89 @@ BootError Boot8260::boot(const FirmwareView &firmware, ImageType image)
     rx_cursor_ = 0;
     hardware_error_ = transport_.initialize();
     if (hardware_error_ != HardwareError::None) return BootError::Hardware;
-    auto error = configure_queues(firmware.phy_config);
+    progress_.stage = BootStage8260::Revision;
+    auto error = configure_revision(firmware.phy_config);
+    if (error != BootError::None) return error;
+    progress_.stage = BootStage8260::Queues;
+    error = configure_queues();
+    if (error != BootError::None) return error;
+    // Keep any fault from powering the queues visible before clearing the
+    // interrupt latch for the first firmware transfer.
+    uint32_t pending;
+    error = check_interrupts(pending);
     if (error != BootError::None) return error;
     transport_.write_csr(IWM_CSR_UCODE_DRV_GP1_CLR, IWM_CSR_UCODE_SW_BIT_RFKILL);
     transport_.write_csr(IWM_CSR_UCODE_DRV_GP1_CLR, IWM_CSR_UCODE_DRV_GP1_BIT_CMD_BLOCKED);
-    transport_.write_csr(IWM_CSR_INT_MASK, 0); // This bootstrap owns/polls completion status.
     transport_.write_csr(IWM_CSR_INT, 0xffffffffU);
+    // Enable causes on the adapter; PCI delivery is disabled and the worker
+    // polls the latches. Switch to RX/ALIVE causes before the final CPU commit.
+    transport_.write_csr(IWM_CSR_INT_MASK, IWM_CSR_INT_BIT_FH_TX | FAULT_CAUSES);
     transport_.write_csr(IWM_CSR_UCODE_DRV_GP1_CLR, IWM_CSR_UCODE_SW_BIT_RFKILL);
     transport_.write_csr(IWM_CSR_UCODE_DRV_GP1_CLR, IWM_CSR_UCODE_SW_BIT_RFKILL);
+    progress_.stage = BootStage8260::ReleaseCpu;
     hardware_error_ = transport_.write_peripheral(IWM_RELEASE_CPU_RESET, IWM_RELEASE_CPU_RESET_BIT);
     if (hardware_error_ != HardwareError::None) return BootError::Hardware;
+    error = check_interrupts(pending);
+    if (error != BootError::None) return error;
     unsigned cursor = 0;
     error = load_cpu(sections, 0, cursor);
     if (error != BootError::None) return error;
     if (cursor >= sections.count || sections.sections[cursor].offset != CPU_SEPARATOR) return BootError::InvalidArgument;
     ++cursor;
     error = load_cpu(sections, 1, cursor);
-    return error == BootError::None ? wait_alive() : error;
+    if (error != BootError::None) return error;
+    progress_.stage = BootStage8260::WaitAlive;
+    error = wait_alive();
+    if (error == BootError::None)
+    {
+        progress_.stage = BootStage8260::Ready;
+        report_progress();
+    }
+    return error;
+}
+
+BootRegisters8260 Boot8260::registers()
+{
+    BootRegisters8260 result = {};
+    result.csr_int = transport_.read_csr(IWM_CSR_INT);
+    result.csr_mask = transport_.read_csr(IWM_CSR_INT_MASK);
+    result.fh_int = transport_.read_csr(IWM_CSR_FH_INT_STATUS);
+    result.gp_control = transport_.read_csr(IWM_CSR_GP_CNTRL);
+    result.reset = transport_.read_csr(IWM_CSR_RESET);
+    result.firmware_dma = firmware_dma_.physical;
+    result.rx_ring_dma = rx_ring_.physical;
+    result.rx_status_dma = rx_status_.physical;
+    if (rx_status_.data)
+    {
+        const auto *status = static_cast<const uint16_t *>(rx_status_.data);
+        result.rx_closed = __atomic_load_n(status, __ATOMIC_ACQUIRE) & 0xfffU;
+        result.rx_finished = __atomic_load_n(status + 2, __ATOMIC_ACQUIRE) & 0xfffU;
+    }
+    result.rx_cursor = rx_cursor_;
+    result.alive_bytes = alive_bytes_;
+    result.alive_status = alive_status_;
+    if (unreadable_register(result.csr_int) || unreadable_register(result.gp_control))
+    {
+        result.peripheral_error = HardwareError::DeviceGone;
+        return result;
+    }
+    result.peripheral_error = transport_.acquire_nic();
+    if (result.peripheral_error != HardwareError::None) return result;
+    result.firmware_load = transport_.read_csr(IWM_FH_UCODE_LOAD_STATUS);
+    result.service_config = transport_.read_csr(IWM_FH_TCSR_CHNL_TX_CONFIG_REG(IWM_FH_SRVC_CHNL));
+    result.service_status = transport_.read_csr(IWM_FH_TCSR_CHNL_TX_BUF_STS_REG(IWM_FH_SRVC_CHNL));
+    result.service_address = transport_.read_csr(IWM_FH_SRVC_CHNL_SRAM_ADDR_REG(IWM_FH_SRVC_CHNL));
+    result.service_source = transport_.read_csr(IWM_FH_TFDIB_CTRL0_REG(IWM_FH_SRVC_CHNL));
+    result.service_control = transport_.read_csr(IWM_FH_TFDIB_CTRL1_REG(IWM_FH_SRVC_CHNL));
+    result.fh_tx_error = transport_.read_csr(IWM_FH_TSSR_TX_ERROR_REG);
+    result.fh_tx_status = transport_.read_csr(IWM_FH_TSSR_TX_STATUS_REG);
+    result.rx_read = transport_.read_csr(IWM_FH_RSCSR_CHNL0_RDPTR);
+    result.rx_write = transport_.read_csr(IWM_FH_RSCSR_CHNL0_RBDCB_WPTR_REG);
+    result.peripheral_error = transport_.read_peripheral(IWM_SB_CPU_1_STATUS, &result.cpu1);
+    if (result.peripheral_error == HardwareError::None)
+        result.peripheral_error = transport_.read_peripheral(IWM_SB_CPU_2_STATUS, &result.cpu2);
+    transport_.release_nic();
+    return result;
 }
 
 HardwareError Boot8260::shutdown()
@@ -887,7 +1039,8 @@ const char *boot_error_string(BootError error)
     case BootError::Hardware: return "hardware handshake failed";
     case BootError::RxIdleTimeout: return "RX DMA idle timeout";
     case BootError::FirmwareTransferTimeout: return "firmware DMA transfer timed out";
-    case BootError::FirmwareFault: return "firmware or PCIe error";
+    case BootError::DmaFault: return "PCIe flow handler DMA error";
+    case BootError::FirmwareFault: return "firmware reported a software error";
     case BootError::MalformedRx: return "invalid firmware RX notification";
     case BootError::FirmwareRejected: return "firmware rejected the image";
     case BootError::AliveTimeout: return "firmware ALIVE notification timed out";
@@ -912,5 +1065,21 @@ const char *boot_error_string(BootError error)
     case BootError::WpaFailed: return "WPA2 security negotiation failed";
     }
     return "unknown boot error";
+}
+
+const char *boot_stage_string(BootStage8260 stage)
+{
+    switch (stage)
+    {
+    case BootStage8260::Power: return "NIC power-up";
+    case BootStage8260::Revision: return "NIC silicon configuration";
+    case BootStage8260::Queues: return "DMA queue setup";
+    case BootStage8260::ReleaseCpu: return "release CPU reset";
+    case BootStage8260::Transfer: return "firmware section DMA";
+    case BootStage8260::Commit: return "firmware section commit";
+    case BootStage8260::WaitAlive: return "wait for ALIVE";
+    case BootStage8260::Ready: return "firmware running";
+    }
+    return "unknown boot stage";
 }
 }

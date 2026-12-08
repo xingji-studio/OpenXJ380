@@ -169,6 +169,7 @@ BootError Station8260::exchange(const uint8_t *frame, size_t bytes, uint8_t expe
 {
     expected_ = expected;
     received_ = accepted_ = false;
+    response_status_ = 0;
     for (unsigned attempt = 0; attempt < 2; ++attempt)
     {
         auto error = send(frame, bytes);
@@ -266,7 +267,7 @@ BootError Station8260::poll()
     uint64_t beacon_timeout = 16ULL * ap_.beacon_interval * 1024;
     if (beacon_timeout < 8000000) beacon_timeout = 8000000;
     if (beacon_timeout > 15000000) beacon_timeout = 15000000;
-    if (disconnected_ || (last_beacon_ && transport_.now_us() - last_beacon_ >= beacon_timeout))
+    if (departure_subtype_ || (last_beacon_ && transport_.now_us() - last_beacon_ >= beacon_timeout))
         return BootError::Disconnected;
     return BootError::None;
 }
@@ -300,20 +301,26 @@ void Station8260::receive_frame(const RxMpdu8260 &mpdu)
     }
 
     const auto *body = frame + HEADER_80211;
-    if (aid_ && (frame[0] == 0xc0 || frame[0] == 0xa0) && mpdu.bytes >= HEADER_80211 + 2 &&
-        ((frame[4] & 1) || same_mac(frame + 4, nvm_.mac))) disconnected_ = true;
+    if (aid_ && !departure_subtype_ && (frame[0] == 0xc0 || frame[0] == 0xa0) &&
+        mpdu.bytes >= HEADER_80211 + 2 && ((frame[4] & 1) || same_mac(frame + 4, nvm_.mac)))
+    {
+        departure_subtype_ = frame[0];
+        departure_reason_ = get_le16(body);
+    }
     if (!expected_ || received_ || frame[0] != expected_ || !same_mac(frame + 4, nvm_.mac) ||
         mpdu.bytes < HEADER_80211 + 6) return;
 
     if (frame[0] == AUTHENTICATION)
     {
         if (get_le16(body) || get_le16(body + 2) != 2) return;
-        accepted_ = !get_le16(body + 4);
+        response_status_ = get_le16(body + 4);
+        accepted_ = !response_status_;
     }
     else
     {
         uint16_t aid = get_le16(body + 4) & 0x3fffU;
-        accepted_ = !get_le16(body + 2) && aid && aid <= 2007;
+        response_status_ = get_le16(body + 2);
+        accepted_ = !response_status_ && aid && aid <= 2007;
         if (accepted_) aid_ = aid;
     }
     received_ = true;
@@ -322,7 +329,7 @@ void Station8260::receive_frame(const RxMpdu8260 &mpdu)
 void Station8260::receive(void *context, const RxNotification &packet)
 {
     auto &station = *static_cast<Station8260 *>(context);
-    if (packet.id == IWM_REPLY_RX_PHY_CMD && packet.bytes == 68)
+    if (packet.id == IWM_REPLY_RX_PHY_CMD && packet.bytes >= 68)
     {
         station.device_timestamp_ = get_le32(packet.data + 4);
         return;

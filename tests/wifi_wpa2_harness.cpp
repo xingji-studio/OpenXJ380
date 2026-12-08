@@ -8,6 +8,17 @@
 #include <string>
 #include <vector>
 
+// Match the kernel export used by wifi.sys: its plain char comparison is
+// signed on x86_64, unlike the host C library's memcmp.
+extern "C" int __wrap_memcmp(const void *lhs, const void *rhs, size_t bytes)
+{
+    auto *a = static_cast<const signed char *>(lhs);
+    auto *b = static_cast<const signed char *>(rhs);
+    for (size_t i = 0; i < bytes; ++i)
+        if (a[i] != b[i]) return a[i] < b[i] ? -1 : 1;
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     assert(argc == 2);
@@ -46,21 +57,35 @@ int main(int argc, char **argv)
     assert(!wifi::supports_wpa2(rsn.data(), rsn.size() - 1));
 
     wifi::Wpa2 station(get("station").data(), get("ap").data(), pmk, get("nonce").data(), rsn.data(), rsn.size());
+    auto ap_mixed = get("mixed_ap_rsn");
+    assert(wifi::supports_wpa2(ap_mixed.data(), ap_mixed.size()));
+    ap_mixed[22] |= 0x40;
+    assert(!wifi::supports_wpa2(ap_mixed.data(), ap_mixed.size()));
+    ap_mixed[22] &= ~0x40;
+    ap_mixed[11] = 2; // Only TKIP pairwise suites, which we do not offer.
+    assert(!wifi::supports_wpa2(ap_mixed.data(), ap_mixed.size()));
+    ap_mixed[11] = 4;
+    assert(ap_mixed == get("mixed_ap_rsn"));
+    wifi::Wpa2 mixed(get("station").data(), get("ap").data(), pmk, get("nonce").data(), ap_mixed.data(), ap_mixed.size());
+    assert(mixed.group_cipher() == wifi::Wpa2GroupCipher::Tkip && mixed.association_rsn());
+    equal(mixed.association_rsn(), wifi::WPA2_RSN_IE_BYTES, "mixed_rsn");
     wifi::erase_secret(pmk, sizeof(pmk));
-    wifi::EthernetFrame output;
+    wifi::EthernetFrame output = {};
     wifi::KeyResponse reply;
     uint8_t tx[wifi::MAX_WIFI_DATA];
     const auto &ethernet = get("station_ethernet");
-    const auto receive = [&](const char *name)
+    const auto rx = [&](wifi::Wpa2 &receiver, const char *name)
     {
         const auto &v = get(name);
-        return station.receive(v.data(), v.size(), output);
+        return receiver.receive(v.data(), v.size(), output);
     };
-    const auto handle = [&](const char *name, bool encrypted = false)
+    const auto key = [&](wifi::Wpa2 &receiver, const char *name, bool encrypted = false)
     {
         const auto &v = get(name);
-        return station.handle_key(v.data(), v.size(), encrypted, reply);
+        return receiver.handle_key(v.data(), v.size(), encrypted, reply);
     };
+    const auto receive = [&](const char *name) { return rx(station, name); };
+    const auto handle = [&](const char *name, bool encrypted = false) { return key(station, name, encrypted); };
 
     assert(!station.transmit(ethernet.data(), ethernet.size(), false, tx));
     assert(!station.transmit(ethernet.data(), ethernet.size(), true, tx));
@@ -77,6 +102,7 @@ int main(int argc, char **argv)
     auto corrupt = get("m3");
     corrupt[81] ^= 0x80;
     assert(!station.handle_key(corrupt.data(), corrupt.size(), false, reply));
+    assert(reply.stage == wifi::KeyStage::Message3 && reply.rejection == wifi::KeyReject::Mic);
     assert(!station.transmit(ethernet.data(), ethernet.size(), true, tx));
     assert(handle("m3") && reply.authorizes_port && !reply.protect);
     equal(reply.data, reply.bytes, "m4");
@@ -110,5 +136,34 @@ int main(int argc, char **argv)
     equal(reply.data, reply.bytes, "group2_retry");
     assert(!handle("group1", true) && !receive("broadcast_rekey") && !receive("ap_group1"));
     assert(receive("broadcast_rekey_next"));
-    std::puts("WPA2 PBKDF2, four-way and group handshakes, CCMP vectors, invalid tags and replay protection: ok");
+
+    assert(!rx(mixed, "tkip_broadcast") && key(mixed, "m1") && reply.stage == wifi::KeyStage::Message1);
+    equal(reply.data, reply.bytes, "mixed_m2");
+    assert(!key(mixed, "mixed_m3_short_gtk") && reply.rejection == wifi::KeyReject::KeyData);
+    assert(key(mixed, "mixed_m3") && reply.authorizes_port && !reply.protect);
+    equal(reply.data, reply.bytes, "m4");
+    equal(tx, mixed.transmit(ethernet.data(), ethernet.size(), true, tx), "station_first");
+    assert(rx(mixed, "peer_ccmp") && output.protected_frame);
+    equal(output.data, output.bytes, "peer_ethernet");
+
+    assert(!rx(mixed, "tkip_old") && !rx(mixed, "tkip_mic_fail") && !output.bytes);
+    for (size_t offset : {size_t(25), get("tkip_broadcast").size() - 1})
+    {
+        corrupt = get("tkip_broadcast");
+        corrupt[offset] ^= 1;
+        assert(!mixed.receive(corrupt.data(), corrupt.size(), output) && !output.bytes);
+    }
+    assert(rx(mixed, "tkip_broadcast") && output.protected_frame);
+    equal(output.data, output.bytes, "broadcast_ethernet");
+    assert(rx(mixed, "tkip_qos") && !rx(mixed, "tkip_qos") && !rx(mixed, "tkip_broadcast"));
+    assert(get("tkip_qos_max_mtu").size() == wifi::MAX_WIFI_DATA && rx(mixed, "tkip_qos_max_mtu"));
+    equal(output.data, output.bytes, "broadcast_max_mtu");
+    assert(key(mixed, "mixed_m3_retry") && !rx(mixed, "tkip_broadcast") && !rx(mixed, "peer_ccmp"));
+    assert(!rx(mixed, "tkip_rekey") && key(mixed, "mixed_group1", true) && reply.protect);
+    equal(reply.data, reply.bytes, "group2");
+    assert(rx(mixed, "tkip_rekey"));
+    assert(key(mixed, "mixed_group_retry", true) && !rx(mixed, "tkip_rekey"));
+    assert(!key(mixed, "mixed_michael_replacement", true) && rx(mixed, "tkip_rekey_next"));
+    equal(output.data, output.bytes, "broadcast_ethernet");
+    std::puts("WPA2 PBKDF2, four-way and group handshakes, CCMP and TKIP RX, integrity and replay protection: ok");
 }

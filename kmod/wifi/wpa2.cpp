@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "wpa2.h"
+#include "tkip.h"
 
 #include <mbedtls/ccm.h>
 #include <mbedtls/md.h>
@@ -36,6 +37,10 @@ constexpr unsigned MAX_KEY_DATA = 512, KEY_BYTES = 16, MIC_BYTES = 16, SHA1_BYTE
 constexpr size_t CCMP_HEADER_BYTES = 8, CCMP_TAG_BYTES = 8, SNAP_BYTES = 8;
 constexpr uint8_t SNAP_PREFIX[] = {0xaa, 0xaa, 0x03, 0, 0, 0};
 constexpr uint8_t RSN_OUI[] = {0, 0x0f, 0xac};
+constexpr uint8_t RSN_PSK = 2, RSN_CCMP = 4;
+constexpr uint8_t CCMP_RSN_IE[WPA2_RSN_IE_BYTES] = {48, 20, 1, 0, 0, 0x0f, 0xac, RSN_CCMP,
+                                                  1, 0, 0, 0x0f, 0xac, RSN_CCMP,
+                                                  1, 0, 0, 0x0f, 0xac, RSN_PSK, 0, 0};
 
 bool suite(const uint8_t *p, uint8_t type)
 {
@@ -53,6 +58,27 @@ bool contains_suite(const uint8_t *&cursor, size_t &remaining, uint8_t type)
     for (unsigned i = 0; i < count; ++i, cursor += 4) found |= suite(cursor, type);
     remaining -= count * 4;
     return found;
+}
+
+Wpa2GroupCipher select_group_cipher(const uint8_t *rsn, size_t bytes)
+{
+    constexpr auto unsupported = Wpa2GroupCipher::Unsupported;
+    if (!rsn || bytes < 6 || get_le16(rsn) != 1) return unsupported;
+    const auto group = static_cast<Wpa2GroupCipher>(rsn[5]);
+    if ((group != Wpa2GroupCipher::Ccmp && group != Wpa2GroupCipher::Tkip) || !suite(rsn + 2, rsn[5]))
+        return unsupported;
+    rsn += 6;
+    bytes -= 6;
+    if (!contains_suite(rsn, bytes, RSN_CCMP) || !contains_suite(rsn, bytes, RSN_PSK)) return unsupported;
+    if (!bytes) return group;
+    // Optional PMF is compatible with a legacy WPA2 station. Required PMF is not.
+    if (bytes < 2 || (get_le16(rsn) & 0x0040)) return unsupported;
+    rsn += 2;
+    bytes -= 2;
+    if (!bytes) return group;
+    if (bytes < 2 || get_le16(rsn) > (bytes - 2) / 16) return unsupported;
+    bytes -= 2 + 16 * get_le16(rsn);
+    return !bytes || bytes == 4 ? group : unsupported;
 }
 
 uint64_t replay_counter(const uint8_t *p)
@@ -91,9 +117,10 @@ bool check_mic(const uint8_t *packet, size_t bytes, const uint8_t *kck)
     return append_mic(copy, bytes, kck) && mbedtls_ct_memcmp(copy + MIC_OFFSET, packet + MIC_OFFSET, MIC_BYTES) == 0;
 }
 
-bool make_reply(const uint8_t *request, uint16_t flags, const uint8_t *nonce, const uint8_t *kck, KeyResponse &reply)
+bool make_reply(const uint8_t *request, uint16_t flags, const uint8_t *nonce, const uint8_t *rsn_ie,
+                const uint8_t *kck, KeyResponse &reply)
 {
-    reply.bytes = KEY_HEADER_BYTES + (nonce ? sizeof(WPA2_RSN_IE) : 0);
+    reply.bytes = KEY_HEADER_BYTES + (rsn_ie ? WPA2_RSN_IE_BYTES : 0);
     __builtin_memset(reply.data, 0, reply.bytes);
     reply.data[0] = request[0];
     reply.data[1] = 3; // EAPOL-Key.
@@ -101,22 +128,23 @@ bool make_reply(const uint8_t *request, uint16_t flags, const uint8_t *nonce, co
     reply.data[4] = 2; // RSN descriptor.
     put_be16(reply.data + KEY_INFO_OFFSET, DESCRIPTOR_VERSION | flags | MIC);
     __builtin_memcpy(reply.data + REPLAY_OFFSET, request + REPLAY_OFFSET, 8);
-    if (nonce)
+    if (rsn_ie)
     {
         __builtin_memcpy(reply.data + NONCE_OFFSET, nonce, WPA2_NONCE_BYTES);
-        put_be16(reply.data + DATA_LENGTH_OFFSET, sizeof(WPA2_RSN_IE));
-        __builtin_memcpy(reply.data + KEY_HEADER_BYTES, WPA2_RSN_IE, sizeof(WPA2_RSN_IE));
+        put_be16(reply.data + DATA_LENGTH_OFFSET, WPA2_RSN_IE_BYTES);
+        __builtin_memcpy(reply.data + KEY_HEADER_BYTES, rsn_ie, WPA2_RSN_IE_BYTES);
     }
     return append_mic(reply.data, reply.bytes, kck);
 }
 
 struct KeyData
 {
-    uint8_t gtk[KEY_BYTES];
+    uint8_t gtk[TKIP_GTK_BYTES];
     unsigned index;
 };
 
-bool extract_key_data(const uint8_t *data, size_t bytes, const uint8_t *ap_rsn, size_t rsn_bytes, KeyData &key)
+bool extract_key_data(const uint8_t *data, size_t bytes, const uint8_t *ap_rsn, size_t rsn_bytes,
+                      size_t gtk_bytes, KeyData &key)
 {
     bool found_rsn = !ap_rsn, found_gtk = false;
     while (bytes)
@@ -137,9 +165,9 @@ bool extract_key_data(const uint8_t *data, size_t bytes, const uint8_t *ap_rsn, 
         }
         if (data[0] == 0xdd && length >= 4 && suite(value, 1))
         {
-            if (found_gtk || length != 6 + KEY_BYTES || (value[4] & 0xf8) || value[5]) return false;
+            if (found_gtk || length != 6 + gtk_bytes || (value[4] & 0xf8) || value[5]) return false;
             key.index = value[4] & 3;
-            __builtin_memcpy(key.gtk, value + 6, KEY_BYTES);
+            __builtin_memcpy(key.gtk, value + 6, gtk_bytes);
             found_gtk = true;
         }
         data += 2 + length;
@@ -149,7 +177,7 @@ bool extract_key_data(const uint8_t *data, size_t bytes, const uint8_t *ap_rsn, 
 }
 
 bool unwrap_key_data(const uint8_t *data, size_t bytes, const uint8_t *kek,
-                     const uint8_t *ap_rsn, size_t rsn_bytes, KeyData &key)
+                     const uint8_t *ap_rsn, size_t rsn_bytes, size_t gtk_bytes, KeyData &key)
 {
     uint8_t plain[MAX_KEY_DATA];
     size_t plain_bytes = 0;
@@ -158,14 +186,17 @@ bool unwrap_key_data(const uint8_t *data, size_t bytes, const uint8_t *kek,
     bool ok = mbedtls_nist_kw_setkey(&context, MBEDTLS_CIPHER_ID_AES, kek, KEY_BYTES * 8, 0) == 0 &&
               mbedtls_nist_kw_unwrap(&context, MBEDTLS_KW_MODE_KW, data, bytes, plain, &plain_bytes, sizeof(plain)) == 0;
     mbedtls_nist_kw_free(&context);
-    ok = ok && extract_key_data(plain, plain_bytes, ap_rsn, rsn_bytes, key);
+    ok = ok && extract_key_data(plain, plain_bytes, ap_rsn, rsn_bytes, gtk_bytes, key);
     erase_secret(plain, sizeof(plain));
     return ok;
 }
 
 void copy_ordered(uint8_t *out, const uint8_t *first, const uint8_t *second, size_t bytes)
 {
-    if (__builtin_memcmp(first, second, bytes) > 0)
+    // The WPA2 PRF orders octet strings. The kernel's memcmp uses signed char.
+    size_t i = 0;
+    while (i < bytes && first[i] == second[i]) ++i;
+    if (i < bytes && first[i] > second[i])
     {
         const auto *saved = first;
         first = second;
@@ -207,20 +238,7 @@ bool ccmp(bool encrypt, const uint8_t *key, const uint8_t *frame, size_t header,
 
 bool supports_wpa2(const uint8_t *rsn, size_t bytes)
 {
-    if (!rsn || bytes < 6 || get_le16(rsn) != 1 || !suite(rsn + 2, 4)) return false;
-    rsn += 6;
-    bytes -= 6;
-    if (!contains_suite(rsn, bytes, 4) || !contains_suite(rsn, bytes, 2)) return false;
-    if (!bytes) return true;
-    // The legacy station supports APs with optional MFP in WPA2 transition
-    // mode. Association requires Protected Management Frames if bit 6 is set.
-    if (bytes < 2 || (get_le16(rsn) & 0x0040)) return false;
-    rsn += 2;
-    bytes -= 2;
-    if (!bytes) return true;
-    if (bytes < 2 || get_le16(rsn) > (bytes - 2) / 16) return false;
-    bytes -= 2 + 16 * get_le16(rsn);
-    return !bytes || bytes == 4;
+    return select_group_cipher(rsn, bytes) != Wpa2GroupCipher::Unsupported;
 }
 
 bool derive_pmk(const uint8_t *password, size_t bytes, const uint8_t *ssid, size_t ssid_bytes, uint8_t *pmk)
@@ -235,13 +253,42 @@ void erase_secret(void *data, size_t bytes)
     mbedtls_platform_zeroize(data, bytes);
 }
 
+const char *key_reject_string(KeyReject rejection)
+{
+    switch (rejection)
+    {
+    case KeyReject::Format: return "format";
+    case KeyReject::State: return "state";
+    case KeyReject::Nonce: return "nonce did not match";
+    case KeyReject::Replay: return "replay counter";
+    case KeyReject::Mic: return "MIC did not verify";
+    case KeyReject::KeyData: return "key data did not verify";
+    case KeyReject::Crypto: return "local crypto";
+    default: return "unknown";
+    }
+}
+
+const char *key_stage_string(KeyStage stage)
+{
+    switch (stage)
+    {
+    case KeyStage::Message1: return "message 1";
+    case KeyStage::Message3: return "message 3";
+    case KeyStage::Group1: return "group key update";
+    default: return "key frame";
+    }
+}
+
 Wpa2::Wpa2(const uint8_t *mac, const uint8_t *bssid, const uint8_t *pmk, const uint8_t *nonce,
-           const uint8_t *ap_rsn, size_t ap_rsn_bytes) : ap_rsn_(ap_rsn), ap_rsn_bytes_(ap_rsn_bytes)
+           const uint8_t *ap_rsn, size_t ap_rsn_bytes)
+    : group_cipher_(select_group_cipher(ap_rsn, ap_rsn_bytes)), ap_rsn_(ap_rsn), ap_rsn_bytes_(ap_rsn_bytes)
 {
     __builtin_memcpy(mac_, mac, sizeof(mac_));
     __builtin_memcpy(bssid_, bssid, sizeof(bssid_));
     __builtin_memcpy(pmk_, pmk, sizeof(pmk_));
     __builtin_memcpy(snonce_, nonce, sizeof(snonce_));
+    __builtin_memcpy(station_rsn_, CCMP_RSN_IE, sizeof(station_rsn_));
+    station_rsn_[7] = static_cast<uint8_t>(group_cipher_);
 }
 
 Wpa2::~Wpa2()
@@ -273,57 +320,70 @@ bool Wpa2::derive_ptk(const uint8_t *anonce)
     return ok;
 }
 
-bool Wpa2::message1(const uint8_t *packet, uint64_t replay, KeyResponse &reply)
+KeyReject Wpa2::message1(const uint8_t *packet, uint64_t replay, KeyResponse &reply)
 {
-    if (last_key_ != KeyMessage::None || get_be16(packet + KEY_LENGTH_OFFSET) != KEY_BYTES) return false;
+    if (last_key_ != KeyMessage::None) return KeyReject::State;
+    if (get_be16(packet + KEY_LENGTH_OFFSET) != KEY_BYTES) return KeyReject::Format;
     const auto *nonce = packet + NONCE_OFFSET;
     const uint8_t zero[WPA2_NONCE_BYTES] = {};
-    if (__builtin_memcmp(nonce, zero, sizeof(zero)) == 0 || (derived_ && replay < m1_replay_)) return false;
+    if (__builtin_memcmp(nonce, zero, sizeof(zero)) == 0) return KeyReject::Nonce;
+    if (derived_ && replay < m1_replay_) return KeyReject::Replay;
     const bool same_nonce = __builtin_memcmp(anonce_, nonce, sizeof(anonce_)) == 0;
     if (!same_nonce)
     {
-        if (derived_ && replay == m1_replay_) return false;
-        if (!derive_ptk(nonce)) return false;
+        if (derived_ && replay == m1_replay_) return KeyReject::Replay;
+        if (!derive_ptk(nonce)) return KeyReject::Crypto;
         __builtin_memcpy(anonce_, nonce, sizeof(anonce_));
     }
     derived_ = true;
     m1_replay_ = replay;
-    return make_reply(packet, PAIRWISE, snonce_, ptk_, reply);
+    return make_reply(packet, PAIRWISE, snonce_, station_rsn_, ptk_, reply) ? KeyReject::None : KeyReject::Crypto;
 }
 
-bool Wpa2::install_keys(const uint8_t *packet, size_t bytes, uint64_t replay, KeyMessage message,
-                        bool protected_frame, KeyResponse &reply)
+KeyReject Wpa2::install_keys(const uint8_t *packet, size_t bytes, uint64_t replay, KeyMessage message,
+                            bool protected_frame, KeyResponse &reply)
 {
     const bool pairwise = message == KeyMessage::Pairwise;
     const bool installed = last_key_ != KeyMessage::None;
     const uint16_t key_length = get_be16(packet + KEY_LENGTH_OFFSET);
-    if (!derived_ || (key_length != KEY_BYTES && (pairwise || key_length))) return false;
+    const size_t gtk_bytes = group_cipher_ == Wpa2GroupCipher::Tkip ? TKIP_GTK_BYTES : KEY_BYTES;
+    if (!derived_) return KeyReject::State;
+    if (pairwise ? key_length != KEY_BYTES : key_length && key_length != gtk_bytes) return KeyReject::Format;
     if (pairwise)
     {
-        if (last_key_ == KeyMessage::Group || replay <= m1_replay_ ||
-            __builtin_memcmp(anonce_, packet + NONCE_OFFSET, sizeof(anonce_))) return false;
+        if (last_key_ == KeyMessage::Group) return KeyReject::State;
+        if (replay <= m1_replay_) return KeyReject::Replay;
+        if (__builtin_memcmp(anonce_, packet + NONCE_OFFSET, sizeof(anonce_))) return KeyReject::Nonce;
     }
-    else if (!installed) return false;
-    if (installed && (replay < key_replay_ || (replay == key_replay_ && message != last_key_))) return false;
-    if (!check_mic(packet, bytes, ptk_)) return false;
+    else if (!installed) return KeyReject::State;
+    if (installed && (replay < key_replay_ || (replay == key_replay_ && message != last_key_))) return KeyReject::Replay;
+    if (!check_mic(packet, bytes, ptk_)) return KeyReject::Mic;
 
     KeyData key = {};
     bool ok = unwrap_key_data(packet + KEY_HEADER_BYTES, bytes - KEY_HEADER_BYTES, ptk_ + KEY_BYTES,
-                             pairwise ? ap_rsn_ : nullptr, ap_rsn_bytes_, key);
+                             pairwise ? ap_rsn_ : nullptr, ap_rsn_bytes_, gtk_bytes, key);
     auto &group = group_[key.index];
-    const bool same_key = group.installed && mbedtls_ct_memcmp(group.data, key.gtk, KEY_BYTES) == 0;
+    // TKIP's temporal key (the first 16 bytes) determines the keystream. A
+    // changed Michael key must not allow reinstalling the same temporal key.
+    const bool same_tk = group.installed && mbedtls_ct_memcmp(group.data, key.gtk, KEY_BYTES) == 0;
+    const bool same_key = same_tk && mbedtls_ct_memcmp(group.data, key.gtk, gtk_bytes) == 0;
     // An authenticated M3 retransmission must not reinstall the PTK or GTK.
     // Group retransmissions with equal replay counters must carry the same GTK.
-    if (installed && ((pairwise || replay == key_replay_) && !same_key)) ok = false;
+    if ((same_tk && !same_key) || (installed && (pairwise || replay == key_replay_) && !same_key)) ok = false;
     for (unsigned i = 0; ok && i < 4; ++i)
         if (key.index != i && group_[i].installed && mbedtls_ct_memcmp(group_[i].data, key.gtk, KEY_BYTES) == 0)
             ok = false;
-    ok = ok && make_reply(packet, SECURE | (pairwise ? PAIRWISE : 0), nullptr, ptk_, reply);
+    KeyReject result = ok ? KeyReject::None : KeyReject::KeyData;
+    if (ok && !make_reply(packet, SECURE | (pairwise ? PAIRWISE : 0), nullptr, nullptr, ptk_, reply))
+    {
+        ok = false;
+        result = KeyReject::Crypto;
+    }
     if (ok)
     {
         if (!same_key)
         {
-            __builtin_memcpy(group.data, key.gtk, KEY_BYTES);
+            __builtin_memcpy(group.data, key.gtk, gtk_bytes);
             uint64_t initial_pn = packet_number(packet + RSC_OFFSET, 2);
             for (auto &pn : group.packet_number) pn = initial_pn;
             group.installed = true;
@@ -340,13 +400,15 @@ bool Wpa2::install_keys(const uint8_t *packet, size_t bytes, uint64_t replay, Ke
         reply.protect = protected_frame || !pairwise;
     }
     erase_secret(&key, sizeof(key));
-    return ok;
+    return result;
 }
 
 bool Wpa2::handle_key(const uint8_t *packet, size_t bytes, bool protected_frame, KeyResponse &reply)
 {
     reply = {};
-    if (!packet || bytes < KEY_HEADER_BYTES || !packet[0] || packet[0] > 3 || packet[1] != 3 || packet[4] != 2)
+    reply.rejection = KeyReject::Format;
+    if (!association_rsn() || !packet || bytes < KEY_HEADER_BYTES || !packet[0] || packet[0] > 3 ||
+        packet[1] != 3 || packet[4] != 2)
         return false;
     unsigned data_bytes = get_be16(packet + DATA_LENGTH_OFFSET);
     size_t length = KEY_HEADER_BYTES + data_bytes;
@@ -355,14 +417,21 @@ bool Wpa2::handle_key(const uint8_t *packet, size_t bytes, bool protected_frame,
     switch (get_be16(packet + KEY_INFO_OFFSET))
     {
     case DESCRIPTOR_VERSION | PAIRWISE | ACK:
-        return !protected_frame && message1(packet, replay, reply);
+        reply.stage = KeyStage::Message1;
+        if (!protected_frame) reply.rejection = message1(packet, replay, reply);
+        break;
     case DESCRIPTOR_VERSION | PAIRWISE | INSTALL | ACK | MIC | SECURE | ENCRYPTED:
-        return install_keys(packet, length, replay, KeyMessage::Pairwise, protected_frame, reply);
+        reply.stage = KeyStage::Message3;
+        reply.rejection = install_keys(packet, length, replay, KeyMessage::Pairwise, protected_frame, reply);
+        break;
     case DESCRIPTOR_VERSION | ACK | MIC | SECURE | ENCRYPTED:
-        return install_keys(packet, length, replay, KeyMessage::Group, protected_frame, reply);
+        reply.stage = KeyStage::Group1;
+        reply.rejection = install_keys(packet, length, replay, KeyMessage::Group, protected_frame, reply);
+        break;
     default:
         return false;
     }
+    return reply.rejection == KeyReject::None;
 }
 
 size_t Wpa2::transmit(const uint8_t *ethernet, size_t bytes, bool protect, uint8_t (&frame)[MAX_WIFI_DATA])
@@ -415,17 +484,32 @@ bool Wpa2::receive(const uint8_t *frame, size_t bytes, EthernetFrame &ethernet)
     const bool protected_frame = frame[1] & 0x40;
     if (protected_frame)
     {
-        if (payload_bytes < CCMP_HEADER_BYTES + SNAP_BYTES + CCMP_TAG_BYTES || llc[2] || (llc[3] & 0x3f) != 0x20)
+        const bool tkip = multicast && group_cipher_ == Wpa2GroupCipher::Tkip;
+        const size_t iv_bytes = tkip ? TKIP_IV_BYTES : CCMP_HEADER_BYTES;
+        const size_t trailer_bytes = tkip ? TKIP_TRAILER_BYTES : CCMP_TAG_BYTES;
+        if (payload_bytes < iv_bytes + SNAP_BYTES + trailer_bytes || (llc[3] & 0x3f) != 0x20)
             return false;
         unsigned index = llc[3] >> 6;
         if (!multicast && index) return false;
         auto &key = multicast ? group_[index] : pairwise_;
-        auto &last_pn = key.packet_number[qos ? frame[HEADER_80211] & 0x0f : 16];
-        uint64_t pn = packet_number(llc, 4);
-        payload_bytes -= CCMP_HEADER_BYTES + CCMP_TAG_BYTES;
-        const auto *data = llc + CCMP_HEADER_BYTES;
-        if (!key.installed || pn <= last_pn || payload_bytes > sizeof(plain) ||
-            !ccmp(false, key.data, frame, header, pn, data, payload_bytes, plain, data + payload_bytes)) return false;
+        // TKIP's non-QoS and QoS priority zero have the same Michael header.
+        auto &last_pn = key.packet_number[qos ? frame[HEADER_80211] & 0x0f : tkip ? 0 : 16];
+        uint64_t pn;
+        if (tkip)
+        {
+            if (!tkip_sequence(llc, pn)) return false;
+        }
+        else
+        {
+            if (llc[2]) return false;
+            pn = packet_number(llc, 4);
+        }
+        payload_bytes -= iv_bytes + trailer_bytes;
+        if (!key.installed || pn <= last_pn || payload_bytes > sizeof(plain)) return false;
+        const auto *data = llc + iv_bytes;
+        if (tkip ? !tkip_decrypt_group(key.data, frame, header, pn, payload_bytes, plain) :
+                   !ccmp(false, key.data, frame, header, pn, data, payload_bytes, plain, data + payload_bytes))
+            return false;
         last_pn = pn;
         llc = plain;
     }

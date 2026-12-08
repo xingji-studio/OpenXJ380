@@ -4,9 +4,11 @@
 `wifi.sys` is a loadable kernel module and registers supported adapters with
 the existing XNet network-device interface. On Intel Wireless-AC 8260 it
 downloads the pinned API 36 firmware, initializes the radio, performs a
-passive scan, and can join a WPA2-Personal network using CCMP. After the WPA2
-four-way handshake authorizes the station, XNet handles IPv4 DHCP, DNS, TCP,
-and UDP through its normal network backend.
+passive scan, and can join a WPA2-Personal network with CCMP unicast. The
+station can receive either CCMP or TKIP broadcast and multicast traffic,
+depending on what the access point advertises. After the WPA2 four-way
+handshake authorizes the station, XNet handles IPv4 DHCP, DNS, TCP, and UDP
+through its normal network backend.
 
 The current hardware transport and station implementation support Wireless-AC
 8260 PCI IDs `8086:24f3` and `8086:24f4` (subject to subsystem identification).
@@ -74,10 +76,12 @@ using an administrator-controlled ext4 workflow and set its permissions to
 `ssid` is the exact SSID, up to 32 bytes. `psk` is an 8–63 byte WPA2
 passphrase or exactly 64 hexadecimal digits representing the PMK. The file is
 limited to 128 bytes; use one `ssid=` line and one `psk=` line, with an
-optional final newline. This implementation currently supports WPA2-Personal
-with CCMP; open networks, WPA3, enterprise authentication, and other cipher
-suites are not supported. Treat the profile as a secret: the PSK is stored in
-plain text on the system volume, protected by the ext4 mode above.
+optional final newline. The station selects WPA2 PSK and CCMP for pairwise
+traffic on mixed WPA/WPA2 networks that offer those suites. Open networks,
+WPA1, TKIP for pairwise traffic, WPA3, enterprise authentication, and required
+Protected Management Frames are not supported. Treat the profile as a secret:
+the PSK is stored in plain text on the system volume, protected by the ext4
+mode above.
 
 With a configured profile, the driver scans and retries association after
 failures. The first successful scan is available as a snapshot at `/dev/wifi0`; it contains
@@ -101,7 +105,7 @@ active interface is Wi-Fi and that DNS resolution and the HTTPS request both
 complete without the wired interface.
 
 The host test suite exercises firmware transfer, PCIe operations, scanning,
-association, WPA2/CCMP, replay handling, and XNet packet I/O. QEMU network tests
+association, WPA2, CCMP and TKIP group receive, replay handling, and XNet packet I/O. QEMU network tests
 use a wired emulated adapter and local loopback peers; they do not emulate an
 8260 radio or prove an over-the-air connection. A physical 8260 test is still
 required to claim the internet acceptance test above.

@@ -32,7 +32,7 @@
       "upstream_sha256": "e6b74b1eab28dc44adabe60941e4c83c26ea9aac67248aca3c5506ec9d7f6125",
       "local_path": "../pcie.cpp",
       "selected_license": "BSD-3-Clause",
-      "scope": "APM, ownership and indirect register operations; no Linux kernel helpers are linked"
+      "scope": "APM, post-reset ownership, and indirect register operations; no Linux kernel helpers are linked"
     },
     {
       "upstream_path": "drivers/net/wireless/intel/iwlwifi/iwl-io.c",
@@ -71,7 +71,7 @@
       "iwm-registers.h",
       "../NOTICE.iwm"
     ],
-    "registers_sha256": "22187462b141cde9dfa5856c734b236835fa9ea9c3acf21c3912ac78b108d50f",
+    "registers_sha256": "2eb2b15a43c27c96a7c07024ea5d04ce9d122ab203d4c7041e2a5128588e4f16",
     "extraction": "tools/sync_wifi_registers.py selects constants and queue address helpers used by the Wi-Fi module",
     "scope": "gen1 queues, secured firmware transfer, INIT and runtime paging, NVM and PHY calibration, LAR, UMAC passive scanning, and firmware contexts for station association"
   }

@@ -17,6 +17,7 @@ enum class BootError
     Hardware,
     RxIdleTimeout,
     FirmwareTransferTimeout,
+    DmaFault,
     FirmwareFault,
     MalformedRx,
     FirmwareRejected,
@@ -66,6 +67,40 @@ struct CommandReply
     size_t bytes = 0;
 };
 
+enum class BootStage8260 { Power, Revision, Queues, ReleaseCpu, Transfer, Commit, WaitAlive, Ready };
+
+struct BootProgress8260
+{
+    ImageType image;
+    BootStage8260 stage;
+    uint32_t revision, aux_misc, mac_step, interface_config;
+    unsigned cpu, section;
+    uint32_t destination, bytes;
+};
+
+struct BootRegisters8260
+{
+    uint32_t csr_int, csr_mask, fh_int, gp_control, reset, firmware_load;
+    uint32_t service_config, service_status, rx_read, rx_write;
+    uint32_t service_address, service_source, service_control, fh_tx_error, fh_tx_status;
+    uint32_t cpu1, cpu2;
+    HardwareError peripheral_error;
+    unsigned rx_closed, rx_finished, rx_cursor;
+    uint64_t firmware_dma, rx_ring_dma, rx_status_dma;
+    uint32_t alive_bytes;
+    uint16_t alive_status;
+};
+
+struct CommandTrace8260
+{
+    uint32_t id;
+    uint16_t sequence, reply_id;
+    uint32_t reply_bytes;
+    bool replied;
+};
+
+using BootProgressHandler8260 = void (*)(void *, const BootProgress8260 &);
+
 // A callback runs in the driver worker and must finish using the borrowed
 // payload before returning. It may copy data into a bounded software queue.
 // It must not call boot, poll_rx, shutdown or send_command recursively.
@@ -89,16 +124,28 @@ public:
     BootError poll_rx();
     HardwareError shutdown();
     void set_rx_handler(RxHandler handler, void *context) { handler_ = handler; handler_context_ = context; }
+    void set_progress_handler(BootProgressHandler8260 handler, void *context)
+    {
+        progress_handler_ = handler;
+        progress_context_ = context;
+    }
     const AliveInfo &alive() const { return alive_; }
     HardwareError hardware_error() const { return hardware_error_; }
+    const BootProgress8260 &progress() const { return progress_; }
+    const CommandTrace8260 &last_command() const { return last_command_; }
+    // Read at failure, before shutdown clears the device's boot state.
+    BootRegisters8260 registers();
 
 private:
     bool allocate(DmaBuffer &buffer, size_t bytes, size_t alignment);
     bool allocate_queues();
     void release_buffers();
-    BootError configure_queues(uint32_t phy_config);
+    BootError configure_queues();
+    BootError configure_revision(uint32_t phy_config);
     BootError load_chunk(uint32_t address, const uint8_t *data, uint32_t bytes);
     BootError load_cpu(const FirmwareImage &image, unsigned cpu, unsigned &cursor);
+    BootError check_interrupts(uint32_t &causes);
+    void report_progress() const;
     BootError drain_rx(bool &alive_received);
     BootError receive(bool &alive_received);
     BootError wait_alive();
@@ -116,6 +163,10 @@ private:
     DmaBuffer rx_buffers_[256] = {};
     DmaBuffer tx_rings_[31] = {};
     AliveInfo alive_ = {};
+    BootProgress8260 progress_ = {};
+    CommandTrace8260 last_command_ = {};
+    uint32_t alive_bytes_ = 0;
+    uint16_t alive_status_ = 0;
     HardwareError hardware_error_ = HardwareError::None;
     unsigned rx_cursor_ = 0;
     unsigned command_queue_ = 0, command_cursor_ = 0;
@@ -130,7 +181,10 @@ private:
     bool published_ = false;
     RxHandler handler_ = nullptr;
     void *handler_context_ = nullptr;
+    BootProgressHandler8260 progress_handler_ = nullptr;
+    void *progress_context_ = nullptr;
 };
 
 const char *boot_error_string(BootError error);
+const char *boot_stage_string(BootStage8260 stage);
 }

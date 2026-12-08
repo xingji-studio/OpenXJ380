@@ -35,6 +35,16 @@ struct Transfer
 
 enum class CommandMode { Echo, Unrelated, Rejected, Silent };
 enum class FrameMode { Success, RetryLimit, BadSequence, Silent };
+enum class BootFault
+{
+    None,
+    DmaDuringTransfer,
+    FirmwareDuringTransfer,
+    FirmwareAfterCommit,
+    UnreadableAfterCommit,
+    DmaBeforeTransfer,
+    CsrDmaDuringTransfer,
+};
 
 struct Adapter
 {
@@ -45,7 +55,8 @@ struct Adapter
     uint64_t next_physical = 0x100000, clock = 0;
     int fail_allocation = -1;
     unsigned allocation_count = 0, resets = 0, callbacks = 0, rx_slot = 0, command_writes = 0;
-    bool master_stops = true, rx_idle = true, transfer_completes = true, fault = false;
+    bool master_stops = true, rx_idle = true, transfer_completes = true;
+    BootFault boot_fault = BootFault::None;
     bool emit_alive = true, malformed = false, reject = false, invalid_dma = false;
     bool emulate_commands = false, byte_count_dwords = false;
     CommandMode command_mode = CommandMode::Echo;
@@ -54,6 +65,7 @@ struct Adapter
     uint8_t expected_station = 3;
     bool station_queue = false;
     uint64_t published_frame = 0;
+    uint64_t published_firmware = 0;
     std::vector<uint8_t> expected_frame;
     std::vector<uint8_t> expected_command;
     void (*firmware_command)(Adapter &, uint16_t id, uint16_t sequence, const uint8_t *data, size_t bytes) = nullptr;
@@ -219,7 +231,7 @@ static bool allocate(void *context, size_t bytes, size_t alignment, uint64_t max
 static void release(void *context, DmaBuffer *buffer)
 {
     auto &a = *static_cast<Adapter *>(context);
-    if (buffer->physical == a.published_frame) assert(a.dma_stopped);
+    if (buffer->physical == a.published_frame || buffer->physical == a.published_firmware) assert(a.dma_stopped);
     for (uint64_t address : a.published_paging)
         if (address == buffer->physical) assert(a.dma_stopped);
     assert(a.allocations.erase(buffer->physical) == 1);
@@ -259,29 +271,54 @@ static void write(void *context, uint32_t address, uint32_t value)
         ++a.resets;
         a.registers[CSR_RESET / 4] = 0;
         a.registers[CSR_GP_CNTRL / 4] = CSR_GP_CNTRL_REG_FLAG_HW_RF_KILL_SW;
+        a.registers[IWM_FH_UCODE_LOAD_STATUS / 4] = 0;
     }
     if (address == HBUS_TARG_PRPH_WDAT)
     {
         assert(a.registers[CSR_GP_CNTRL / 4] & CSR_GP_CNTRL_REG_FLAG_MAC_ACCESS_REQ);
-        a.peripheral[a.registers[HBUS_TARG_PRPH_WADDR / 4] & 0xffffff] = value;
+        const auto reg = a.registers[HBUS_TARG_PRPH_WADDR / 4] & 0xffffff;
+        a.peripheral[reg] = value;
+        if (reg == IWM_RELEASE_CPU_RESET && a.boot_fault == BootFault::DmaBeforeTransfer)
+            a.registers[IWM_CSR_INT / 4] |= IWM_CSR_INT_BIT_HW_ERR;
     }
     if (address == IWM_FH_TCSR_CHNL_TX_CONFIG_REG(IWM_FH_SRVC_CHNL) &&
         (value & IWM_FH_TCSR_TX_CONFIG_REG_VAL_CIRQ_HOST_ENDTFD))
     {
+        assert(a.registers[IWM_CSR_INT_MASK / 4] & IWM_CSR_INT_BIT_FH_TX);
         uint32_t control = a.registers[IWM_FH_TFDIB_CTRL1_REG(IWM_FH_SRVC_CHNL) / 4];
         uint32_t bytes = control & 0xfffff;
         uint64_t physical = a.registers[IWM_FH_TFDIB_CTRL0_REG(IWM_FH_SRVC_CHNL) / 4];
         physical |= uint64_t(control >> IWM_FH_MEM_TFDIB_REG1_ADDR_BITSHIFT) << 32;
         const DmaBuffer &buffer = a.memory(physical);
+        a.published_firmware = physical;
+        a.dma_stopped = false;
         assert(bytes > 0 && bytes <= buffer.bytes);
         const auto *data = static_cast<const uint8_t *>(buffer.data);
         bool extended = a.peripheral[IWM_LMPM_CHICK & 0xfffff] & IWM_LMPM_CHICK_EXTENDED_ADDR_SPACE;
         a.transfers.push_back({a.registers[IWM_FH_SRVC_CHNL_SRAM_ADDR_REG(IWM_FH_SRVC_CHNL) / 4],
                                std::vector<uint8_t>(data, data + bytes), extended});
-        if (a.fault) a.registers[IWM_CSR_INT / 4] |= IWM_CSR_INT_BIT_SW_ERR;
+        if (a.boot_fault == BootFault::DmaDuringTransfer)
+            a.registers[IWM_CSR_FH_INT_STATUS / 4] |= IWM_CSR_FH_INT_BIT_ERR;
+        else if (a.boot_fault == BootFault::CsrDmaDuringTransfer)
+        {
+            // Real 8260 R1 trace: CSR hardware error, FH interrupt still zero.
+            a.registers[IWM_CSR_INT / 4] |= IWM_CSR_INT_BIT_HW_ERR;
+            a.registers[IWM_FH_TSSR_TX_ERROR_REG / 4] = 0x40000000;
+        }
+        else if (a.boot_fault == BootFault::FirmwareDuringTransfer)
+            a.registers[IWM_CSR_INT / 4] |= IWM_CSR_INT_BIT_SW_ERR;
         else if (a.transfer_completes) a.registers[IWM_CSR_INT / 4] |= IWM_CSR_INT_BIT_FH_TX;
     }
-    if (address == IWM_FH_UCODE_LOAD_STATUS && value == 0xffffffffU && a.emit_alive) a.alive();
+    if (address == IWM_FH_UCODE_LOAD_STATUS && value == 0xffffffffU)
+    {
+        assert((a.registers[IWM_CSR_INT_MASK / 4] & (IWM_CSR_INT_BIT_ALIVE | IWM_CSR_INT_BIT_FH_RX)) ==
+               (IWM_CSR_INT_BIT_ALIVE | IWM_CSR_INT_BIT_FH_RX));
+        if (a.boot_fault == BootFault::FirmwareAfterCommit)
+            a.registers[IWM_CSR_INT / 4] |= IWM_CSR_INT_BIT_SW_ERR;
+        else if (a.boot_fault == BootFault::UnreadableAfterCommit)
+            a.registers[IWM_CSR_INT / 4] = 0xa5a5a5a0U;
+        else if (a.emit_alive) a.alive();
+    }
     if (address == IWM_HBUS_TARG_WRPTR && a.emulate_commands)
     {
         if ((value >> 8) == 5)
@@ -329,6 +366,30 @@ static FirmwareView image(const std::vector<uint8_t> &first, const std::vector<u
     view.images[1].sections[2] = {0x80458000, uint32_t(second.size()), second.data()};
     view.images[1].sections[3] = {PAGING_SEPARATOR, 0, nullptr};
     return view;
+}
+
+static void check_silicon(const FirmwareView &view, const Model &model)
+{
+    for (uint32_t aux : {0x01000000U, 0x03000000U})
+    {
+        Adapter a;
+        a.registers[IWM_CSR_HW_REV / 4] = 0x231U;
+        a.registers[IWM_CSR_HW_IF_CONFIG_REG / 4] = IWM_CSR_HW_IF_CONFIG_REG_MSK_MAC_DASH;
+        a.peripheral[IWM_AUX_MISC_REG & 0xfffffU] = aux;
+        a.peripheral[IWM_WFPM_CTRL_REG & 0xfffffU] = 0x10;
+        PcieTransport transport(model, {&a, read, write, delay, now});
+        Boot8260 boot(transport, {&a, allocate, release});
+        assert(boot.boot(view, ImageType::Init) == BootError::None);
+        const unsigned expected = aux == 0x03000000U ? 2 : 1;
+        const uint32_t interface = a.registers[IWM_CSR_HW_IF_CONFIG_REG / 4];
+        assert(((interface & IWM_CSR_HW_IF_CONFIG_REG_MSK_MAC_STEP) >> IWM_CSR_HW_IF_CONFIG_REG_POS_MAC_STEP) ==
+               expected);
+        assert(!(interface & IWM_CSR_HW_IF_CONFIG_REG_MSK_MAC_DASH));
+        assert(a.peripheral[IWM_WFPM_CTRL_REG & 0xfffffU] == 0x80000010U);
+        assert(boot.progress().revision == 0x231U && boot.progress().aux_misc == aux);
+        assert(boot.progress().mac_step == expected && boot.progress().stage == BootStage8260::Ready);
+        assert(boot.shutdown() == HardwareError::None);
+    }
 }
 
 static void check_commands(FirmwareView view, const Model &model, bool dqa)
@@ -582,7 +643,8 @@ static void station_frame(Adapter &a, const uint8_t *frame, size_t bytes);
 
 static void scan_frames(Adapter &a, uint32_t uid, uint8_t status)
 {
-    uint8_t phy[68] = {};
+    uint8_t phy[72] = {};
+    phy[1] = 24; // Configurable PHY data can extend beyond the fixed 68-byte header.
     phy[22] = 1;
     phy[28] = 47;
     phy[29] = 53;
@@ -605,9 +667,14 @@ static void scan_frames(Adapter &a, uint32_t uid, uint8_t status)
     a.notify(a.rx_slot, 0xc1, frame, sizeof(frame)); // CRC error.
     frame[sizeof(beacon) + 4] = 3;
     a.notify(a.rx_slot, 0xc1, frame, sizeof(frame) - 1); // Truncated status.
-    frame[4 + 37] = 33;
-    a.notify(a.rx_slot, 0xc1, frame, sizeof(frame)); // Invalid SSID length.
-    frame[4 + 37] = 4;
+    uint8_t invalid_ssid[sizeof(beacon) + 41] = {};
+    constexpr uint16_t invalid_ssid_mpdu_bytes = sizeof(beacon) + 33;
+    invalid_ssid[0] = uint8_t(invalid_ssid_mpdu_bytes);
+    invalid_ssid[1] = uint8_t(invalid_ssid_mpdu_bytes >> 8);
+    std::memcpy(invalid_ssid + 4, beacon, sizeof(beacon));
+    invalid_ssid[4 + 37] = 33;
+    invalid_ssid[4 + invalid_ssid_mpdu_bytes] = 3;
+    a.notify(a.rx_slot, 0xc1, invalid_ssid, sizeof(invalid_ssid)); // Overlong SSID with an in-bounds IE.
     phy[22] = 40;
     a.notify(a.rx_slot, 0xc0, phy, sizeof(phy));
     a.notify(a.rx_slot, 0xc1, frame, sizeof(frame)); // PHY channel excluded by the plan.
@@ -655,58 +722,75 @@ static void mvm_command(Adapter &a, uint16_t id, uint16_t sequence, const uint8_
     if (id == 0x88)
     {
         assert(fw.images == 1 && bytes == 8 && data[0] == 0 && data[1] == 0);
-        uint16_t section = word(data + 2), offset = word(data + 4), length = word(data + 6);
-        uint16_t response[4 + 51] = {offset, length, section, 0};
-        assert(length <= 102);
+        uint16_t section = word(data + 2), offset = word(data + 4), request_length = word(data + 6);
+        uint16_t response[4 + 1024] = {};
+        response[0] = offset;
+        response[2] = section;
+        uint16_t response_length = 0;
+        assert(request_length == 2048);
         switch (section)
         {
         case 1:
-            assert(offset == 0 && length == 4);
+            assert(offset == 0);
+            response_length = 4;
             response[4] = fw.test == MvmCase::MacFallback ? 0xe38 : 0xe39;
-            if (fw.test == MvmCase::BadNvm) ++response[2];
+            if (fw.test == MvmCase::BadNvm) ++response[0];
             break;
         case 12:
-            assert(offset == 0 && length == 8);
+            assert(offset == 0);
+            response_length = 8;
             response[6] = 3; // Both bands.
             break;
         case 3:
             if (!offset)
             {
-                assert(length == 102);
+                response_length = request_length; // The regulatory section continues past the caller's prefix.
                 response[4] = 9;   // Channel 1 can be scanned actively.
                 response[9] = 1;   // Channel 6 is passive only.
                 response[18] = 17; // Channel 36 requires radar detection.
             }
             else
             {
-                assert(length == 2);
-                assert(offset == (fw.test == MvmCase::MacFallback ? 0x4c7 : 0x507) * 2);
-                response[4] = 1;
+                assert(offset == 2048);
+                unsigned lar_offset = (fw.test == MvmCase::MacFallback ? 0x4c7 : 0x507) * 2;
+                response_length = lar_offset + sizeof(uint16_t) - offset;
+                reinterpret_cast<uint8_t *>(response + 4)[lar_offset - offset] = 1;
             }
             break;
         case 11:
         {
-            assert(offset == 0 && length == 8);
+            assert(offset == 0);
+            response_length = 8;
             auto *mac = reinterpret_cast<uint8_t *>(response + 5);
             const uint8_t override[] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
             std::memcpy(mac, override, sizeof(override));
             if (fw.test == MvmCase::MacFallback)
             {
-                response[1] = 0;
-                response[3] = 1;
-                length = 0;
+                response_length = 0;
             }
             break;
         }
         case 10:
-            assert(fw.test == MvmCase::MacFallback && offset == 0 && length == 4);
+            assert(fw.test == MvmCase::MacFallback && offset == 0);
+            response_length = 4;
             a.peripheral[IWM_WFMP_MAC_ADDR_0 & 0xfffff] = 0x02998877;
             a.peripheral[IWM_WFMP_MAC_ADDR_1 & 0xfffff] = 0x6655;
             break;
         default:
             assert(false);
         }
-        a.notify(a.rx_slot, id, response, length + 8, sequence);
+        response[1] = response_length;
+        size_t reply_bytes = response_length + 8;
+        if (section == 11 && fw.test == MvmCase::MacFallback)
+        {
+            // Match the 8260 hardware response: a header-only error with a
+            // nonzero status other than READ_NVM_CHUNK_NOT_VALID_ADDRESS.
+            response[1] = request_length;
+            response[2] = 0x5a0b;
+            response[3] = 0x0100;
+            reply_bytes = 8;
+        }
+        a.notify(a.rx_slot, id, response, reply_bytes, sequence);
         return;
     }
     if (id == 0x6a)
@@ -895,6 +979,11 @@ static void check_mvm(const FirmwareView &view, const Model &model, MvmCase test
         else
         {
             assert(scan_error == BootError::None && results.count == 1);
+            const auto progress = scan.progress();
+            assert(progress.phy_notifications == 2 && progress.valid_phy == 1 && progress.short_phy == 0 &&
+                   progress.unmatched_phy == 1);
+            assert(progress.frames == 6 && progress.invalid_mpdus == 2 && progress.no_phy_channel == 1 &&
+                   progress.decoded_beacons == 2 && progress.candidates == 1 && progress.rejected_ssid == 1);
             const auto &point = results.points[0];
             assert(point.ssid_bytes == 4 && std::memcmp(point.ssid, "test", 4) == 0);
             assert(point.bssid[5] == 0x34 && point.channel == 1 && point.rssi_dbm == -47);
@@ -923,6 +1012,7 @@ int main(int argc, char **argv)
     for (size_t i = 0; i < second.size(); ++i) second[i] = uint8_t(i * 7 + 31);
     FirmwareView view = image(first, second);
     const Model &model = *find_model(0x8086, 0x24f3);
+    check_silicon(view, model);
     check_commands(view, model, false);
     check_tx(view, model, FrameMode::Silent);
     check_tx(view, model, FrameMode::BadSequence);
@@ -965,21 +1055,71 @@ int main(int argc, char **argv)
         assert(boot.shutdown() == HardwareError::None && a.allocations.empty());
         assert(boot.poll_rx() == BootError::InvalidState);
     }
-    for (unsigned mode = 0; mode < 6; ++mode)
+    const BootError expected[] = {BootError::RxIdleTimeout, BootError::FirmwareTransferTimeout,
+                                  BootError::AliveTimeout, BootError::FirmwareFault, BootError::MalformedRx,
+                                  BootError::FirmwareRejected, BootError::DmaFault, BootError::FirmwareFault,
+                                  BootError::Hardware, BootError::DmaFault, BootError::DmaFault};
+    for (unsigned mode = 0; mode < sizeof(expected) / sizeof(expected[0]); ++mode)
     {
         Adapter a;
         a.rx_idle = mode != 0;
         a.transfer_completes = mode != 1;
         a.emit_alive = mode != 2;
-        a.fault = mode == 3;
+        if (mode == 3) a.boot_fault = BootFault::FirmwareDuringTransfer;
+        if (mode == 6) a.boot_fault = BootFault::DmaDuringTransfer;
+        if (mode == 7) a.boot_fault = BootFault::FirmwareAfterCommit;
+        if (mode == 8) a.boot_fault = BootFault::UnreadableAfterCommit;
+        if (mode == 9) a.boot_fault = BootFault::DmaBeforeTransfer;
+        if (mode == 10) a.boot_fault = BootFault::CsrDmaDuringTransfer;
         a.malformed = mode == 4;
         a.reject = mode == 5;
+        a.peripheral[IWM_SB_CPU_1_STATUS & 0xfffffU] = 0x12ab;
+        a.peripheral[IWM_SB_CPU_2_STATUS & 0xfffffU] = 0x34cd;
         PcieTransport transport(model, {&a, read, write, delay, now});
         Boot8260 boot(transport, {&a, allocate, release});
-        const BootError expected[] = {BootError::RxIdleTimeout, BootError::FirmwareTransferTimeout,
-                                      BootError::AliveTimeout, BootError::FirmwareFault,
-                                      BootError::MalformedRx, BootError::FirmwareRejected};
         assert(boot.boot(view, ImageType::Init) == expected[mode]);
+        const auto &progress = boot.progress();
+        const auto regs = boot.registers();
+        if (mode == 0) assert(progress.stage == BootStage8260::Queues);
+        else if (mode == 9)
+            assert(progress.stage == BootStage8260::ReleaseCpu && a.transfers.empty() && regs.firmware_load == 0);
+        else if (mode == 1 || mode == 3 || mode == 6 || mode == 10)
+        {
+            assert(progress.stage == BootStage8260::Transfer && progress.cpu == 1 && progress.section == 0);
+            assert(progress.destination == 0 && progress.bytes == IWM_FH_MEM_TB_MAX_LENGTH);
+            assert(a.transfers.size() == 1 && regs.firmware_load == 0);
+        }
+        else
+        {
+            assert(progress.stage == BootStage8260::WaitAlive);
+            if (mode != 8) assert(regs.firmware_load == 0xffffffffU);
+            assert(a.transfers.size() == 4);
+        }
+        if (mode == 6) assert(regs.fh_int == IWM_CSR_FH_INT_BIT_ERR);
+        if (mode == 9 || mode == 10) assert(regs.csr_int == IWM_CSR_INT_BIT_HW_ERR && regs.fh_int == 0);
+        if (mode == 10)
+            assert(regs.fh_tx_error == 0x40000000 && regs.service_source == regs.firmware_dma &&
+                   regs.service_control == IWM_FH_MEM_TB_MAX_LENGTH);
+        if (mode == 3 || mode == 7) assert(regs.csr_int == IWM_CSR_INT_BIT_SW_ERR);
+        if (mode == 8)
+        {
+            assert(boot.hardware_error() == HardwareError::DeviceGone && regs.csr_int == 0xa5a5a5a0U);
+            assert(regs.peripheral_error == HardwareError::DeviceGone);
+            a.registers[CSR_RESET / 4] = 0xa5a5a5a0U;
+            const auto owned = a.allocations.size();
+            assert(boot.shutdown() == HardwareError::DeviceGone && a.allocations.size() == owned);
+            a.registers[CSR_RESET / 4] = 0;
+        }
+        else
+            assert(regs.peripheral_error == HardwareError::None && regs.cpu1 == 0x12ab && regs.cpu2 == 0x34cd);
+        if (mode == 5) assert(regs.alive_status == 0xdead && regs.rx_closed == 1 && regs.rx_cursor == 0);
+        if (mode != 0)
+        {
+            a.master_stops = false;
+            auto owned = a.allocations.size();
+            assert(owned && boot.shutdown() == HardwareError::MasterStopTimeout && a.allocations.size() == owned);
+            a.master_stops = true;
+        }
         assert(boot.shutdown() == HardwareError::None && a.allocations.empty());
     }
     Adapter invalid;

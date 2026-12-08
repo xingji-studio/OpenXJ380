@@ -160,13 +160,24 @@ BootError Scan8260::configure(const Nvm8260 &nvm)
 
 void Scan8260::receive_phy(const RxNotification &packet)
 {
+    ++phy_notifications_;
     channel_ = 0;
     rssi_dbm_ = -256;
-    if (packet.bytes != PHY_BYTES || packet.data[1] > 20) return;
+    if (packet.bytes < PHY_BYTES)
+    {
+        ++short_phy_;
+        return;
+    }
     uint16_t channel = read16(packet.data + 22);
     device_timestamp_ = read32(packet.data + 4);
     for (unsigned i = 0; i < channel_count_; ++i)
         if (channels_[i] == channel) channel_ = uint8_t(channel);
+    if (!channel_)
+    {
+        ++unmatched_phy_;
+        return;
+    }
+    ++valid_phy_;
     uint32_t energy = read32(packet.data + 24 + sizeof(uint32_t) * IWM_RX_INFO_ENERGY_ANT_ABC_IDX);
     for (unsigned i = 0; i < 3; ++i)
     {
@@ -190,13 +201,15 @@ bool decode_mpdu8260(const RxNotification &packet, RxMpdu8260 &mpdu)
     return true;
 }
 
-bool decode_beacon8260(const RxMpdu8260 &mpdu, uint8_t channel, uint32_t device_timestamp, AccessPoint8260 &point)
+BeaconReject8260 decode_beacon_diagnostic8260(const RxMpdu8260 &mpdu, uint8_t channel,
+                                              uint32_t device_timestamp, AccessPoint8260 &point)
 {
     constexpr unsigned fixed_bytes = MANAGEMENT_HEADER_BYTES + BEACON_FIXED_BYTES;
-    if (!channel || mpdu.bytes < fixed_bytes) return false;
+    if (!channel) return BeaconReject8260::NoChannel;
+    if (mpdu.bytes < fixed_bytes) return BeaconReject8260::ShortFrame;
     const auto *frame = mpdu.frame;
     if ((frame[0] != 0x80 && frame[0] != 0x50) || (frame[1] & 0xc7) || (read16(frame + 22) & 0x000f))
-        return false;
+        return BeaconReject8260::FrameControl;
 
     point = {};
     point.channel = channel;
@@ -204,28 +217,28 @@ bool decode_beacon8260(const RxMpdu8260 &mpdu, uint8_t channel, uint32_t device_
     point.tsf = uint64_t(read32(frame + 24)) | (uint64_t(read32(frame + 28)) << 32);
     point.beacon_interval = read16(frame + 32);
     point.capabilities = read16(frame + 34);
-    if (!(point.capabilities & 1) || !point.beacon_interval || (frame[16] & 1) ||
-        __builtin_memcmp(frame + 10, frame + 16, sizeof(point.bssid)) != 0)
-        return false;
+    if (!(point.capabilities & 1) || !point.beacon_interval) return BeaconReject8260::InvalidCapabilities;
+    if ((frame[16] & 1) || __builtin_memcmp(frame + 10, frame + 16, sizeof(point.bssid)) != 0)
+        return BeaconReject8260::InvalidBssid;
     constexpr uint8_t zero[6] = {};
-    if (__builtin_memcmp(frame + 16, zero, sizeof(zero)) == 0) return false;
+    if (__builtin_memcmp(frame + 16, zero, sizeof(zero)) == 0) return BeaconReject8260::InvalidBssid;
     __builtin_memcpy(point.bssid, frame + 16, sizeof(point.bssid));
     bool ssid_seen = false;
     for (size_t offset = fixed_bytes; offset < mpdu.bytes;)
     {
-        if (mpdu.bytes - offset < 2) return false;
+        if (mpdu.bytes - offset < 2) return BeaconReject8260::MalformedIe;
         unsigned id = frame[offset++], length = frame[offset++];
-        if (length > mpdu.bytes - offset) return false;
+        if (length > mpdu.bytes - offset) return BeaconReject8260::MalformedIe;
         if (id == 0)
         {
-            if (ssid_seen || length > sizeof(point.ssid)) return false;
+            if (ssid_seen || length > sizeof(point.ssid)) return BeaconReject8260::InvalidSsid;
             ssid_seen = true;
             point.ssid_bytes = uint8_t(length);
             __builtin_memcpy(point.ssid, frame + offset, length);
         }
         else if (id == 1 || id == 50)
         {
-            if (!length || (id == 1 && length > 8)) return false;
+            if (!length || (id == 1 && length > 8)) return BeaconReject8260::InvalidRates;
             for (unsigned i = 0; i < length; ++i)
             {
                 unsigned j = 0;
@@ -241,30 +254,67 @@ bool decode_beacon8260(const RxMpdu8260 &mpdu, uint8_t channel, uint32_t device_
         }
         else if (id == 3)
         {
-            if (length != 1 || frame[offset] != point.channel) return false;
+            if (length != 1 || frame[offset] != point.channel) return BeaconReject8260::ChannelMismatch;
         }
         else if (id == 5 && frame[0] == 0x80)
         {
-            if (length < 4 || !frame[offset + 1] || frame[offset] >= frame[offset + 1]) return false;
+            if (length < 4 || !frame[offset + 1] || frame[offset] >= frame[offset + 1])
+                return BeaconReject8260::InvalidTim;
             point.dtim_count = frame[offset];
             point.dtim_period = frame[offset + 1];
         }
         else if (id == 48 && length >= 2)
         {
-            if (point.rsn_bytes || read16(frame + offset) != 1) return false;
+            if (point.rsn_bytes || read16(frame + offset) != 1) return BeaconReject8260::InvalidRsn;
             point.rsn_bytes = uint8_t(length);
             __builtin_memcpy(point.rsn, frame + offset, length);
         }
         offset += length;
     }
-    return ssid_seen;
+    return ssid_seen ? BeaconReject8260::None : BeaconReject8260::MissingSsid;
+}
+
+bool decode_beacon8260(const RxMpdu8260 &mpdu, uint8_t channel, uint32_t device_timestamp, AccessPoint8260 &point)
+{
+    return decode_beacon_diagnostic8260(mpdu, channel, device_timestamp, point) == BeaconReject8260::None;
 }
 
 void Scan8260::receive_frame(const RxNotification &packet)
 {
+    ++frames_;
     RxMpdu8260 mpdu;
     AccessPoint8260 point;
-    if (!decode_mpdu8260(packet, mpdu) || !decode_beacon8260(mpdu, channel_, device_timestamp_, point)) return;
+    if (!decode_mpdu8260(packet, mpdu))
+    {
+        ++invalid_mpdus_;
+        return;
+    }
+    if (!channel_)
+    {
+        ++no_phy_channel_;
+        return;
+    }
+    if (mpdu.frame[0] != 0x80 && mpdu.frame[0] != 0x50)
+    {
+        ++non_beacons_;
+        return;
+    }
+    switch (decode_beacon_diagnostic8260(mpdu, channel_, device_timestamp_, point))
+    {
+    case BeaconReject8260::None: ++decoded_beacons_; break;
+    case BeaconReject8260::ShortFrame: ++rejected_short_frame_; return;
+    case BeaconReject8260::FrameControl: ++rejected_frame_control_; return;
+    case BeaconReject8260::InvalidBssid: ++rejected_bssid_; return;
+    case BeaconReject8260::InvalidCapabilities: ++rejected_capabilities_; return;
+    case BeaconReject8260::MalformedIe: ++rejected_ie_; return;
+    case BeaconReject8260::InvalidSsid: ++rejected_ssid_; return;
+    case BeaconReject8260::InvalidRates: ++rejected_rates_; return;
+    case BeaconReject8260::ChannelMismatch: ++rejected_channel_; return;
+    case BeaconReject8260::InvalidTim: ++rejected_tim_; return;
+    case BeaconReject8260::InvalidRsn: ++rejected_rsn_; return;
+    case BeaconReject8260::MissingSsid: ++missing_ssid_; return;
+    case BeaconReject8260::NoChannel: ++no_phy_channel_; return;
+    }
     point.rssi_dbm = rssi_dbm_;
 
     auto &result = *results_;
@@ -301,6 +351,14 @@ void Scan8260::receive_frame(const RxNotification &packet)
         }
     }
     result.points[slot] = point;
+}
+
+ScanProgress8260 Scan8260::progress() const
+{
+    return {channel_count_, phy_notifications_, valid_phy_, short_phy_, unmatched_phy_, frames_, invalid_mpdus_,
+            no_phy_channel_, non_beacons_, decoded_beacons_, rejected_short_frame_, rejected_frame_control_,
+            rejected_bssid_, rejected_capabilities_, rejected_ie_, rejected_ssid_, rejected_rates_, rejected_channel_,
+            rejected_tim_, rejected_rsn_, missing_ssid_, candidates_, completion_, complete_};
 }
 
 void Scan8260::receive(void *context, const RxNotification &packet)
@@ -341,6 +399,14 @@ BootError Scan8260::wait_for_scan()
 BootError Scan8260::run(const FirmwareView &fw, const Nvm8260 &nvm, ScanResults8260 &results)
 {
     results.count = 0;
+    channel_count_ = 0;
+    phy_notifications_ = valid_phy_ = short_phy_ = unmatched_phy_ = 0;
+    frames_ = invalid_mpdus_ = no_phy_channel_ = non_beacons_ = decoded_beacons_ = 0;
+    rejected_short_frame_ = rejected_frame_control_ = rejected_bssid_ = rejected_capabilities_ = rejected_ie_ = 0;
+    rejected_ssid_ = rejected_rates_ = rejected_channel_ = rejected_tim_ = rejected_rsn_ = missing_ssid_ = 0;
+    candidates_ = 0;
+    complete_ = false;
+    completion_ = 0;
     step_ = "scan API";
     if (fw.scan_channels != CHANNEL_SLOTS || !flag(fw.capabilities, IWM_UCODE_TLV_CAPA_DQA_SUPPORT) ||
         !flag(fw.capabilities, IWM_UCODE_TLV_CAPA_UMAC_SCAN) || !flag(fw.api, IWM_UCODE_TLV_API_ADAPTIVE_DWELL) ||
@@ -348,7 +414,6 @@ BootError Scan8260::run(const FirmwareView &fw, const Nvm8260 &nvm, ScanResults8
         return BootError::UnsupportedScanApi;
 
     step_ = "scan channel selection";
-    channel_count_ = 0;
     for (const auto &channel : nvm.channels)
         if ((channel.factory_flags & channel.regulatory_flags) & IWM_NVM_CHANNEL_VALID)
             channels_[channel_count_++] = channel.number;
@@ -394,14 +459,14 @@ BootError Scan8260::run(const FirmwareView &fw, const Nvm8260 &nvm, ScanResults8
 
     step_ = "passive scan";
     results_ = &results;
-    channel_ = completion_ = 0;
-    complete_ = false;
+    channel_ = 0;
     boot_.set_rx_handler(receive, this);
     error = boot_.send_command(IWM_WIDE_ID(IWM_LONG_GROUP, IWM_SCAN_REQ_UMAC), &command, sizeof(command));
     if (error == BootError::None) error = wait_for_scan();
     boot_.set_rx_handler(nullptr, nullptr);
     results_ = nullptr;
     uid_ += 1U << IWM_UMAC_SCAN_UID_SEQ_OFFSET;
+    candidates_ = results.count;
     if (error != BootError::None) results.count = 0;
     return error;
 }

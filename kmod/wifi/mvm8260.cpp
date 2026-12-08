@@ -20,6 +20,7 @@ namespace
 constexpr uint32_t CALIBRATION_TIMEOUT_US = 2000000;
 constexpr uint16_t NVM_INVALID_ADDRESS = 1;
 constexpr unsigned NVM_HEADER_BYTES = 8;
+constexpr uint16_t NVM_READ_CHUNK_BYTES = 2 * 1024;
 constexpr uint8_t CHANNEL_NUMBERS[] = {
     1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,
     36, 40, 44, 48, 52, 56, 60, 64, 68, 72, 76, 80, 84, 88, 92, 96, 100, 104, 108, 112, 116, 120,
@@ -66,29 +67,47 @@ BootError Mvm8260::load(const FirmwareView &firmware, ImageType image)
     return boot_.configure_paging(firmware, image);
 }
 
-BootError Mvm8260::read_nvm_chunk(uint16_t section, uint16_t offset, uint8_t *data, uint16_t bytes, uint16_t &used)
+BootError Mvm8260::read_nvm_chunk(uint16_t section, uint16_t offset, uint8_t *data, uint16_t capacity,
+                                  uint16_t &used)
 {
-    // NVM_ACCESS is read-only here. x86-64 uses the firmware's little endian
-    // word order. The fixed response header precedes bytes from the section.
+    // Firmware NVM_ACCESS fills a maximum-sized read without overrunning the
+    // section. Keep only the prefix this caller consumes. x86-64 uses the
+    // firmware's little endian word order, with a fixed response header.
     struct
     {
         uint8_t opcode, target;
         uint16_t section, offset, length;
-    } request = {0, IWM_NVM_ACCESS_TARGET_CACHE, section, offset, bytes};
+    } request = {0, IWM_NVM_ACCESS_TARGET_CACHE, section, offset, NVM_READ_CHUNK_BYTES};
     static_assert(sizeof(request) == NVM_HEADER_BYTES);
-    uint8_t response[NVM_HEADER_BYTES + CHANNEL_COUNT * sizeof(uint16_t)];
-    if (bytes > sizeof(response) - NVM_HEADER_BYTES) return BootError::InvalidArgument;
+    uint8_t response[NVM_HEADER_BYTES + NVM_READ_CHUNK_BYTES];
+    if (capacity > NVM_READ_CHUNK_BYTES) return BootError::InvalidArgument;
+    nvm_access_trace_ = {};
+    nvm_access_trace_.attempted = true;
+    nvm_access_trace_.section = section;
+    nvm_access_trace_.offset = offset;
+    nvm_access_trace_.requested = NVM_READ_CHUNK_BYTES;
     used = 0;
     CommandReply reply = {response, sizeof(response)};
     auto error = boot_.send_command(IWM_NVM_ACCESS_CMD, &request, sizeof(request), &reply);
+    nvm_access_trace_.reply_bytes = uint32_t(reply.bytes);
     if (error != BootError::None) return error;
-    if (reply.bytes < NVM_HEADER_BYTES || read16(response) != offset || read16(response + 4) != section)
+    if (reply.bytes >= NVM_HEADER_BYTES)
+    {
+        nvm_access_trace_.has_header = true;
+        nvm_access_trace_.response_offset = read16(response);
+        nvm_access_trace_.response_length = read16(response + 2);
+        nvm_access_trace_.response_section = read16(response + 4);
+        nvm_access_trace_.response_status = read16(response + 6);
+    }
+    if (reply.bytes < NVM_HEADER_BYTES || nvm_access_trace_.response_offset != offset)
         return BootError::InvalidNvm;
-    uint16_t length = read16(response + 2), status = read16(response + 6);
+    uint16_t length = nvm_access_trace_.response_length, status = nvm_access_trace_.response_status;
     if (status == NVM_INVALID_ADDRESS && reply.bytes == NVM_HEADER_BYTES) return BootError::None;
-    if (status || length > bytes || NVM_HEADER_BYTES + length != reply.bytes) return BootError::InvalidNvm;
-    __builtin_memcpy(data, response + NVM_HEADER_BYTES, length);
-    used = length;
+    if (status || length > NVM_READ_CHUNK_BYTES || NVM_HEADER_BYTES + length > reply.bytes)
+        return BootError::InvalidNvm;
+    used = length < capacity ? length : capacity;
+    if (used) __builtin_memcpy(data, response + NVM_HEADER_BYTES, used);
+    nvm_access_trace_.used = used;
     return BootError::None;
 }
 
@@ -97,15 +116,23 @@ BootError Mvm8260::read_mac(uint8_t (&mac)[6])
     constexpr unsigned offset = IWM_MAC_ADDRESS_OVERRIDE_8000 * sizeof(uint16_t);
     uint16_t used;
     uint8_t override[offset + sizeof(mac)];
+    step_ = "INIT NVM MAC override";
     auto error = read_nvm_chunk(IWM_NVM_SECTION_TYPE_MAC_OVERRIDE, 0, override, sizeof(override), used);
-    if (error != BootError::None) return error;
-    if (used == sizeof(override) && valid_mac(override + offset))
+    if (error == BootError::None && used == sizeof(override) && valid_mac(override + offset))
     {
         __builtin_memcpy(mac, override + offset, sizeof(mac));
         return BootError::None;
     }
+    // The override section is optional on family 8000 adapters. Some 8260
+    // firmware reports an absent section as an 8-byte NVM response with a
+    // nonzero status that differs from READ_NVM_CHUNK_NOT_VALID_ADDRESS.
+    const bool absent_override = error == BootError::InvalidNvm && nvm_access_trace_.has_header &&
+                                 nvm_access_trace_.reply_bytes == NVM_HEADER_BYTES &&
+                                 nvm_access_trace_.response_offset == 0 && nvm_access_trace_.response_status != 0;
+    if (error != BootError::None && !absent_override) return error;
 
     uint8_t hardware[4];
+    step_ = "INIT NVM hardware address";
     error = read_nvm_chunk(IWM_NVM_SECTION_TYPE_HW_8000, 0, hardware, sizeof(hardware), used);
     if (error != BootError::None) return error;
     if (!used) return BootError::InvalidNvm;
@@ -121,25 +148,40 @@ BootError Mvm8260::read_mac(uint8_t (&mac)[6])
     for (unsigned i = 0; i < 4; ++i) mac[i] = uint8_t(high >> (24 - i * 8));
     mac[4] = uint8_t(low >> 8);
     mac[5] = uint8_t(low);
-    return valid_mac(mac) ? BootError::None : BootError::InvalidNvm;
+    if (!valid_mac(mac))
+    {
+        step_ = "INIT NVM hardware address validation";
+        return BootError::InvalidNvm;
+    }
+    return BootError::None;
 }
 
 BootError Mvm8260::read_nvm(uint32_t phy_config)
 {
     Nvm8260 nvm = {};
     uint16_t used;
-    uint8_t data[CHANNEL_COUNT * sizeof(uint16_t)];
+    uint8_t data[NVM_READ_CHUNK_BYTES];
+    step_ = "INIT NVM software section";
     auto error = read_nvm_chunk(IWM_NVM_SECTION_TYPE_SW, 0, data, 4, used);
     if (error != BootError::None) return error;
-    if (used < 2) return BootError::InvalidNvm;
+    if (used < 2)
+    {
+        step_ = "INIT NVM software section length";
+        return BootError::InvalidNvm;
+    }
     nvm.version = read16(data);
 
     constexpr unsigned radio = IWM_RADIO_CFG_8000 * sizeof(uint16_t);
     constexpr unsigned sku_offset = IWM_SKU_8000 * sizeof(uint16_t);
     constexpr unsigned phy_bytes = sku_offset + sizeof(uint32_t);
+    step_ = "INIT NVM PHY SKU section";
     error = read_nvm_chunk(IWM_NVM_SECTION_TYPE_PHY_SKU, 0, data, phy_bytes, used);
     if (error != BootError::None) return error;
-    if (used < phy_bytes) return BootError::InvalidNvm;
+    if (used < phy_bytes)
+    {
+        step_ = "INIT NVM PHY SKU section length";
+        return BootError::InvalidNvm;
+    }
     uint32_t radio_config = read32(data + radio), sku = read32(data + sku_offset);
     nvm.tx_antennas = (phy_config & IWM_FW_PHY_CFG_TX_CHAIN) >> IWM_FW_PHY_CFG_TX_CHAIN_POS;
     nvm.rx_antennas = (phy_config & IWM_FW_PHY_CFG_RX_CHAIN) >> IWM_FW_PHY_CFG_RX_CHAIN_POS;
@@ -147,11 +189,20 @@ BootError Mvm8260::read_nvm(uint32_t phy_config)
     uint8_t rx_mask = IWM_NVM_RF_CFG_RX_ANT_MSK_8000(radio_config);
     if (tx_mask) nvm.tx_antennas &= tx_mask;
     if (rx_mask) nvm.rx_antennas &= rx_mask;
-    if (!nvm.tx_antennas || !nvm.rx_antennas) return BootError::InvalidNvm;
+    if (!nvm.tx_antennas || !nvm.rx_antennas)
+    {
+        step_ = "INIT NVM antenna configuration";
+        return BootError::InvalidNvm;
+    }
 
+    step_ = "INIT NVM regulatory section";
     error = read_nvm_chunk(IWM_NVM_SECTION_TYPE_REGULATORY, 0, data, sizeof(data), used);
     if (error != BootError::None) return error;
-    if (used != sizeof(data)) return BootError::InvalidNvm;
+    if (used != NVM_READ_CHUNK_BYTES)
+    {
+        step_ = "INIT NVM regulatory section length";
+        return BootError::InvalidNvm;
+    }
     for (unsigned i = 0; i < CHANNEL_COUNT; ++i)
     {
         auto &channel = nvm.channels[i];
@@ -161,10 +212,20 @@ BootError Mvm8260::read_nvm(uint32_t phy_config)
     }
 
     unsigned lar_word = nvm.version < 0xe39 ? IWM_NVM_LAR_OFFSET_8000_OLD : IWM_NVM_LAR_OFFSET_8000;
-    error = read_nvm_chunk(IWM_NVM_SECTION_TYPE_REGULATORY, lar_word * sizeof(uint16_t), data, 2, used);
+    unsigned lar_offset = lar_word * sizeof(uint16_t);
+    unsigned lar_chunk_offset = lar_offset / NVM_READ_CHUNK_BYTES * NVM_READ_CHUNK_BYTES;
+    step_ = "INIT NVM regulatory LAR field";
+    // NVM_ACCESS reads fixed 2 KiB windows. Read the aligned window that
+    // contains LAR, then select the field within that window.
+    error = read_nvm_chunk(IWM_NVM_SECTION_TYPE_REGULATORY, lar_chunk_offset, data, sizeof(data), used);
     if (error != BootError::None) return error;
-    if (used != 2) return BootError::InvalidNvm;
-    nvm.lar = (read16(data) & IWM_NVM_LAR_ENABLED_8000) != 0;
+    unsigned lar_window_offset = lar_offset - lar_chunk_offset;
+    if (used < lar_window_offset + sizeof(uint16_t))
+    {
+        step_ = "INIT NVM regulatory LAR length";
+        return BootError::InvalidNvm;
+    }
+    nvm.lar = (read16(data + lar_window_offset) & IWM_NVM_LAR_ENABLED_8000) != 0;
     error = read_mac(nvm.mac);
     if (error == BootError::None) nvm_ = nvm;
     return error;
@@ -277,11 +338,20 @@ BootError Mvm8260::collect_calibration(const FirmwareView &firmware)
     step_ = "INIT PHY calibration";
     for (auto &entry : calibration_) entry.bytes = 0;
     init_complete_ = invalid_calibration_ = false;
+    calibration_started_ = true;
     boot_.set_rx_handler(receive_calibration, this);
     error = configure_phy(firmware, ImageType::Init);
     if (error == BootError::None) error = wait_for_calibration();
     boot_.set_rx_handler(nullptr, nullptr);
     return error;
+}
+
+CalibrationProgress8260 Mvm8260::calibration_progress() const
+{
+    CalibrationProgress8260 result = {0, calibration_started_, init_complete_, invalid_calibration_};
+    for (const auto &entry : calibration_)
+        if (entry.bytes) ++result.records;
+    return result;
 }
 
 BootError Mvm8260::replay_calibration()
@@ -340,7 +410,9 @@ BootError Mvm8260::configure_regulatory(const FirmwareView &firmware)
 BootError Mvm8260::initialize(const FirmwareView &firmware)
 {
     nvm_ = {};
+    nvm_access_trace_ = {};
     hardware_error_ = HardwareError::None;
+    calibration_started_ = init_complete_ = invalid_calibration_ = false;
     auto error = load(firmware, ImageType::Init);
     if (error != BootError::None) return error;
     step_ = "INIT NVM";

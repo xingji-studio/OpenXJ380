@@ -5,6 +5,29 @@
 
 namespace wifi
 {
+struct PciLocation
+{
+    uint8_t bus, slot, function;
+};
+
+struct PciConfigIo
+{
+    void *context;
+    uint32_t (*read)(void *, PciLocation, uint32_t);
+    void (*write)(void *, PciLocation, uint32_t, uint32_t);
+};
+
+struct PciBridgePath
+{
+    PciLocation hops[8]; // Root first, then any switch ports leading to the endpoint.
+    unsigned count;
+};
+
+// The kernel's device list exposes endpoints only. Follow the firmware's
+// bridge bus ranges from the segment root, without programming bus numbers.
+bool find_pci_bridge_path(PciConfigIo io, uint8_t endpoint_bus, PciBridgePath &path);
+bool enable_pci_bridge_master(PciConfigIo io, PciLocation bridge, uint32_t &before, uint32_t &after);
+
 struct RegisterIo
 {
     void *context;
@@ -25,6 +48,12 @@ enum class HardwareError
     AccessTimeout,
     MasterStopTimeout,
 };
+
+inline bool unreadable_register(uint32_t value)
+{
+    // The adapter can return a hardware error pattern instead of all ones.
+    return value == 0xffffffffU || (value & 0xfffffff0U) == 0xa5a5a5a0U;
+}
 
 // One driver worker owns this transport. Hard IRQ handlers may acknowledge CSR
 // registers but must never touch the indirect peripheral/SRAM windows. MAC

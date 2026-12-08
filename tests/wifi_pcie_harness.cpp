@@ -2,6 +2,8 @@
 #include "../kmod/wifi/pcie.h"
 #include <cassert>
 #include <cstdio>
+#include <map>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -19,6 +21,71 @@ struct Adapter
     bool ownership = true, clock_ready = true, sleeping = false;
     bool master_stops = true, gone = false, frozen_clock = false;
 };
+
+struct PciConfig
+{
+    using Address = std::tuple<unsigned, unsigned, unsigned, unsigned>;
+    std::map<Address, uint32_t> registers;
+    std::vector<Address> writes;
+    bool deny_master = false;
+
+    static Address key(PciLocation at, uint32_t offset) { return {at.bus, at.slot, at.function, offset}; }
+
+    void bridge(PciLocation at, uint8_t secondary, uint8_t subordinate, uint32_t command)
+    {
+        registers[key(at, 0)] = 0x9d128086U;
+        registers[key(at, 0x04)] = command;
+        registers[key(at, 0x08)] = 0x060400f1U;
+        registers[key(at, 0x0c)] = 0x00010000U;
+        registers[key(at, 0x18)] = (uint32_t(subordinate) << 16) | (uint32_t(secondary) << 8) | at.bus;
+    }
+
+    static uint32_t read(void *context, PciLocation at, uint32_t offset)
+    {
+        const auto &regs = static_cast<const PciConfig *>(context)->registers;
+        auto it = regs.find(key(at, offset));
+        return it != regs.end() ? it->second : 0xffffffffU;
+    }
+
+    static void write(void *context, PciLocation at, uint32_t offset, uint32_t value)
+    {
+        auto &cfg = *static_cast<PciConfig *>(context);
+        assert(offset == 4);
+        const auto address = key(at, offset);
+        auto &reg = cfg.registers.at(address);
+        cfg.writes.push_back(address);
+        // Real PCI Status is write-one-to-clear; preserve the initial error evidence.
+        reg = (reg & ~value & 0xffff0000U) | (value & (cfg.deny_master ? 0xfffbU : 0xffffU));
+    }
+};
+
+static void check_bridge_path()
+{
+    PciConfig cfg;
+    const PciLocation root = {0, 28, 3}, sibling = {0, 28, 0}, branch = {2, 4, 0}, unrelated = {2, 3, 0};
+    constexpr uint32_t COMMAND = 4;
+    cfg.bridge(root, 2, 8, 0x20100002U);
+    cfg.bridge(sibling, 1, 1, 0x00100002U);
+    cfg.registers[PciConfig::key(sibling, 0x0c)] |= 0x00800000;
+    cfg.bridge(branch, 4, 5, 0x00100006U);
+    cfg.bridge(unrelated, 3, 3, 0x00100002U);
+    const PciConfigIo io = {&cfg, PciConfig::read, PciConfig::write};
+    PciBridgePath path = {};
+    assert(find_pci_bridge_path(io, 4, path) && path.count == 2);
+    assert(PciConfig::key(path.hops[0], COMMAND) == PciConfig::key(root, COMMAND));
+    assert(PciConfig::key(path.hops[1], COMMAND) == PciConfig::key(branch, COMMAND));
+    uint32_t before, after;
+    assert(enable_pci_bridge_master(io, path.hops[0], before, after));
+    assert(before == 0x20100002U && after == 0x20100006U);
+    assert(enable_pci_bridge_master(io, path.hops[1], before, after) && before == after);
+    assert(cfg.writes.size() == 1 && cfg.writes[0] == PciConfig::key(root, COMMAND));
+    assert(find_pci_bridge_path(io, 0, path) && path.count == 0);
+    assert(!find_pci_bridge_path(io, 9, path) && path.count == 0);
+    cfg.bridge({0, 29, 0}, 3, 4, 0x00100002U);
+    assert(!find_pci_bridge_path(io, 4, path) && path.count == 0 && cfg.writes.size() == 1);
+    cfg.deny_master = true;
+    assert(!enable_pci_bridge_master(io, sibling, before, after) && before == after);
+}
 
 static uint32_t read(void *context, uint32_t address)
 {
@@ -58,6 +125,8 @@ static void write(void *context, uint32_t address, uint32_t value)
         ++a.resets;
         a.registers[CSR_GP_CNTRL / 4] &= CSR_GP_CNTRL_REG_FLAG_HW_RF_KILL_SW;
         a.registers[CSR_RESET / 4] = 0;
+        a.registers[CSR_HW_IF_CONFIG_REG / 4] &= ~CSR_HW_IF_CONFIG_REG_BIT_NIC_READY;
+        a.registers[CSR_MBOX_SET_REG / 4] &= ~CSR_MBOX_SET_REG_OS_ALIVE;
     }
     if (address >= HBUS_TARG_PRPH_WADDR && address <= HBUS_TARG_PRPH_RDAT)
         assert(a.registers[CSR_GP_CNTRL / 4] & CSR_GP_CNTRL_REG_FLAG_MAC_ACCESS_REQ);
@@ -82,6 +151,7 @@ static RegisterIo io(Adapter &adapter)
 
 int main()
 {
+    check_bridge_path();
     for (uint16_t id : {uint16_t(0x24f3), uint16_t(0x2723), uint16_t(0x2725)})
     {
         Adapter a;
@@ -93,7 +163,11 @@ int main()
         assert(transport.initialize() == HardwareError::None && a.resets == 1);
         assert(transport.initialize() == HardwareError::InvalidState && a.resets == 1);
         assert(a.registers[CSR_GIO_REG / 4] & CSR_GIO_REG_VAL_L0S_DISABLED);
-        assert(a.registers[CSR_MBOX_SET_REG / 4] & CSR_MBOX_SET_REG_OS_ALIVE);
+        if (id == 0x24f3)
+        {
+            assert(a.registers[CSR_HW_IF_CONFIG_REG / 4] & CSR_HW_IF_CONFIG_REG_BIT_NIC_READY);
+            assert(a.registers[CSR_MBOX_SET_REG / 4] & CSR_MBOX_SET_REG_OS_ALIVE);
+        }
         assert(a.delayed == (model.bisr_workaround ? 7200U : 5000U + (id == 0x24f3 ? 2U : 0U)));
         assert(transport.radio_enabled());
         assert(transport.acquire_nic() == HardwareError::None);

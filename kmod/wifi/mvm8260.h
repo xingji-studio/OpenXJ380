@@ -22,6 +22,19 @@ struct Nvm8260
     uint16_t mcc;
 };
 
+struct NvmAccessTrace8260
+{
+    uint16_t section, offset, requested, response_offset, response_length, response_section, response_status, used;
+    uint32_t reply_bytes;
+    bool attempted, has_header;
+};
+
+struct CalibrationProgress8260
+{
+    unsigned records;
+    bool started, complete, invalid;
+};
+
 BootError configure_phy8260(Boot8260 &boot, const Nvm8260 &nvm, uint32_t id, uint32_t action, uint8_t channel);
 BootError add_station8260(Boot8260 &boot, bool typed, uint8_t id, uint8_t type, uint32_t mac_context,
                           uint32_t queues, const uint8_t *address = nullptr);
@@ -37,6 +50,8 @@ public:
     const char *step() const { return step_; }
     HardwareError hardware_error() const { return hardware_error_; }
     const Nvm8260 &nvm() const { return nvm_; }
+    const NvmAccessTrace8260 &nvm_access_trace() const { return nvm_access_trace_; }
+    CalibrationProgress8260 calibration_progress() const;
 
 private:
     static constexpr unsigned CHANNEL_GROUPS = 9;
@@ -47,7 +62,7 @@ private:
     };
 
     BootError load(const FirmwareView &firmware, ImageType image);
-    BootError read_nvm_chunk(uint16_t section, uint16_t offset, uint8_t *data, uint16_t bytes, uint16_t &used);
+    BootError read_nvm_chunk(uint16_t section, uint16_t offset, uint8_t *data, uint16_t capacity, uint16_t &used);
     BootError read_nvm(uint32_t phy_config);
     BootError read_mac(uint8_t (&mac)[6]);
     BootError configure_antennas();
@@ -61,10 +76,10 @@ private:
     Boot8260 &boot_;
     PcieTransport &transport_;
     Nvm8260 nvm_ = {};
+    NvmAccessTrace8260 nvm_access_trace_ = {};
     Calibration calibration_[2 + 2 * CHANNEL_GROUPS] = {};
     const char *step_ = "idle";
     HardwareError hardware_error_ = HardwareError::None;
-    bool init_complete_ = false;
-    bool invalid_calibration_ = false;
+    bool calibration_started_ = false, init_complete_ = false, invalid_calibration_ = false;
 };
 }

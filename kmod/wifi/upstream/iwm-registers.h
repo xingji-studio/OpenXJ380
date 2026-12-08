@@ -71,6 +71,8 @@
 #define IWM_CSR_INT                 (0x008) /* host interrupt status/ack */
 #define IWM_CSR_INT_MASK            (0x00c) /* host interrupt enable */
 #define IWM_CSR_FH_INT_STATUS       (0x010) /* busmaster int status/ack*/
+#define IWM_CSR_RESET               (0x020) /* busmaster enable, NMI, etc*/
+#define IWM_CSR_GP_CNTRL            (0x024)
 #define IWM_CSR_HW_REV              (0x028)
 #define IWM_CSR_UCODE_DRV_GP1_CLR   (0x05c)
 #define IWM_CSR_MAC_SHADOW_REG_CTRL	(0x0A8) /* 6000 and up */
@@ -81,7 +83,6 @@
 #define IWM_CSR_HW_IF_CONFIG_REG_MSK_PHY_TYPE	(0x00000C00)
 #define IWM_CSR_HW_IF_CONFIG_REG_MSK_PHY_DASH	(0x00003000)
 #define IWM_CSR_HW_IF_CONFIG_REG_MSK_PHY_STEP	(0x0000C000)
-#define IWM_CSR_HW_IF_CONFIG_REG_POS_MAC_DASH	(0)
 #define IWM_CSR_HW_IF_CONFIG_REG_POS_MAC_STEP	(2)
 #define IWM_CSR_HW_IF_CONFIG_REG_POS_PHY_TYPE	(10)
 #define IWM_CSR_HW_IF_CONFIG_REG_POS_PHY_DASH	(12)
@@ -92,6 +93,8 @@
 #define IWM_CSR_INT_BIT_FH_TX	(1 << 27) /* Tx DMA FH_INT[1:0] */
 #define IWM_CSR_INT_BIT_SW_ERR	(1 << 25) /* uCode error */
 #define IWM_CSR_INT_BIT_SW_RX	(1 << 3)  /* Rx, command responses */
+#define IWM_CSR_INT_BIT_ALIVE	(1 << 0)  /* uCode interrupts once it initializes */
+#define IWM_CSR_FH_INT_BIT_ERR       (1U << 31) /* Error */
 #define IWM_CSR_FH_INT_BIT_HI_PRIOR  (1 << 30) /* High priority Rx, bypass coalescing */
 #define IWM_CSR_FH_INT_BIT_RX_CHNL1  (1 << 17) /* Rx channel 1 */
 #define IWM_CSR_FH_INT_BIT_RX_CHNL0  (1 << 16) /* Rx channel 0 */
@@ -102,7 +105,6 @@
 				IWM_CSR_FH_INT_BIT_RX_CHNL0)
 #define IWM_CSR_FH_INT_TX_MASK	(IWM_CSR_FH_INT_BIT_TX_CHNL1 | \
 				IWM_CSR_FH_INT_BIT_TX_CHNL0)
-#define IWM_CSR_HW_REV_DASH(_val)          (((_val) & 0x0000003) >> 0)
 #define IWM_CSR_HW_REV_STEP(_val)          (((_val) & 0x000000C) >> 2)
 #define IWM_CSR_UCODE_SW_BIT_RFKILL                     (0x00000002)
 #define IWM_CSR_UCODE_DRV_GP1_BIT_CMD_BLOCKED           (0x00000004)
@@ -115,6 +117,12 @@
 #define IWM_HBUS_BASE	(0x400)
 #define IWM_WFMP_MAC_ADDR_0			0xa03080
 #define IWM_WFMP_MAC_ADDR_1			0xa03084
+#define IWM_WFPM_CTRL_REG			0xa03030
+#define IWM_ENABLE_WFPM				0x80000000
+#define IWM_AUX_MISC_REG			0xa200b0
+#define IWM_HW_STEP_LOCATION_BITS		24
+#define IWM_SB_CPU_1_STATUS			0xa01e30
+#define IWM_SB_CPU_2_STATUS			0Xa01e34
 #define IWM_HBUS_TARG_WRPTR         (IWM_HBUS_BASE+0x060)
 #define IWM_HOST_INT_TIMEOUT_DEF	(0x40)
 #define IWM_UCODE_TLV_FLAGS_DW_BC_TABLE		(1 << 4)
@@ -214,6 +222,9 @@
 #define IWM_FH_TCSR_CHNL_TX_BUF_STS_REG_VAL_TFDB_VALID	(0x00000003)
 #define IWM_FH_TCSR_CHNL_TX_BUF_STS_REG_POS_TB_NUM		(20)
 #define IWM_FH_TCSR_CHNL_TX_BUF_STS_REG_POS_TB_IDX		(12)
+#define IWM_FH_TSSR_LOWER_BOUND		(IWM_FH_MEM_LOWER_BOUND + 0xEA0)
+#define IWM_FH_TSSR_TX_STATUS_REG	(IWM_FH_TSSR_LOWER_BOUND + 0x010)
+#define IWM_FH_TSSR_TX_ERROR_REG	(IWM_FH_TSSR_LOWER_BOUND + 0x018)
 #define IWM_FH_SRVC_CHNL		(9)
 #define IWM_FH_SRVC_LOWER_BOUND	(IWM_FH_MEM_LOWER_BOUND + 0x9C8)
 #define IWM_FH_SRVC_CHNL_SRAM_ADDR_REG(_chnl) \

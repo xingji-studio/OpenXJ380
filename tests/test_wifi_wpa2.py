@@ -29,7 +29,8 @@ class WifiWpa2Tests(unittest.TestCase):
                 objects.append(str(obj))
             binary = work / "wpa2"
             subprocess.run([os.environ.get("CXX", "clang++"), "-std=gnu++17", "-Wall", "-Wextra", "-Werror",
-                            *flags, "-no-pie", str(wifi / "wpa2.cpp"), str(ROOT / "tests/wifi_wpa2_harness.cpp"),
+                            *flags, "-fno-builtin", "-no-pie", "-Wl,--wrap=memcmp",
+                            str(wifi / "wpa2.cpp"), str(wifi / "tkip.cpp"), str(ROOT / "tests/wifi_wpa2_harness.cpp"),
                             *objects, "-o", str(binary)], check=True)
             subprocess.run([str(binary), str(ROOT / "tests/fixtures/wifi_wpa2.txt")], check=True, timeout=30,
                            env={**os.environ, "ASAN_OPTIONS": "detect_leaks=0:halt_on_error=1",

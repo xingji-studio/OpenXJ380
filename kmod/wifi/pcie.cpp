@@ -13,6 +13,66 @@
 
 namespace wifi
 {
+bool find_pci_bridge_path(PciConfigIo io, uint8_t endpoint_bus, PciBridgePath &path)
+{
+    path.count = 0;
+    unsigned count = 0;
+    for (uint8_t bus = 0, limit = 255; bus != endpoint_bus;)
+    {
+        if (count == sizeof(path.hops) / sizeof(path.hops[0])) return false;
+        bool found = false;
+        uint8_t child = 0, child_limit = 0;
+        for (uint8_t slot = 0; slot < 32; ++slot)
+        {
+            uint8_t functions = 1;
+            for (uint8_t function = 0; function < functions; ++function)
+            {
+                const PciLocation port = {bus, slot, function};
+                const auto id = io.read(io.context, port, 0);
+                if ((id & 0xffffU) == 0xffffU || (id & 0xffffU) == 0) continue;
+                const auto header = io.read(io.context, port, 0x0c);
+                if (function == 0 && (header & (1U << 23))) functions = 8;
+                if (((header >> 16) & 0x7f) != 1) continue;
+                if ((io.read(io.context, port, 0x08) >> 16) != 0x0604) continue;
+                const auto buses = io.read(io.context, port, 0x18);
+                const auto secondary = uint8_t(buses >> 8);
+                const auto subordinate = uint8_t(buses >> 16);
+                if (uint8_t(buses) != bus || secondary <= bus || secondary > endpoint_bus ||
+                    subordinate < endpoint_bus || subordinate > limit)
+                    continue;
+                if (found) return false; // Overlapping ranges: do not write either bridge.
+                path.hops[count] = port;
+                child = secondary;
+                child_limit = subordinate;
+                found = true;
+            }
+        }
+        if (!found) return false;
+        bus = child;
+        limit = child_limit;
+        ++count;
+    }
+    path.count = count;
+    return true;
+}
+
+bool enable_pci_bridge_master(PciConfigIo io, PciLocation bridge, uint32_t &before, uint32_t &after)
+{
+    constexpr uint32_t COMMAND = 0x04;
+    constexpr uint32_t MASTER = 1U << 2;
+    before = after = io.read(io.context, bridge, COMMAND);
+    if (before == 0xffffffffU) return false;
+    if (!(before & MASTER))
+    {
+        // A bridge with Bus Master Enable clear can reject upstream memory
+        // requests even when the endpoint's own command bit is set.
+        // Write zero to the W1C PCI Status bits in the upper half.
+        io.write(io.context, bridge, COMMAND, (before & 0xffffU) | MASTER);
+        after = io.read(io.context, bridge, COMMAND);
+    }
+    return after != 0xffffffffU && (after & MASTER);
+}
+
 bool PcieTransport::valid_io() const
 {
     return io_.read && io_.write && io_.delay_us && io_.now_us;
@@ -46,7 +106,7 @@ HardwareError PcieTransport::poll(uint32_t address, uint32_t mask, uint32_t want
     for (uint32_t elapsed = 0;;)
     {
         uint32_t value = read_csr(address);
-        if (value == 0xffffffffU) return HardwareError::DeviceGone;
+        if (unreadable_register(value)) return HardwareError::DeviceGone;
         if ((value & mask) == wanted) return HardwareError::None;
         if (elapsed >= timeout_us || io_.now_us(io_.context) - started >= timeout_us) return timeout;
         uint32_t step = timeout_us - elapsed < 10 ? timeout_us - elapsed : 10;
@@ -57,7 +117,7 @@ HardwareError PcieTransport::poll(uint32_t address, uint32_t mask, uint32_t want
 
 HardwareError PcieTransport::set_ready()
 {
-    if (read_csr(CSR_HW_IF_CONFIG_REG) == 0xffffffffU) return HardwareError::DeviceGone;
+    if (unreadable_register(read_csr(CSR_HW_IF_CONFIG_REG))) return HardwareError::DeviceGone;
     set_bits(CSR_HW_IF_CONFIG_REG, CSR_HW_IF_CONFIG_REG_BIT_NIC_READY);
     auto error = poll(CSR_HW_IF_CONFIG_REG, CSR_HW_IF_CONFIG_REG_BIT_NIC_READY,
                       CSR_HW_IF_CONFIG_REG_BIT_NIC_READY, 50, HardwareError::OwnershipTimeout);
@@ -89,7 +149,7 @@ HardwareError PcieTransport::initialize()
 {
     if (!valid_io()) return HardwareError::InvalidArgument;
     if (powered_) return HardwareError::InvalidState;
-    if (read_csr(CSR_HW_REV) == 0xffffffffU) return HardwareError::DeviceGone;
+    if (unreadable_register(read_csr(CSR_HW_REV))) return HardwareError::DeviceGone;
     auto error = prepare();
     if (error != HardwareError::None) return error;
 
@@ -98,6 +158,12 @@ HardwareError PcieTransport::initialize()
     io_.delay_us(io_.context, 5000);
     nic_depth_ = 0;
     write_csr(CSR_INT_MASK, 0);
+    // A software reset may hand ownership back to platform firmware.
+    if (model_.family == DeviceFamily::Intel8000)
+    {
+        error = prepare();
+        if (error != HardwareError::None) return error;
+    }
     write_csr(CSR_INT, 0xffffffffU);
     write_csr(CSR_FH_INT_STATUS, 0xffffffffU);
 
@@ -201,7 +267,7 @@ bool PcieTransport::radio_enabled() const
 {
     if (!valid_io()) return false;
     uint32_t value = read_csr(CSR_GP_CNTRL);
-    return value != 0xffffffffU && (value & CSR_GP_CNTRL_REG_FLAG_HW_RF_KILL_SW);
+    return !unreadable_register(value) && (value & CSR_GP_CNTRL_REG_FLAG_HW_RF_KILL_SW);
 }
 
 HardwareError PcieTransport::stop()
@@ -209,9 +275,12 @@ HardwareError PcieTransport::stop()
     if (!valid_io()) return HardwareError::InvalidArgument;
     write_csr(CSR_INT_MASK, 0);
     if (!powered_) return HardwareError::None;
-    clear_bits(CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_MAC_ACCESS_REQ);
+    const uint32_t control = read_csr(CSR_GP_CNTRL);
+    const uint32_t reset = read_csr(CSR_RESET);
+    if (unreadable_register(control) || unreadable_register(reset)) return HardwareError::DeviceGone;
+    write_csr(CSR_GP_CNTRL, control & ~CSR_GP_CNTRL_REG_FLAG_MAC_ACCESS_REQ);
     nic_depth_ = 0;
-    set_bits(CSR_RESET, CSR_RESET_REG_FLAG_STOP_MASTER);
+    write_csr(CSR_RESET, reset | CSR_RESET_REG_FLAG_STOP_MASTER);
     auto error = poll(CSR_RESET, CSR_RESET_REG_FLAG_MASTER_DISABLED, CSR_RESET_REG_FLAG_MASTER_DISABLED,
                       100, HardwareError::MasterStopTimeout);
     if (error != HardwareError::None) return error;

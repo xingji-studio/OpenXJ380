@@ -18,7 +18,7 @@ DRIVER_SOURCES = {
     "rtl8139": ("rtl8139.cpp",),
     "virtio-net": ("virtio_net.cpp",),
     "wifi": ("wifi.cpp", "models.cpp", "firmware.cpp", "pcie.cpp", "boot8260.cpp", "mvm8260.cpp", "scan8260.cpp",
-             "station8260.cpp", "wpa2.cpp"),
+             "station8260.cpp", "wpa2.cpp", "tkip.cpp"),
 }
 XHCI_SOURCES = ("usb_core.cpp", "usb_hub.cpp", "usb_msc.cpp", "xhci.cpp")
 WIFI_CRYPTO_SOURCES = ("aes", "ccm", "cipher", "cipher_wrap", "constant_time", "md", "nist_kw", "pkcs5",
@@ -223,7 +223,7 @@ def emit(n, base: str = ".") -> list[Path]:
         objects = []
         for source in sources:
             obj = Path("out/kmod") / name / Path(source).with_suffix(".o")
-            variables = {"kmod_cxxflags": "$KMOD_CXXFLAGS $WIFI_CRYPTO_FLAGS"} if source == "wpa2.cpp" else None
+            variables = {"kmod_cxxflags": "$KMOD_CXXFLAGS $WIFI_CRYPTO_FLAGS"} if source in ("wpa2.cpp", "tkip.cpp") else None
             n.build(obj, "kmod_cxx", source_root / name / source, variables=variables)
             objects.append(obj)
         if name == "wifi":

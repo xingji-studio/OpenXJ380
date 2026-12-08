@@ -18,6 +18,10 @@ public:
     BootError poll();
     BootError send(const uint8_t *frame, size_t bytes) { return boot_.send_frame(frame, bytes, tx_rate_); }
     const char *step() const { return step_; }
+    uint16_t response_status() const { return response_status_; }
+    // Frame subtype distinguishes an explicit AP departure from a beacon timeout.
+    uint8_t departure_subtype() const { return departure_subtype_; }
+    uint16_t departure_reason() const { return departure_reason_; }
 
 private:
     BootError configure_mac(uint32_t action);
@@ -37,8 +41,8 @@ private:
     const char *step_ = "station setup";
     uint64_t last_beacon_ = 0;
     uint32_t tx_rate_ = 0, device_timestamp_ = 0;
-    uint16_t aid_ = 0;
-    uint8_t expected_ = 0;
-    bool received_ = false, accepted_ = false, disconnected_ = false;
+    uint16_t aid_ = 0, response_status_ = 0, departure_reason_ = 0;
+    uint8_t expected_ = 0, departure_subtype_ = 0;
+    bool received_ = false, accepted_ = false;
 };
 }
