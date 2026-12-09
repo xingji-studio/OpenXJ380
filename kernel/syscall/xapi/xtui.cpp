@@ -351,19 +351,10 @@ void do_xapi_Printline(char *str)
 
 void do_xapi_OutputSerial(char *str)
 {
-#if OPENXJ380_INPUT_OUTPUT_DISABLED
-    (void)str;
-    return;
-#else
     char *kstr = NULL;
     if (xapi_copy_string_from_user(&kstr, str, XAPI_USER_STRING_MAX) < 0) return;
-    tcb_t task = get_current_task();
-    write_serial_fmt("[xapi-serial task=%s ptr=0x%llx] ",
-                     task != NULL ? task->name : "<none>",
-                     (unsigned long long)(uint64_t)str);
-    write_serial_string(kstr);
+    write_serial_xapi(kstr);
     free(kstr);
-#endif
 }
 
 void do_xapi_Printf(char *str)

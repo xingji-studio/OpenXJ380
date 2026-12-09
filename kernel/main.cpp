@@ -570,6 +570,7 @@ static void installer_check_mount(const char *path)
 
 extern "C" void KernelMain(const FrameBufferConfig &fbc, EFI_SYSTEM_TABLE &SystemTable, const void *BootConfigIn)
 {
+    init_serial();
     using BootStep = boot_debug::Step;
     boot_debug::initialize(fbc);
     boot_debug::skip(fbc, BootStep::BootLogo, BootStep::AudioRuntime);

@@ -166,6 +166,8 @@ void vfs_wsod_seal()
     __atomic_store_n(&wsod_sealed, true, __ATOMIC_RELEASE);
 }
 
+extern "C" bool serial_log_write_allowed(vfs_node_t node) __attribute__((weak));
+
 bool vfs_check_access(vfs_node_t node, const char *path, int operation)
 {
     permissions_clear_file_error();
@@ -181,7 +183,9 @@ bool vfs_check_access(vfs_node_t node, const char *path, int operation)
             return false;
         }
     }
-    if (!ime_vfs_access(node, path, (ImeFileOperation)operation))
+    const bool serial_append = operation == IME_FILE_WRITE && node && serial_log_write_allowed &&
+                               serial_log_write_allowed(node);
+    if (!serial_append && !ime_vfs_access(node, path, (ImeFileOperation)operation))
     {
         if (!permissions_file_error()) permissions_set_file_error(EACCES);
         return false;

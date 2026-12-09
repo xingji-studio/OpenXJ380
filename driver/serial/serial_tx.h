@@ -13,13 +13,16 @@ static constexpr size_t   kSerialTxBatchSteps         = 64;
 static constexpr uint64_t kSerialTxBatchBudgetNs      = 250000ULL;
 static constexpr size_t kSerialTxBootstrapPollLimit = 4096;
 
+enum class SerialOutput { Kernel, Raw, Xapi };
+
 struct SerialTxRecord
 {
     char bytes[kSerialTxRecordBytes];
     size_t read, write, count;
     uint64_t generation;
     tcb_t owner;
-    bool used, closed, log, raw_prompt, newline, truncated, uart_only;
+    bool used, closed, log, raw_prompt, newline, truncated;
+    SerialOutput output;
 };
 
 static SerialTxRecord serial_tx_records[kSerialTxRecords];
@@ -42,7 +45,7 @@ struct SerialTxConsumer
     size_t length, sent;
     size_t slot;
     uint64_t generation;
-    bool active, restore_prompt, suffix_done, console_done, notify;
+    bool active, restore_prompt, suffix_done, console_done, notify, transmit;
     char suffix[96];
     size_t suffix_length, suffix_offset;
 };
@@ -101,9 +104,10 @@ static bool serial_tx_try_record(const char *bytes, size_t length, size_t lost_b
     record.owner      = nullptr;
     record.used = record.closed = true;
     record.log                  = log;
-    record.raw_prompt = record.uart_only = false;
-    record.newline                       = newline;
-    record.truncated                     = lost_bytes != 0;
+    record.raw_prompt           = false;
+    record.newline              = newline;
+    record.truncated            = lost_bytes != 0;
+    record.output               = SerialOutput::Kernel;
     if (lost_bytes)
     {
         ++serial_tx_dropped_records;
@@ -177,6 +181,7 @@ struct SerialRecordWriter
     bool bootstrap_exhausted = false;
     bool prompt_enabled = false, prompt_possible = true;
     size_t prompt_length = 0;
+    SerialOutput output;
 
     bool pause_producer()
     {
@@ -192,15 +197,16 @@ struct SerialRecordWriter
         return true;
     }
 
-    SerialRecordWriter(bool log, bool raw_prompt = false, bool uart_only = false)
+    SerialRecordWriter(bool log, bool raw_prompt = false, SerialOutput output = SerialOutput::Kernel)
+        : output(output)
     {
-        prompt_enabled = !log && !uart_only;
+        prompt_enabled = !log && output == SerialOutput::Kernel;
         emergency = __atomic_load_n(&serial_tx_emergency, __ATOMIC_ACQUIRE);
         if (log && !serial_logging_allowed()) { discarded = filtered = true; return; }
         if (emergency) return;
         bootstrap = !serial_tx_runtime();
         tcb_t owner = __atomic_load_n(&serial_tx_started, __ATOMIC_ACQUIRE) ? get_current_task() : nullptr;
-        blocking = serial_tx_can_wait(owner);
+        blocking = (serial_uart_enabled || output == SerialOutput::Xapi) && serial_tx_can_wait(owner);
         // Bootstrap callers help the bounded consumer themselves. A recursive
         // callback on the consumer must instead use nonwaiting admission.
         if (bootstrap && __atomic_load_n(&serial_tx_consumer_busy, __ATOMIC_ACQUIRE) &&
@@ -219,7 +225,7 @@ struct SerialRecordWriter
                 record.closed = record.newline = record.truncated = false;
                 record.log = log;
                 record.raw_prompt = raw_prompt;
-                record.uart_only = uart_only;
+                record.output = output;
                 serial_tx_tail = (serial_tx_tail + 1) % kSerialTxRecords;
                 ++serial_tx_count;
                 spin_unlock(&serial_tx_lock);
@@ -252,18 +258,24 @@ struct SerialRecordWriter
     void flush()
     {
         if (!length) return;
-        if (serial_crash_record && !filtered) serial_crash_record(chunk, length);
-        if (discarded) { length = 0; return; }
+        if (output != SerialOutput::Xapi) record_serial_diagnostics(chunk, length);
+        if (discarded)
+        {
+            lost_bytes += length;
+            length = 0;
+            return;
+        }
         if (emergency)
         {
             // Panic never waits for an interrupted metadata owner/consumer.
             // A broken UART has a finite polling fallback, independent of HPET.
-            for (size_t index = 0; index < length; ++index)
-            {
-                unsigned polls = 0;
-                while (!is_transmit_empty() && ++polls < 4096) asm volatile("pause");
-                if (polls < 4096) outb(PORT, chunk[index]);
-            }
+            if (serial_uart_enabled || output == SerialOutput::Xapi)
+                for (size_t index = 0; index < length; ++index)
+                {
+                    unsigned polls = 0;
+                    while (!is_transmit_empty() && ++polls < 4096) asm volatile("pause");
+                    if (polls < 4096) outb(PORT, chunk[index]);
+                }
             // Console/observer callbacks can own locks in the interrupted
             // context. Emergency diagnostics must not reenter those locks.
             length = 0;
@@ -325,7 +337,7 @@ struct SerialRecordWriter
 
     void put(char byte)
     {
-        if (discarded) { if (!filtered) ++lost_bytes; return; }
+        if (filtered) return;
         if (prompt_enabled && prompt_possible)
         {
             if (prompt_length < sizeof(serial_shell_prompt) - 1 && byte == serial_shell_prompt[prompt_length])
@@ -408,7 +420,8 @@ static bool serial_tx_service_once()
             consumer.active = true;
             consumer.slot = serial_tx_head;
             consumer.generation = record.generation;
-            consumer.notify = !record.uart_only;
+            consumer.notify = record.output == SerialOutput::Kernel;
+            consumer.transmit = serial_uart_enabled || record.output == SerialOutput::Xapi;
             consumer.restore_prompt = record.log && serial_prompt_active;
             if (record.log) serial_prompt_active = false;
             if (consumer.restore_prompt && !serial_line_start)
@@ -439,7 +452,7 @@ static bool serial_tx_service_once()
                 // Prepare only bounded control text while protected; no
                 // formatter or callback runs under the queue lock.
                 size_t n = 0;
-                if (record.truncated)
+                if (record.truncated && record.output != SerialOutput::Xapi)
                 {
                     const char *notice = "\n[serial: record truncated]\n";
                     while (*notice) consumer.chunk[n++] = *notice++;
@@ -451,8 +464,8 @@ static bool serial_tx_service_once()
                     while (*prompt) consumer.chunk[n++] = *prompt++;
                     serial_prompt_active = true;
                 }
-                else if (!record.uart_only && record.raw_prompt) serial_prompt_active = true;
-                else if (!record.uart_only && serial_prompt_active && record.newline) serial_prompt_active = false;
+                else if (consumer.notify && record.raw_prompt) serial_prompt_active = true;
+                else if (consumer.notify && serial_prompt_active && record.newline) serial_prompt_active = false;
                 consumer.length = n;
                 consumer.suffix_done = true;
             }
@@ -486,6 +499,7 @@ static bool serial_tx_service_once()
             consumer.sent = 0;
             consumer.console_done = false;
             consumer.notify = true;
+            consumer.transmit = serial_uart_enabled;
         }
     }
     if (consumer.length)
@@ -498,7 +512,13 @@ static bool serial_tx_service_once()
 #endif
             consumer.console_done = true;
         }
-        if (is_transmit_empty())
+        if (!consumer.transmit)
+        {
+            if (consumer.notify) serial_line_start = consumer.chunk[consumer.length - 1] == '\n';
+            consumer.sent = consumer.length;
+            progress = true;
+        }
+        else if (is_transmit_empty())
         {
             size_t count = consumer.length - consumer.sent;
             if (count > kSerialTxServiceBytes) count = kSerialTxServiceBytes;
