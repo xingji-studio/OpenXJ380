@@ -81,6 +81,8 @@ struct RequestInfo
     uint32_t object, opcode, size, argument_count, arguments[4];
 };
 Session *create(const Backend &backend);
+// Enable before feeding requests when the adapter honors Frame.decoration.
+bool enable_server_decorations(Session *session);
 // Optional legacy wl_drm discovery. The caller
 // validates that this is an accessible DRM render node with the same import
 // backend. Configure before feeding any requests; ordinary sessions omit it.

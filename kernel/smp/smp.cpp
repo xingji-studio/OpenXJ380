@@ -7,6 +7,7 @@
 #include "pctable/idt.h"
 #include "proto.hpp"
 #include <apic/apic.h>
+#include <apic/pvclock.h>
 #include <apic/madt.h>
 #include <cpu/msr.h>
 #include <wsod.h>
@@ -155,6 +156,7 @@ extern "C" void apu_entry(uint64_t cpu_id, uint64_t tr)
     init_lApic();
 
     init_syscall();
+    prepare_kvm_clock_cpu(size_t(info - xsi->pcr_inf));
 
     while (true)
     {

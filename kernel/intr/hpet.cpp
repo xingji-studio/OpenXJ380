@@ -1,13 +1,114 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <apic/hpet.h>
+#include <cpu/msr.h>
 #include <dlinker.h>
 #include <proto.hpp>
 #include <stdint.h>
+#include <apic/pvclock.h>
+#include <smp/smp.h>
 #include <boot_poll.h>
+
+extern XSK_SMP_INFO *xsi;
 
 HpetInfo       *info;
 static uint32_t hpetPeriodFs = 0;
 static uint64_t hpetBootNano = 0;
+
+namespace {
+// KVM paravirtual clock system-time structure, revision 2.
+struct alignas(32) KvmClockPage
+{
+    uint32_t version, padding;
+    uint64_t tsc_timestamp, system_time;
+    uint32_t multiplier;
+    int8_t   shift;
+    uint8_t  flags, reserved[2];
+};
+static_assert(sizeof(KvmClockPage) == 32);
+static_assert(__builtin_offsetof(KvmClockPage, multiplier) == 24);
+static_assert(__builtin_offsetof(KvmClockPage, flags) == 29);
+
+constexpr uint32_t kSystemTime = 0x4b564d01;
+constexpr uint32_t kStableClock = (1U << 3) | (1U << 24);
+constexpr uint8_t  kCrossCpuMonotonic = 1;
+constexpr uint64_t kMaxTime = ~uint64_t(0);
+
+// Every active vCPU registers its own persistent, aligned guest-RAM record.
+// The page base alignment also keeps each 32-byte record in one physical page.
+alignas(4096) KvmClockPage kvm_pages[MAX_CPU_NUM];
+bool kvm_registered[MAX_CPU_NUM];
+uint64_t kvm_epoch, hpet_epoch, latest;
+uint64_t fallback_offset = kMaxTime;
+bool kvm_clock_started;
+
+struct CpuRegisters
+{
+    uint32_t eax, ebx, ecx, edx;
+};
+
+CpuRegisters clock_cpuid(uint32_t leaf)
+{
+    CpuRegisters result{};
+    __asm__ volatile("cpuid" : "=a"(result.eax), "=b"(result.ebx), "=c"(result.ecx), "=d"(result.edx)
+                    : "a"(leaf), "c"(0));
+    return result;
+}
+
+
+uint64_t ordered_tsc()
+{
+    uint32_t low, high;
+    __asm__ volatile("lfence; rdtsc; lfence" : "=a"(low), "=d"(high) : : "memory");
+    return (uint64_t(high) << 32) | low;
+}
+
+bool read_kvm_clock(size_t index, uint64_t &ns)
+{
+    // Each TSC sample is paired with the record registered on this vCPU.
+    // Reject an incomplete update or a withdrawn cross-vCPU stability flag.
+    const auto &page = kvm_pages[index];
+    for (unsigned attempt = 0; attempt != 4; ++attempt)
+    {
+        const uint32_t version = __atomic_load_n(&page.version, __ATOMIC_ACQUIRE);
+        if (version & 1) continue;
+        const uint64_t timestamp = __atomic_load_n(&page.tsc_timestamp, __ATOMIC_RELAXED);
+        const uint64_t anchor    = __atomic_load_n(&page.system_time, __ATOMIC_RELAXED);
+        const uint32_t scale     = __atomic_load_n(&page.multiplier, __ATOMIC_RELAXED);
+        const int      shift     = __atomic_load_n(&page.shift, __ATOMIC_RELAXED);
+        const uint8_t  flags     = __atomic_load_n(&page.flags, __ATOMIC_RELAXED);
+        const uint64_t now       = ordered_tsc();
+        if (version != __atomic_load_n(&page.version, __ATOMIC_ACQUIRE)) continue;
+        if (!(flags & kCrossCpuMonotonic) || !scale || shift <= -64 || shift >= 64 || now < timestamp)
+            return false;
+        uint64_t delta = now - timestamp;
+        if (shift < 0)
+            delta >>= -shift;
+        else
+        {
+            if (delta > (kMaxTime >> shift)) return false;
+            delta <<= shift;
+        }
+        const uint64_t elapsed = uint64_t((__uint128_t(delta) * scale) >> 32);
+        if (elapsed > kMaxTime - anchor) return false;
+        ns = anchor + elapsed;
+        return true;
+    }
+    return false;
+}
+} // namespace
+
+bool kvm_clock_supported()
+{
+    if (!(clock_cpuid(1).ecx & (1U << 31))) return false;
+    constexpr uint32_t hypervisor_leaves[] = {0x40000000U, 0x40000100U};
+    for (uint32_t leaf : hypervisor_leaves)
+    {
+        const auto id = clock_cpuid(leaf);
+        if (id.ebx == 0x4b4d564b && id.ecx == 0x564b4d56 && id.edx == 0x4d && id.eax >= leaf + 1)
+            return (clock_cpuid(leaf + 1).eax & kStableClock) == kStableClock;
+    }
+    return false;
+}
 
 static uint64_t hpet_read_counter()
 {
@@ -26,7 +127,7 @@ static uint64_t hpet_read_counter()
     return ((uint64_t)high_before << 32) | low;
 }
 
-uint64_t nanoTime()
+static uint64_t read_hpet_time()
 {
     if (info == (void *)0) return 0;
     uint64_t mcv = hpet_read_counter();
@@ -35,7 +136,95 @@ uint64_t nanoTime()
     // the remainder product fits in 64 bits even for a full 32-bit period.
     return (mcv / 1000000ULL) * hpetPeriodFs + (mcv % 1000000ULL) * hpetPeriodFs / 1000000ULL;
 }
+
+// A concurrent reader can publish a later sample before this reader returns.
+// Clamp across readers and across the one-way switch back to HPET.
+static uint64_t publish_nano_time(uint64_t now)
+{
+    uint64_t seen = __atomic_load_n(&latest, __ATOMIC_RELAXED);
+    while (now > seen && !__atomic_compare_exchange_n(&latest, &seen, now, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+        __asm__ volatile("pause");
+    return now > seen ? now : seen;
+}
+
+uint64_t nanoTime()
+{
+    if (!__atomic_load_n(&kvm_clock_started, __ATOMIC_ACQUIRE)) return read_hpet_time();
+
+    uint64_t offset = __atomic_load_n(&fallback_offset, __ATOMIC_RELAXED);
+    if (offset == kMaxTime)
+    {
+        // XJ380 keeps published tasks on their scheduler CPU. IRQ handlers
+        // and the boot path also stay on the CPU that entered the call.
+        const auto *cpu = get_current_cpu();
+        uint64_t raw;
+        if (cpu && size_t(cpu - xsi->pcr_inf) < get_cpu_num() &&
+            read_kvm_clock(size_t(cpu - xsi->pcr_inf), raw) &&
+            raw >= kvm_epoch && raw - kvm_epoch <= kMaxTime - hpet_epoch &&
+            __atomic_load_n(&fallback_offset, __ATOMIC_RELAXED) == kMaxTime)
+            return publish_nano_time(hpet_epoch + (raw - kvm_epoch));
+
+        // Establish one continuing HPET timeline if the host stops providing
+        // a valid stable clock. Progress is independent of the prior offset.
+        const uint64_t hpet = read_hpet_time();
+        const uint64_t previous = __atomic_load_n(&latest, __ATOMIC_RELAXED);
+        const uint64_t adjustment = previous > hpet ? previous - hpet : 0;
+        if (__atomic_compare_exchange_n(&fallback_offset, &offset, adjustment, false, __ATOMIC_RELAXED,
+                                        __ATOMIC_RELAXED))
+            offset = adjustment;
+        return publish_nano_time(offset > kMaxTime - hpet ? kMaxTime : hpet + offset);
+    }
+
+    const uint64_t hpet = read_hpet_time();
+    return publish_nano_time(offset > kMaxTime - hpet ? kMaxTime : hpet + offset);
+}
 EXPORT_SYMBOL(nanoTime);
+
+void prepare_kvm_clock_cpu(size_t index)
+{
+    if (index >= MAX_CPU_NUM || !kvm_clock_supported()) return;
+    const uint64_t physical = page_virt_to_phys(reinterpret_cast<uint64_t>(&kvm_pages[index]));
+    if (!physical || (physical & (alignof(KvmClockPage) - 1))) return;
+    wrmsr(kSystemTime, physical | 1);
+    kvm_registered[index] = true;
+}
+
+void start_kvm_clock()
+{
+    const auto *bsp = get_current_cpu();
+    const size_t cpu_count = get_cpu_num();
+    if (!bsp || !cpu_count || cpu_count > MAX_CPU_NUM) return;
+    const size_t index = size_t(bsp - xsi->pcr_inf);
+    if (index >= cpu_count) return;
+    prepare_kvm_clock_cpu(index);
+    for (size_t cpu = 0; cpu < cpu_count; ++cpu)
+    {
+        // The bootstrap caller has already acquired every AP's ready state.
+        if (!kvm_registered[cpu])
+        {
+            write_serial_string("clocksource: HPET; stable KVM clock unavailable\n");
+            return;
+        }
+    }
+
+    constexpr uint64_t max_anchor_error_ns = 100000;
+    uint64_t before, after;
+    for (unsigned attempt = 0; attempt != 8; ++attempt)
+    {
+        if (!read_kvm_clock(index, before)) continue;
+        const uint64_t pivot = read_hpet_time();
+        if (!pivot || !read_kvm_clock(index, after) || after < before || after - before > max_anchor_error_ns)
+            continue;
+        kvm_epoch = before;
+        hpet_epoch = pivot;
+        __atomic_store_n(&latest, pivot, __ATOMIC_RELAXED);
+        __atomic_store_n(&kvm_clock_started, true, __ATOMIC_RELEASE);
+        write_serial_fmt("clocksource: KVM pvclock; cpu_count=%llu anchor_uncertainty_ns=%llu\n",
+                         uint64_t(cpu_count), after - before);
+        return;
+    }
+    write_serial_string("clocksource: HPET; KVM clock anchor unavailable\n");
+}
 
 uint64_t bootNanoTime()
 {
