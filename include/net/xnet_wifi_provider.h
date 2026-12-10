@@ -15,7 +15,9 @@ struct XNetWifiProvider
 };
 
 extern "C" int xnet_register_wifi_provider(const XNetWifiProvider *provider);
-// Kernel-owned private Wi-Fi profile storage. The PMK is encoded as a 64-digit
-// hexadecimal PSK in /config/network/wifi.conf and is never exposed to apps.
+// Kernel-owned profile storage under /config/network. Only the Wi-Fi worker
+// accesses it. Read returns the profile text length, zero if absent/disabled,
+// or a negative errno. The key is never exposed to apps.
+extern "C" int xnet_wifi_profile_read(uint8_t *data, uint32_t capacity);
 extern "C" int xnet_wifi_profile_save(const uint8_t *ssid, uint8_t ssid_bytes, const uint8_t *pmk);
 extern "C" int xnet_wifi_profile_forget(void);

@@ -62,6 +62,8 @@ struct Adapter
     CommandMode command_mode = CommandMode::Echo;
     FrameMode frame_mode = FrameMode::Success;
     unsigned frame_writes = 0;
+    uint32_t frame_delay_us = 0, frame_reply_doorbell = 0;
+    uint64_t frame_reply_due = 0;
     uint8_t expected_station = 3;
     bool station_queue = false;
     uint64_t published_frame = 0;
@@ -165,6 +167,18 @@ struct Adapter
         notify(rx_slot, id, &payload, sizeof(payload), sequence);
     }
 
+    void send_frame_reply(uint32_t doorbell)
+    {
+        const unsigned index = (doorbell - 1) & 255;
+        uint8_t reply[44] = {1};
+        reply[36] = frame_mode == FrameMode::RetryLimit ? 0x82 : 1;
+        reply[40] = uint8_t(doorbell + (frame_mode == FrameMode::BadSequence));
+        uint16_t sequence = uint16_t((5 << 8) | index);
+        notify(rx_slot, 0x1c, reply, sizeof(reply), sequence | 0x8000); // Unsolicited.
+        notify(rx_slot, 0x1c, reply, sizeof(reply), sequence ^ 1); // Different ring slot.
+        notify(rx_slot, 0x1c, reply, sizeof(reply), sequence);
+    }
+
     void send_frame(uint32_t doorbell)
     {
         const unsigned index = (doorbell - 1) & 255;
@@ -192,7 +206,8 @@ struct Adapter
         assert(std::memcmp(command, header, sizeof(header)) == 0);
         std::memcpy(&segment, command + 48, 4);
         assert(segment == address + 12 && !command[52]);
-        assert(command[20] == expected_station && command[21] == 0 && command[55] == 8);
+        const bool management = !(command[60] & 0x0c);
+        assert(command[20] == expected_station && command[21] == 0 && command[55] == (management ? 8 : 0));
         std::memcpy(&length, command + 4, 2);
         assert(length >= 24 && payload == (length - 24) * 16);
         if (!firmware_frame)
@@ -203,13 +218,13 @@ struct Adapter
         assert(counts[index] == count && (index >= 64 || counts[256 + index] == count));
 
         if (frame_mode == FrameMode::Silent) return;
-        uint8_t reply[44] = {1};
-        reply[36] = frame_mode == FrameMode::RetryLimit ? 0x82 : 1;
-        reply[40] = uint8_t(doorbell + (frame_mode == FrameMode::BadSequence));
-        uint16_t sequence = uint16_t((5 << 8) | index);
-        notify(rx_slot, 0x1c, reply, sizeof(reply), sequence | 0x8000); // Unsolicited.
-        notify(rx_slot, 0x1c, reply, sizeof(reply), sequence ^ 1); // Different ring slot.
-        notify(rx_slot, 0x1c, reply, sizeof(reply), sequence);
+        if (frame_delay_us)
+        {
+            assert(!frame_reply_due);
+            frame_reply_doorbell = doorbell;
+            frame_reply_due = clock + frame_delay_us;
+        }
+        else send_frame_reply(doorbell);
         if (firmware_frame) firmware_frame(*this, command + 60, length);
     }
 };
@@ -332,7 +347,13 @@ static void write(void *context, uint32_t address, uint32_t value)
 
 static void delay(void *context, uint32_t microseconds)
 {
-    static_cast<Adapter *>(context)->clock += microseconds;
+    auto &a = *static_cast<Adapter *>(context);
+    a.clock += microseconds;
+    if (a.frame_reply_due && a.clock >= a.frame_reply_due)
+    {
+        a.frame_reply_due = 0;
+        a.send_frame_reply(a.frame_reply_doorbell);
+    }
 }
 
 static uint64_t now(void *context)
@@ -467,9 +488,14 @@ static void check_tx(FirmwareView view, const Model &model, FrameMode terminal)
     assert(boot.send_frame(a.expected_frame.data(), 23, 0x420a) == BootError::InvalidArgument);
     for (unsigned i = 0; i < 260; ++i)
     {
+        a.expected_frame[0] = i == 1 || i == 2 ? 0x08 : 0xb0;
         a.expected_frame.back() = uint8_t(i);
         a.frame_mode = i == 3 ? FrameMode::RetryLimit : FrameMode::Success;
+        a.frame_delay_us = i == 1 ? 235 : i == 2 ? 2500 : 0;
+        const uint64_t start = a.clock;
         assert(send() == (i == 3 ? BootError::TxRejected : BootError::None));
+        if (i == 1) assert(a.clock - start >= a.frame_delay_us && a.clock - start < 1000);
+        if (i == 2) assert(a.clock - start >= a.frame_delay_us);
     }
     a.frame_mode = terminal;
     assert(send() == (terminal == FrameMode::Silent ? BootError::TxTimeout : BootError::MalformedRx));

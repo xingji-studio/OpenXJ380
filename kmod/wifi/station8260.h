@@ -7,6 +7,12 @@ namespace wifi
 {
 using StationReceive = void (*)(void *context, const RxMpdu8260 &mpdu);
 
+struct RxRadio8260
+{
+    unsigned phy, mpdu, crc, overrun, format, data, retries, beacons;
+    int phy_rssi, beacon_rssi;
+};
+
 class Station8260
 {
 public:
@@ -22,6 +28,10 @@ public:
     // Frame subtype distinguishes an explicit AP departure from a beacon timeout.
     uint8_t departure_subtype() const { return departure_subtype_; }
     uint16_t departure_reason() const { return departure_reason_; }
+    const RxRadio8260 &rx_radio() const { return rx_radio_; }
+    const TxRadio8260 &tx_radio() const { return boot_.tx_radio(); }
+    uint64_t last_beacon_us() const { return last_beacon_; }
+    uint32_t tx_rate() const { return tx_rate_; }
 
 private:
     BootError configure_mac(uint32_t action);
@@ -40,6 +50,7 @@ private:
     void *receive_context_ = nullptr;
     const char *step_ = "station setup";
     uint64_t last_beacon_ = 0;
+    RxRadio8260 rx_radio_ = {};
     uint32_t tx_rate_ = 0, device_timestamp_ = 0;
     uint16_t aid_ = 0, response_status_ = 0, departure_reason_ = 0;
     uint8_t expected_ = 0, departure_subtype_ = 0;

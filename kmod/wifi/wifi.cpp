@@ -34,13 +34,13 @@ constexpr uint32_t PCI_RETRY_TIMEOUT_MASK = 0xff00;
 constexpr uint32_t BAR_BYTES = 0x2000;
 constexpr uint64_t MMIO_FLAGS = PTE_PRESENT | PTE_WRITEABLE | PTE_NO_EXECUTE | (1ULL << 3) | (1ULL << 4);
 constexpr char FIRMWARE_ROOT[] = "/system/firmware/iwlwifi/";
-constexpr char PROFILE_PATH[] = "/config/network/wifi.conf";
 constexpr unsigned CONTROL_LOCK_RETRIES = 4096;
 
 struct Port
 {
     spin_t lock;
-    FrameQueue<ETHERNET_MAX> rx, tx;
+    FrameQueue<ETHERNET_MAX> rx;
+    StationEthernetTxQueue tx;
     netdev_t *netdev;
     bool online;
 };
@@ -726,16 +726,12 @@ bool parse_profile(const uint8_t *data, size_t bytes, Profile &profile)
 
 void load_profile(Profile &profile)
 {
-    auto node = vfs_open(PROFILE_PATH);
-    if (!node) return;
-    uint8_t buffer[128];
-    size_t bytes = node->size;
-    bool read = (node->type & file_none) && bytes && bytes <= sizeof(buffer) && vfs_read(node, buffer, 0, bytes) == bytes;
-    vfs_close(node);
-    if (!read || !parse_profile(buffer, bytes, profile))
+    uint8_t buffer[128] = {};
+    const int bytes = xnet_wifi_profile_read(buffer, sizeof(buffer));
+    if (bytes < 0 || (bytes > 0 && !parse_profile(buffer, size_t(bytes), profile)))
     {
-        erase_secret(profile.pmk, sizeof(profile.pmk));
-        write_serial_fmt("wifi: invalid profile at %s\n", PROFILE_PATH);
+        profile.clear();
+        write_serial_fmt("wifi: automatic connection profile unavailable (%d)\n", bytes < 0 ? bytes : -EBADMSG);
     }
     erase_secret(buffer, sizeof(buffer));
 }
@@ -868,7 +864,9 @@ struct LinkCounters
 {
     unsigned mpdus, invalid_mpdus, eapol, rejected_keys, key_tx_retries, handshake;
     unsigned m1, m3, rx, rx_group, rx_dropped, rx_early, tx, tx_rejected;
-    uint64_t rx_bytes, tx_bytes;
+    uint64_t rx_bytes, tx_bytes, tx_service_us, tx_max_us;
+    unsigned tx_samples, tx_over_4ms;
+    unsigned rejected_data[static_cast<unsigned>(DataReject::Count)];
 };
 
 struct LinkReceive
@@ -884,8 +882,10 @@ struct LinkReceive
     bool decode(const uint8_t *frame, size_t bytes, EthernetFrame &ethernet)
     {
         ++counters.mpdus;
-        if (security.receive(frame, bytes, ethernet)) return true;
+        DataReject reject;
+        if (security.receive(frame, bytes, ethernet, &reject)) return true;
         ++counters.invalid_mpdus;
+        ++counters.rejected_data[static_cast<unsigned>(reject)];
         return false;
     }
 
@@ -942,8 +942,8 @@ struct QueueSnapshot
     uint64_t pushed, dropped;
 };
 
-template <size_t Bytes>
-QueueSnapshot queue_snapshot(const FrameQueue<Bytes> &queue)
+template <size_t Bytes, unsigned Slots>
+QueueSnapshot queue_snapshot(const FrameQueue<Bytes, Slots> &queue)
 {
     return {queue.count, queue.peak_count, queue.pushed, queue.dropped};
 }
@@ -976,6 +976,29 @@ void log_link_counters(const char *when, uint64_t elapsed_us, const LinkCounters
                      static_cast<unsigned long long>(ethernet_rx.dropped), ethernet_tx.depth, ethernet_tx.peak,
                      static_cast<unsigned long long>(ethernet_tx.pushed),
                      static_cast<unsigned long long>(ethernet_tx.dropped));
+    if (link.tx_samples)
+        write_serial_fmt("wifi: %s TX service samples=%u avg_us=%llu max_us=%llu over_4ms=%u slots=%u\n",
+                         when, link.tx_samples, static_cast<unsigned long long>(link.tx_service_us / link.tx_samples),
+                         static_cast<unsigned long long>(link.tx_max_us), link.tx_over_4ms, STATION_ETHERNET_TX_SLOTS);
+}
+
+void log_radio_counters(const Station8260 &station, const LinkCounters &link, uint64_t now)
+{
+    const auto &rx = station.rx_radio();
+    const auto &tx = station.tx_radio();
+    const auto *bad = link.rejected_data;
+    const uint64_t beacon_age = station.last_beacon_us() ? (now - station.last_beacon_us()) / 1000 : 0;
+    write_serial_fmt("wifi-diag: t_ms=%llu beacon=%u age_ms=%llu rssi=%d phy=%u mpdu=%u crc=%u overrun=%u "
+                     "format=%u data=%u retry=%u tx_rate=0x%x tx_replied=%u tx_last=0x%x rejected=%u "
+                     "last_rejected=0x%x late=%u bad_reply=%u\n",
+                     static_cast<unsigned long long>(bootNanoTime() / 1000000), rx.beacons,
+                     static_cast<unsigned long long>(beacon_age), rx.beacon_rssi, rx.phy, rx.mpdu,
+                     rx.crc, rx.overrun, rx.format, rx.data, rx.retries, station.tx_rate(), tx.replied,
+                     tx.last_status, tx.rejected, tx.last_rejected, tx.unexpected, tx.malformed);
+    write_serial_fmt("wifi-diag: WPA2 data reject format=%u address=%u aggregate=%u key=%u replay=%u integrity=%u\n",
+                     bad[unsigned(DataReject::Format)], bad[unsigned(DataReject::OtherAddress)],
+                     bad[unsigned(DataReject::Aggregate)], bad[unsigned(DataReject::Key)],
+                     bad[unsigned(DataReject::Replay)], bad[unsigned(DataReject::Integrity)]);
 }
 
 BootError send_eapol(Station8260 &station, Wpa2 &security, const uint8_t *mac, const uint8_t *ap, const KeyResponse &reply)
@@ -1001,7 +1024,7 @@ BootError run_link(Device &device, PcieTransport &transport, Station8260 &statio
     bool online = false;
     uint64_t authorized_at = 0;
     uint64_t next_report = 0;
-    constexpr uint64_t report_interval = 10000000;
+    constexpr uint64_t report_interval = 5000000;
     for (;;)
     {
         if (command_pending())
@@ -1022,6 +1045,7 @@ BootError run_link(Device &device, PcieTransport &transport, Station8260 &statio
         }
         if (error != BootError::None)
         {
+            log_radio_counters(station, link, transport.now_us());
             log_link_counters("link exit", transport.now_us() - start, link, incoming, port);
             return !online && error == BootError::Disconnected ? BootError::WpaFailed : error;
         }
@@ -1034,6 +1058,7 @@ BootError run_link(Device &device, PcieTransport &transport, Station8260 &statio
         if (online && now - authorized_at >= next_report)
         {
             log_link_counters("link summary", now - authorized_at, link, incoming, port);
+            log_radio_counters(station, link, now);
             next_report += report_interval;
         }
         uint8_t frame[MAX_WIFI_DATA];
@@ -1151,9 +1176,15 @@ BootError run_link(Device &device, PcieTransport &transport, Station8260 &statio
                 log_link_counters("link exit", now - start, link, incoming, port);
                 return BootError::WpaFailed;
             }
+            const uint64_t tx_started = transport.now_us();
             receive.service_during_poll = true;
             error = station.send(frame, bytes);
             receive.service_during_poll = false;
+            const uint64_t tx_elapsed = transport.now_us() - tx_started;
+            ++link.tx_samples;
+            link.tx_service_us += tx_elapsed;
+            if (tx_elapsed > link.tx_max_us) link.tx_max_us = tx_elapsed;
+            if (tx_elapsed >= 4000) ++link.tx_over_4ms;
             if (error == BootError::None)
             {
                 ++link.tx;

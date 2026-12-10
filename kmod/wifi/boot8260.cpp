@@ -691,20 +691,32 @@ bool Boot8260::handle_tx_reply(const RxNotification &packet)
 {
     if (packet.id != IWM_TX_CMD || packet.sequence >> 8 != STATION_QUEUE) return false;
     const uint8_t index = uint8_t(packet.sequence);
-    if (!tx_pending_ || uint8_t(index + 1) != tx_cursor_) return true;
+    if (!tx_pending_ || uint8_t(index + 1) != tx_cursor_)
+    {
+        ++tx_radio_.unexpected;
+        return true;
+    }
 
     // One non-aggregated MPDU, followed by the scheduler's next sequence number.
     constexpr unsigned status_offset = 36, ssn_offset = 40;
     if (packet.bytes < ssn_offset + 4 || packet.data[0] != 1 || uint8_t(read32(packet.data + ssn_offset)) != tx_cursor_)
     {
+        ++tx_radio_.malformed;
         commands_ready_ = tx_ready_ = false;
         tx_result_ = BootError::MalformedRx;
     }
     else
     {
         unsigned status = packet.data[status_offset] & IWM_TX_STATUS_MSK;
+        ++tx_radio_.replied;
+        tx_radio_.last_status = status;
         tx_result_ = status == IWM_TX_STATUS_SUCCESS || status == IWM_TX_STATUS_DIRECT_DONE ?
                          BootError::None : BootError::TxRejected;
+        if (tx_result_ == BootError::TxRejected)
+        {
+            ++tx_radio_.rejected;
+            tx_radio_.last_rejected = status;
+        }
     }
     tx_pending_ = false;
     return true;
@@ -757,9 +769,14 @@ BootError Boot8260::send_frame(const uint8_t *frame, size_t bytes, uint32_t rate
     __atomic_thread_fence(__ATOMIC_RELEASE);
     transport_.write_csr(IWM_HBUS_TARG_WRPTR, (STATION_QUEUE << 8) | tx_cursor_);
 
+    constexpr uint32_t fast_poll_us = 100, fast_window_us = 800, slow_poll_us = 1000, timeout_us = 1000000;
+    // A 1 ms sleep waits on the kernel timer and may take several milliseconds.
+    // Check short data frames (e.g. TCP ACKs) briefly before sleeping so that
+    // the next packet can reuse the only frame DMA buffer as soon as it is free.
+    const bool fast_poll = !management && bytes <= 256;
     const uint64_t start = transport_.now_us();
     auto error = BootError::TxTimeout;
-    for (unsigned attempts = 0; attempts < 1000; ++attempts)
+    for (unsigned attempts = 0; attempts <= timeout_us / slow_poll_us + fast_window_us / fast_poll_us; ++attempts)
     {
         auto poll = poll_rx();
         if (poll != BootError::None)
@@ -768,8 +785,11 @@ BootError Boot8260::send_frame(const uint8_t *frame, size_t bytes, uint32_t rate
             break;
         }
         if (!tx_pending_) return tx_result_;
-        if (transport_.now_us() - start >= 1000000) break;
-        transport_.delay_us(1000);
+        const uint64_t elapsed = transport_.now_us() - start;
+        if (elapsed >= timeout_us) break;
+        if (fast_poll && elapsed < fast_window_us && attempts < fast_window_us / fast_poll_us)
+            transport_.delay_us(fast_poll_us);
+        else transport_.delay_us(slow_poll_us);
     }
     // The producer cannot overwrite scratch or payload after a missed completion.
     commands_ready_ = tx_ready_ = tx_pending_ = false;

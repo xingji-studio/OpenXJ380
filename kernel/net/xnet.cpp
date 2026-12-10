@@ -24,6 +24,9 @@ constexpr uint32_t DNS_RESULT_BUFFER_LIMIT = 64U * 1024U;
 constexpr char WIFI_PROFILE_PATH[] = "/config/network/wifi.conf";
 constexpr char WIFI_CONFIG_DIR[] = "/config";
 constexpr char WIFI_NETWORK_DIR[] = "/config/network";
+constexpr unsigned WIFI_PROFILE_BYTES = 128;
+const char *const wifi_fat_paths[] = {"/config/network/wifi.0.cfg", "/config/network/wifi.1.cfg"};
+enum WifiFilesystem { WifiExt4 = 1, WifiFat };
 
 enum Kind
 {
@@ -133,16 +136,22 @@ bool wifi_path_node(vfs_node_t node, const char *path, bool directory)
     return matches;
 }
 
-int check_wifi_directory(const char *path)
+int wifi_filesystem(vfs_node_t node)
+{
+    if (ext4fs_owns_node(node)) return WifiExt4;
+    auto *fs = get_filesystem_node(node);
+    return fs && !strcmp(fs->name, "fatfs") ? WifiFat : -EOPNOTSUPP;
+}
+
+int check_wifi_directory(const char *path, bool writing = true)
 {
     permissions_clear_file_error();
     vfs_node_t node = vfs_open_no_follow(path);
     if (!node) return file_error(-ENOENT);
-    int error = !wifi_path_node(node, path, true) ? -ELOOP :
-                !ext4fs_owns_node(node) ? -EOPNOTSUPP :
-                vfs_is_readonly(node) ? -EROFS : 0;
-    if (vfs_close(node) && !error) error = -EIO;
-    return error;
+    int backend = !wifi_path_node(node, path, true) ? -ELOOP :
+                  writing && vfs_is_readonly(node) ? -EROFS : wifi_filesystem(node);
+    if (vfs_close(node) && backend > 0) return -EIO;
+    return backend;
 }
 
 int ensure_wifi_directory(const char *path, const char *parent)
@@ -150,7 +159,7 @@ int ensure_wifi_directory(const char *path, const char *parent)
     int error = check_wifi_directory(path);
     if (error != -ENOENT) return error;
     error = check_wifi_directory(parent);
-    if (error) return error;
+    if (error < 0) return error;
 
     permissions_clear_file_error();
     if (vfs_mkdir_mode(path, 0755, 0, 0) && file_error(-EIO) != -EEXIST) return file_error(-EIO);
@@ -168,10 +177,135 @@ int sync_wifi_directory()
     return error;
 }
 
-void erase_profile_text(char *text, size_t bytes)
+struct WipeProfile
 {
-    volatile char *p = text;
-    while (bytes--) *p++ = 0;
+    void *data;
+    size_t bytes;
+    ~WipeProfile()
+    {
+        auto *p = static_cast<volatile uint8_t *>(data);
+        for (size_t i = 0; i < bytes; ++i) p[i] = 0;
+    }
+};
+
+// Fixed-width records on the x86-64 system volume. A zero-length committed
+// record disables automatic connection. The checksum detects incomplete writes.
+struct FatWifiProfile
+{
+    uint32_t marker, bytes;
+    uint64_t revision;
+    char text[WIFI_PROFILE_BYTES];
+    uint32_t reserved, checksum;
+};
+static_assert(sizeof(FatWifiProfile) == 152);
+constexpr uint32_t WIFI_FAT_COMMITTED = 0x31494657; // "WFI1"
+
+uint32_t wifi_fat_checksum(const FatWifiProfile &record)
+{
+    auto *data = reinterpret_cast<const uint8_t *>(&record);
+    uint32_t value = 0xffffffffU;
+    for (size_t i = sizeof(record.marker); i < __builtin_offsetof(FatWifiProfile, checksum); ++i)
+    {
+        value ^= data[i];
+        for (unsigned bit = 0; bit < 8; ++bit) value = (value >> 1) ^ ((value & 1) ? 0xedb88320U : 0);
+    }
+    return ~value;
+}
+
+int read_fat_wifi_slot(unsigned slot, FatWifiProfile &record)
+{
+    const char *path = wifi_fat_paths[slot];
+    permissions_clear_file_error();
+    vfs_node_t node = vfs_open_no_follow(path);
+    if (!node) return file_error(-ENOENT);
+    int error = 0;
+    if (!wifi_path_node(node, path, false) || wifi_filesystem(node) != WifiFat) error = -ELOOP;
+    else if (node->size != sizeof(record)) error = -EBADMSG;
+    else if (vfs_read(node, &record, 0, sizeof(record)) != sizeof(record)) error = file_error(-EIO);
+    else if (record.marker != WIFI_FAT_COMMITTED || !record.revision || record.bytes > sizeof(record.text) ||
+             record.reserved || record.checksum != wifi_fat_checksum(record)) error = -EBADMSG;
+    if (vfs_close(node) && !error) error = -EIO;
+    return error;
+}
+
+int select_fat_wifi_slot(FatWifiProfile (&records)[2], int &slot)
+{
+    slot = -1;
+    const int errors[] = {read_fat_wifi_slot(0, records[0]), read_fat_wifi_slot(1, records[1])};
+    for (int error : errors)
+        if (error && error != -ENOENT && error != -EBADMSG) return error;
+    if (errors[0] && errors[1])
+        return errors[0] == -ENOENT && errors[1] == -ENOENT ? -ENOENT : -EBADMSG;
+    if (!errors[0] && !errors[1] && records[0].revision == records[1].revision &&
+        memcmp(&records[0], &records[1], sizeof(records[0]))) return -EIO;
+    slot = !errors[0] && (errors[1] || records[0].revision >= records[1].revision) ? 0 : 1;
+    return 0;
+}
+
+int write_fat_wifi_slot(unsigned slot, FatWifiProfile &record)
+{
+    const char *path = wifi_fat_paths[slot];
+    permissions_clear_file_error();
+    vfs_node_t node = vfs_open_no_follow(path);
+    if (!node && file_error(-ENOENT) == -ENOENT)
+    {
+        if (vfs_mkfile_mode(path, 0600, 0, 0)) return file_error(-EIO);
+        node = vfs_open_no_follow(path);
+    }
+    if (!node) return file_error(-EIO);
+    int error = 0;
+    uint32_t invalid = 0;
+    auto *body = reinterpret_cast<uint8_t *>(&record) + sizeof(record.marker);
+    const size_t body_bytes = sizeof(record) - sizeof(record.marker);
+    // Every successful FatFs VFS write flushes the file and disk. Invalidate
+    // this slot first, then publish its marker only after flushing the body.
+    if (!wifi_path_node(node, path, false) || wifi_filesystem(node) != WifiFat) error = -ELOOP;
+    else if (vfs_write(node, &invalid, 0, sizeof(invalid)) != sizeof(invalid)) error = file_error(-EIO);
+    else if (node->size != sizeof(record) && vfs_resize(node, sizeof(record))) error = file_error(-EIO);
+    else if (vfs_write(node, body, sizeof(record.marker), body_bytes) != body_bytes) error = file_error(-EIO);
+    else if (vfs_write(node, &record.marker, 0, sizeof(record.marker)) != sizeof(record.marker)) error = file_error(-EIO);
+    if (vfs_close(node) && !error) error = -EIO;
+    if (error) return error;
+
+    FatWifiProfile checked = {};
+    WipeProfile wipe = {&checked, sizeof(checked)};
+    error = read_fat_wifi_slot(slot, checked);
+    return error ? error : memcmp(&record, &checked, sizeof(record)) ? -EIO : 0;
+}
+
+int save_fat_wifi_profile(const char *data, unsigned bytes)
+{
+    FatWifiProfile records[2] = {};
+    WipeProfile wipe = {records, sizeof(records)};
+    int slot;
+    int error = select_fat_wifi_slot(records, slot);
+    if (error == -ENOENT && !bytes) return 0;
+    if (error && error != -ENOENT && error != -EBADMSG) return error;
+    const uint64_t revision = slot < 0 ? 0 : records[slot].revision;
+    const unsigned dest = slot == 0 ? 1 : 0;
+    if (slot >= 0 && records[slot].bytes == bytes)
+    {
+        if (bytes && !memcmp(data, records[slot].text, bytes)) return 0;
+        if (!bytes)
+        {
+            // Finish an interrupted forget without replacing the good tombstone.
+            if (!memcmp(&records[0], &records[1], sizeof(records[0]))) return 0;
+            return write_fat_wifi_slot(dest, records[slot]);
+        }
+    }
+    if (revision == ~uint64_t(0)) return -EOVERFLOW;
+
+    FatWifiProfile next = {};
+    WipeProfile wipe_next = {&next, sizeof(next)};
+    next.marker = WIFI_FAT_COMMITTED;
+    next.bytes = bytes;
+    next.revision = revision + 1;
+    if (bytes) memcpy(next.text, data, bytes);
+    next.checksum = wifi_fat_checksum(next);
+    error = write_fat_wifi_slot(dest, next);
+    // Commit the disabled state to both slots so fallback cannot restore a key.
+    if (!error && !bytes) error = write_fat_wifi_slot(1 - dest, next);
+    return error;
 }
 
 bool is_closed(const Object *o)
@@ -1305,24 +1439,63 @@ int64_t wifi_control_syscall(const XNetCall &call, page_directory_t *image)
 
 } // namespace
 
+extern "C" int xnet_wifi_profile_read(uint8_t *data, uint32_t capacity)
+{
+    if (!data || !capacity) return -EINVAL;
+    const int backend = check_wifi_directory(WIFI_NETWORK_DIR, false);
+    if (backend == -ENOENT) return 0;
+    if (backend < 0) return backend;
+    if (backend == WifiFat)
+    {
+        FatWifiProfile records[2] = {};
+        WipeProfile wipe = {records, sizeof(records)};
+        int slot;
+        int error = select_fat_wifi_slot(records, slot);
+        if (!error)
+        {
+            const auto &record = records[slot];
+            if (record.bytes > capacity) return -EOVERFLOW;
+            memcpy(data, record.text, record.bytes);
+            return int(record.bytes);
+        }
+        // Legacy text is read only before a FAT32 profile has been committed.
+        if (error != -ENOENT) return error;
+    }
+
+    permissions_clear_file_error();
+    vfs_node_t node = vfs_open_no_follow(WIFI_PROFILE_PATH);
+    if (!node)
+    {
+        int error = file_error(-ENOENT);
+        return error == -ENOENT ? 0 : error;
+    }
+    int result = -EBADMSG;
+    size_t bytes = node->size;
+    if (wifi_path_node(node, WIFI_PROFILE_PATH, false) && wifi_filesystem(node) == backend &&
+        bytes && bytes <= capacity && bytes <= WIFI_PROFILE_BYTES)
+        result = vfs_read(node, data, 0, bytes) == bytes ? int(bytes) : file_error(-EIO);
+    if (vfs_close(node) && result >= 0) return -EIO;
+    return result;
+}
+
 extern "C" int xnet_wifi_profile_save(const uint8_t *ssid, uint8_t ssid_bytes, const uint8_t *pmk)
 {
     if (!ssid || !ssid_bytes || ssid_bytes > 32 || !pmk) return -EINVAL;
     for (unsigned i = 0; i < ssid_bytes; ++i)
         if (!ssid[i] || ssid[i] == '\r' || ssid[i] == '\n') return -EINVAL;
 
-    // Check the volume before creating directories or even an empty temporary
-    // credential file. The profile's PMK needs permission enforcement.
-    int error = check_wifi_directory(WIFI_NETWORK_DIR);
-    if (error == -ENOENT)
+    // Only the two persistent backends are supported. VFS restricts application
+    // access to /config/network on both, including the FAT32 short-name aliases.
+    int backend = check_wifi_directory(WIFI_NETWORK_DIR);
+    if (backend == -ENOENT)
     {
-        error = ensure_wifi_directory(WIFI_CONFIG_DIR, "/");
-        if (!error) error = ensure_wifi_directory(WIFI_NETWORK_DIR, WIFI_CONFIG_DIR);
+        backend = ensure_wifi_directory(WIFI_CONFIG_DIR, "/");
+        if (backend > 0) backend = ensure_wifi_directory(WIFI_NETWORK_DIR, WIFI_CONFIG_DIR);
     }
-    if (error) return error;
+    if (backend < 0) return backend;
 
-    char data[128] = {};
-    struct WipeData { char *data; size_t bytes; ~WipeData() { erase_profile_text(data, bytes); } } wipe = {data, sizeof(data)};
+    char data[WIFI_PROFILE_BYTES] = {};
+    WipeProfile wipe = {data, sizeof(data)};
     size_t used = 0;
     memcpy(data + used, "ssid=", 5); used += 5;
     memcpy(data + used, ssid, ssid_bytes); used += ssid_bytes;
@@ -1335,17 +1508,19 @@ extern "C" int xnet_wifi_profile_save(const uint8_t *ssid, uint8_t ssid_bytes, c
         data[used++] = hex[pmk[i] & 15];
     }
     data[used++] = '\n';
+    if (backend == WifiFat) return save_fat_wifi_profile(data, unsigned(used));
 
     char temporary_path[96];
     int path_bytes = snprintf(temporary_path, sizeof(temporary_path), "/config/network/.wifi-profile-%llx.tmp",
                               static_cast<unsigned long long>(bootNanoTime()));
     if (path_bytes < 0 || size_t(path_bytes) >= sizeof(temporary_path)) return -EOVERFLOW;
 
+    int error = 0;
     permissions_clear_file_error();
     vfs_node_t existing = vfs_open_no_follow(WIFI_PROFILE_PATH);
     if (existing)
     {
-        bool valid = wifi_path_node(existing, WIFI_PROFILE_PATH, false);
+        bool valid = wifi_path_node(existing, WIFI_PROFILE_PATH, false) && wifi_filesystem(existing) == WifiExt4;
         int close_error = vfs_close(existing);
         if (!valid) return -ELOOP;
         if (close_error) return -EIO;
@@ -1395,19 +1570,33 @@ extern "C" int xnet_wifi_profile_save(const uint8_t *ssid, uint8_t ssid_bytes, c
 
 extern "C" int xnet_wifi_profile_forget(void)
 {
+    int backend = check_wifi_directory(WIFI_NETWORK_DIR);
+    if (backend == -ENOENT) return 0;
+    if (backend < 0) return backend;
+    if (backend == WifiFat)
+    {
+        int error = save_fat_wifi_profile(nullptr, 0);
+        if (error) return error;
+    }
     permissions_clear_file_error();
     vfs_node_t profile = vfs_open_no_follow(WIFI_PROFILE_PATH);
-    if (!profile) return file_error(-ENOENT) == -ENOENT ? 0 : file_error(-EIO);
-    if (!wifi_path_node(profile, WIFI_PROFILE_PATH, false) || !ext4fs_owns_node(profile))
+    if (!profile)
+    {
+        int error = file_error(-ENOENT);
+        return error == -ENOENT ? 0 : error;
+    }
+    if (!wifi_path_node(profile, WIFI_PROFILE_PATH, false) || wifi_filesystem(profile) != backend)
     {
         vfs_close(profile);
         return -EOPNOTSUPP;
     }
     int error = vfs_delete_owned(profile);
     if (error) return file_error(-EIO);
-    return sync_wifi_directory();
+    // FatFs unlink synchronizes the FAT and directory metadata before returning.
+    return backend == WifiExt4 ? sync_wifi_directory() : 0;
 }
 
+EXPORT_SYMBOL(xnet_wifi_profile_read);
 EXPORT_SYMBOL(xnet_wifi_profile_save);
 EXPORT_SYMBOL(xnet_wifi_profile_forget);
 
@@ -1463,7 +1652,6 @@ int xnet_init()
 
 int64_t xnet_syscall(uint64_t address)
 {
-    write_serial_fmt("xnet: user request copy begin address=%llx\n", static_cast<unsigned long long>(address));
     tcb_t task    = get_current_task();
     pcb_t process = task ? task->parent_group : NULL;
     if (!process || !process->pagedir)
@@ -1478,7 +1666,10 @@ int64_t xnet_syscall(uint64_t address)
         write_serial_fmt("xnet: user request copy failed\n");
         return -EFAULT;
     }
-    const bool traced = call.operation != XNET_OP_WIFI_STATUS;
+    // This entry also serves high-frequency socket reads, writes and polling.
+    // Keep the connection setup milestones without filling the log with data I/O.
+    const bool wifi = call.operation >= XNET_OP_WIFI_STATUS && call.operation <= XNET_OP_WIFI_DISCONNECT;
+    const bool traced = wifi && call.operation != XNET_OP_WIFI_STATUS;
     if (traced) write_serial_fmt("xnet: request copied operation=%u\n", unsigned(call.operation));
     const int state = __atomic_load_n(&worker_state, __ATOMIC_ACQUIRE);
     if (state != 2)
@@ -1490,7 +1681,7 @@ int64_t xnet_syscall(uint64_t address)
     // Wi-Fi provider callbacks only copy state or enqueue a command. Keep them
     // out of the XNet worker queue so a long radio/network operation cannot
     // block the control-panel thread while it submits a request.
-    if (call.operation >= XNET_OP_WIFI_STATUS && call.operation <= XNET_OP_WIFI_DISCONNECT)
+    if (wifi)
     {
         if (traced) write_serial_fmt("xnet: direct Wi-Fi dispatch operation=%u\n", unsigned(call.operation));
         return wifi_control_syscall(call, image);

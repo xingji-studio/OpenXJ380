@@ -8,25 +8,26 @@ namespace wifi
 {
 inline constexpr unsigned TX_RX_SLOTS = 32;
 
-template <size_t Bytes>
+template <size_t Bytes, unsigned Slots = TX_RX_SLOTS>
 struct FrameQueue
 {
+    static_assert(Slots > 0);
     struct Frame
     {
         size_t bytes;
         uint8_t data[Bytes];
-    } frames[TX_RX_SLOTS];
+    } frames[Slots];
     unsigned read = 0, count = 0, peak_count = 0;
     uint64_t pushed = 0, dropped = 0;
 
     bool push(const void *data, size_t bytes)
     {
-        if (!bytes || bytes > Bytes || count == TX_RX_SLOTS)
+        if (!bytes || bytes > Bytes || count == Slots)
         {
             ++dropped;
             return false;
         }
-        auto &frame = frames[(read + count) % TX_RX_SLOTS];
+        auto &frame = frames[(read + count) % Slots];
         __builtin_memcpy(frame.data, data, bytes);
         frame.bytes = bytes;
         ++count;
@@ -39,7 +40,7 @@ struct FrameQueue
     {
         if (!count) return 0;
         const auto &frame = frames[read];
-        read = (read + 1) % TX_RX_SLOTS;
+        read = (read + 1) % Slots;
         --count;
         if (frame.bytes > capacity)
         {
@@ -50,6 +51,12 @@ struct FrameQueue
         return int(frame.bytes);
     }
 };
+
+// Incoming TCP bursts can generate more than 32 acknowledgements before the
+// station drains its single firmware TX slot. Give the heap-backed TX queue
+// room for a receive window's worth of frames without enlarging the RX queues.
+inline constexpr unsigned STATION_ETHERNET_TX_SLOTS = 256;
+using StationEthernetTxQueue = FrameQueue<ETHERNET_MAX, STATION_ETHERNET_TX_SLOTS>;
 
 enum class RxFrame { Empty, Invalid, Ready };
 

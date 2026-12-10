@@ -277,7 +277,12 @@ void Station8260::receive_frame(const RxMpdu8260 &mpdu)
     const auto *frame = mpdu.frame;
     if ((frame[0] & 0x0f) == 8)
     {
-        if (aid_ && !departure_subtype_ && receive_data_) receive_data_(receive_context_, mpdu);
+        if (aid_ && !departure_subtype_ && receive_data_)
+        {
+            ++rx_radio_.data;
+            if (frame[1] & 8) ++rx_radio_.retries;
+            receive_data_(receive_context_, mpdu);
+        }
         return;
     }
     if ((frame[0] & 0x0f) || (frame[1] & 0xc7) || (get_le16(frame + 22) & 0x0f) ||
@@ -289,6 +294,8 @@ void Station8260::receive_frame(const RxMpdu8260 &mpdu)
         if (decode_beacon8260(mpdu, ap_.channel, device_timestamp_, beacon))
         {
             if (aid_) last_beacon_ = transport_.now_us();
+            ++rx_radio_.beacons;
+            rx_radio_.beacon_rssi = rx_radio_.phy_rssi;
             if (beacon.dtim_period)
             {
                 ap_.device_timestamp = beacon.device_timestamp;
@@ -332,9 +339,24 @@ void Station8260::receive(void *context, const RxNotification &packet)
     if (packet.id == IWM_REPLY_RX_PHY_CMD && packet.bytes >= 68)
     {
         station.device_timestamp_ = get_le32(packet.data + 4);
+        ++station.rx_radio_.phy;
+        const auto energy = get_le32(packet.data + 24 + sizeof(uint32_t) * IWM_RX_INFO_ENERGY_ANT_ABC_IDX);
+        int rssi = -256;
+        for (unsigned i = 0; i < 3; ++i)
+        {
+            const int dbm = -int((energy >> (8 * i)) & 0xff);
+            if (dbm < 0 && dbm > rssi) rssi = dbm;
+        }
+        station.rx_radio_.phy_rssi = rssi == -256 ? 0 : rssi;
         return;
     }
+    if (packet.id != IWM_REPLY_RX_MPDU_CMD) return;
+    ++station.rx_radio_.mpdu;
     RxMpdu8260 mpdu;
-    if (decode_mpdu8260(packet, mpdu)) station.receive_frame(mpdu);
+    MpduReject8260 reject;
+    if (decode_mpdu8260(packet, mpdu, &reject)) station.receive_frame(mpdu);
+    else if (reject == MpduReject8260::Crc) ++station.rx_radio_.crc;
+    else if (reject == MpduReject8260::Overrun) ++station.rx_radio_.overrun;
+    else ++station.rx_radio_.format;
 }
 }

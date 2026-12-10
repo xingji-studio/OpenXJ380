@@ -43,16 +43,18 @@ can scan, select a BSSID from that scan, and connect or disconnect at runtime
 with ChangeSettings permission. XJ380 exposes these controls in Control Center
 → Network, before the existing IP settings. The password dialog includes an
 automatic-connection checkbox. When selected, the driver saves the SSID and
-derived PMK only after WPA2 authorization succeeds; when cleared, it removes
-the saved profile after the new connection succeeds. Saving requires an ext4
-system volume and writes the profile with mode `0600`. The checkbox is
-preselected only when the selected SSID matches the saved profile. Manual
+derived PMK only after WPA2 authorization succeeds. Clearing the checkbox
+disables the saved profile after the new connection succeeds. Writable ext4
+volumes store it in `/config/network/wifi.conf` with mode `0600`. Writable
+FAT32 volumes alternate between `/config/network/wifi.0.cfg` and `wifi.1.cfg`
+and check each record before using it. The checkbox is preselected only when
+the selected SSID matches the saved profile. Manual
 credentials are otherwise kept in memory for one connection attempt.
 A successful manual command replaces automatic retries for the rest of the boot.
 
-The driver reads the optional `/config/network/wifi.conf` at module startup
-for automatic connection. The Control Center can manage this profile after a
-successful join. For a newly built image, create a profile outside the repository and
+At module startup the driver reads the saved profile. On FAT32 it reads a
+manually supplied `/config/network/wifi.conf` when there are no FAT32 records.
+For a newly built image, create a profile outside the repository and
 pass its path to image staging. The default system volume is ext4, and staging
 writes the profile with mode `0600` so ordinary accounts cannot read it. Do not
 use a FAT32 system volume for a profile containing a real password because
@@ -85,9 +87,9 @@ limited to 128 bytes; use one `ssid=` line and one `psk=` line, with an
 optional final newline. The station selects WPA2 PSK and CCMP for pairwise
 traffic on mixed WPA/WPA2 networks that offer those suites. Open networks,
 WPA1, TKIP for pairwise traffic, WPA3, enterprise authentication, and required
-Protected Management Frames are not supported. Treat the profile as a secret:
-the PSK is stored in plain text on the system volume, protected by the ext4
-mode above.
+Protected Management Frames are not supported. XJ380 restricts application
+access to these files. FAT32 has no Unix file permissions, so another system
+that mounts the USB drive can read the stored PMK.
 
 With a configured profile, the driver scans and retries association after
 failures. The first successful scan is available as a snapshot at `/dev/wifi0`; it contains

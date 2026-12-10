@@ -14,6 +14,7 @@ inline constexpr size_t MAX_WIFI_DATA = HEADER_80211 + 2 + 8 + 8 + ETHERNET_MTU 
 enum class Wpa2GroupCipher : uint8_t { Unsupported = 0, Tkip = 2, Ccmp = 4 };
 enum class KeyReject : uint8_t { None, Format, State, Nonce, Replay, Mic, KeyData, Crypto };
 enum class KeyStage : uint8_t { Unknown, Message1, Message3, Group1 };
+enum class DataReject : uint8_t { None, Format, OtherAddress, Aggregate, Key, Replay, Integrity, Count };
 
 bool supports_wpa2(const uint8_t *rsn, size_t bytes);
 bool derive_pmk(const uint8_t *password, size_t bytes, const uint8_t *ssid, size_t ssid_bytes, uint8_t *pmk);
@@ -54,7 +55,7 @@ public:
     Wpa2GroupCipher group_cipher() const { return group_cipher_; }
     bool handle_key(const uint8_t *packet, size_t bytes, bool protected_frame, KeyResponse &reply);
     size_t transmit(const uint8_t *ethernet, size_t bytes, bool protect, uint8_t (&frame)[MAX_WIFI_DATA]);
-    bool receive(const uint8_t *frame, size_t bytes, EthernetFrame &ethernet);
+    bool receive(const uint8_t *frame, size_t bytes, EthernetFrame &ethernet, DataReject *reject = nullptr);
 
 private:
     enum class KeyMessage { None, Pairwise, Group };

@@ -186,8 +186,9 @@ void Scan8260::receive_phy(const RxNotification &packet)
     }
 }
 
-bool decode_mpdu8260(const RxNotification &packet, RxMpdu8260 &mpdu)
+bool decode_mpdu8260(const RxNotification &packet, RxMpdu8260 &mpdu, MpduReject8260 *reject)
 {
+    if (reject) *reject = MpduReject8260::Format;
     if (packet.id != IWM_REPLY_RX_MPDU_CMD || !(packet.sequence & 0x8000) ||
         packet.bytes < MPDU_HEADER_BYTES + MPDU_STATUS_BYTES + MANAGEMENT_HEADER_BYTES)
         return false;
@@ -196,8 +197,14 @@ bool decode_mpdu8260(const RxNotification &packet, RxMpdu8260 &mpdu)
     const auto *frame = packet.data + MPDU_HEADER_BYTES;
     uint32_t status = read32(frame + bytes);
     constexpr uint32_t good = IWM_RX_MPDU_RES_STATUS_CRC_OK | IWM_RX_MPDU_RES_STATUS_OVERRUN_OK;
-    if ((status & good) != good) return false;
+    if ((status & good) != good)
+    {
+        if (reject)
+            *reject = status & IWM_RX_MPDU_RES_STATUS_OVERRUN_OK ? MpduReject8260::Crc : MpduReject8260::Overrun;
+        return false;
+    }
     mpdu = {frame, bytes, status};
+    if (reject) *reject = MpduReject8260::None;
     return true;
 }
 

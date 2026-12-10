@@ -206,5 +206,23 @@ int main(int argc, char **argv)
     }
     assert(next == 2 * wifi::TX_RX_SLOTS && !burst.mpdus.dropped &&
            burst.mpdus.peak_count == wifi::StationRxQueue::SERVICE_BATCH);
+
+    // Model TCP acknowledgements from two receive bursts while the station
+    // drains in between. One burst matches the native stack's receive window.
+    wifi::StationEthernetTxQueue tx_burst;
+    auto enqueue_ack = [&](unsigned id) {
+        uint8_t frame[60] = {uint8_t(id), uint8_t(id >> 8)};
+        assert(tx_burst.push(frame, sizeof(frame)));
+    };
+    auto dequeue_ack = [&](unsigned id) {
+        uint8_t frame[60];
+        assert(tx_burst.pop(frame, sizeof(frame)) == sizeof(frame));
+        assert((unsigned(frame[0]) | unsigned(frame[1]) << 8) == id);
+    };
+    for (unsigned i = 0; i < 176; ++i) enqueue_ack(i);
+    for (unsigned i = 0; i < 128; ++i) dequeue_ack(i);
+    for (unsigned i = 176; i < 352; ++i) enqueue_ack(i);
+    for (unsigned i = 128; i < 352; ++i) dequeue_ack(i);
+    assert(!tx_burst.count && !tx_burst.dropped);
     std::puts("WPA2 PBKDF2, four-way and group handshakes, CCMP and TKIP RX, integrity and replay protection: ok");
 }
