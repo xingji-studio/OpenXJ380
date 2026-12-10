@@ -5,6 +5,9 @@
 // user copies, allocation, destruction or sleeping.
 #include "xnet_settings.h"
 #include <dlinker.h>
+#include <errno.h>
+#include <fs/ext4/ext4.h>
+#include <fs/vfs/vfs.h>
 #include <net/xnet_provider.h>
 #include <net/xnet_wifi_provider.h>
 #include <syscall/signal.h>
@@ -13,10 +16,14 @@
 #include <task/scheduler.h>
 #include <user/permissions.h>
 #include <xnet_abi.h>
+#include <stdio.h>
 
 namespace {
 constexpr uint64_t PROVIDER_RETRY_NS = 1000000ULL;
 constexpr uint32_t DNS_RESULT_BUFFER_LIMIT = 64U * 1024U;
+constexpr char WIFI_PROFILE_PATH[] = "/config/network/wifi.conf";
+constexpr char WIFI_CONFIG_DIR[] = "/config";
+constexpr char WIFI_NETWORK_DIR[] = "/config/network";
 
 enum Kind
 {
@@ -109,6 +116,62 @@ bool                 boot_config_done;
 XNetConfigStatus     config_status = {
     sizeof(XNetConfigStatus), 1, 0, 0, 0, -EINPROGRESS, -EINPROGRESS, {0, 0}
 };
+
+int file_error(int fallback)
+{
+    int error = permissions_file_error();
+    return error ? -error : fallback;
+}
+
+bool wifi_path_node(vfs_node_t node, const char *path, bool directory)
+{
+    if (!node || node->linkto || (directory ? !(node->type & file_dir) : !(node->type & file_none)) ||
+        (node->type & file_symlink)) return false;
+    char *full = vfs_get_fullpath(node);
+    bool matches = full && !strcmp(full, path);
+    free(full);
+    return matches;
+}
+
+int ensure_wifi_directory(const char *path, uint16_t mode)
+{
+    permissions_clear_file_error();
+    vfs_node_t node = vfs_open_no_follow(path);
+    int error = node ? 0 : file_error(-ENOENT);
+    if (!node && error == -ENOENT)
+    {
+        permissions_clear_file_error();
+        errno_t result = vfs_mkdir_mode(path, mode, 0, 0);
+        if (result)
+        {
+            error = file_error(-EIO);
+            if (error != -EEXIST) return error;
+        }
+        permissions_clear_file_error();
+        node = vfs_open_no_follow(path);
+    }
+    if (!node) return file_error(-ENOENT);
+    bool valid = wifi_path_node(node, path, true);
+    int close_error = vfs_close(node);
+    return !valid ? -ELOOP : close_error ? -EIO : 0;
+}
+
+int sync_wifi_directory()
+{
+    permissions_clear_file_error();
+    vfs_node_t directory = vfs_open_no_follow(WIFI_NETWORK_DIR);
+    if (!directory) return file_error(-ENOENT);
+    int error = wifi_path_node(directory, WIFI_NETWORK_DIR, true) && ext4fs_owns_node(directory) ?
+                ext4fs_sync(directory) : -EOPNOTSUPP;
+    if (vfs_close(directory) && !error) error = -EIO;
+    return error;
+}
+
+void erase_profile_text(char *text, size_t bytes)
+{
+    volatile char *p = text;
+    while (bytes--) *p++ = 0;
+}
 
 bool is_closed(const Object *o)
 {
@@ -831,18 +894,23 @@ int input(Job *j, T &value, uint64_t address)
     return 0;
 }
 
-int output_range(Job *j, uint64_t address, uint64_t bytes)
+int output_range(page_directory_t *image, uint64_t address, uint64_t bytes)
 {
     if (!bytes) return 0;
-    if (!user_range_mapped(j->image, (void *)address, bytes)) return -EFAULT;
+    if (!user_range_mapped(image, (void *)address, bytes)) return -EFAULT;
     uint64_t end = address + bytes - 1;
     for (uint64_t page = address & PAGE_MASK;; page += PAGE_SIZE)
     {
         uint64_t flags;
-        if (!page_table_get_flags(j->image, page, &flags) || !(flags & PTE_WRITEABLE)) return -EFAULT;
+        if (!page_table_get_flags(image, page, &flags) || !(flags & PTE_WRITEABLE)) return -EFAULT;
         if (page == (end & PAGE_MASK)) break;
     }
     return 0;
+}
+
+int output_range(Job *j, uint64_t address, uint64_t bytes)
+{
+    return output_range(j->image, address, bytes);
 }
 
 int endpoint_input(Job *j, XNetEndpoint &endpoint, uint64_t address)
@@ -1019,11 +1087,11 @@ int prepare(Job *j)
         break;
     case XNET_OP_WIFI_STATUS:
     {
-        uint32_t header[2];
-        if (!copy_from_user_pagedir(j->image, header, (void *)c.output, sizeof(header))) return -EFAULT;
-        if (header[0] != sizeof(XNetWifiStatus) || header[1] != XNET_ABI_VERSION) return -EINVAL;
+        struct WifiStatusHeader { uint32_t size, version; } header;
+        if (!copy_from_user_pagedir(j->image, &header, (void *)c.output, sizeof(header))) return -EFAULT;
+        if (header.size != sizeof(XNetWifiStatus) || header.version != XNET_ABI_VERSION) return -EINVAL;
         output_bytes = sizeof(XNetWifiStatus);
-        j->data = calloc(1, output_bytes);
+        j->data = calloc(1, sizeof(XNetWifiStatus));
         if (!j->data) return -ENOMEM;
         break;
     }
@@ -1168,7 +1236,173 @@ int copy_result(Job *j)
     return 0;
 }
 
+int64_t wifi_control_syscall(const XNetCall &call, page_directory_t *image)
+{
+    const uint32_t operation = call.operation;
+    const bool traced = operation != XNET_OP_WIFI_STATUS;
+    if (traced) write_serial_fmt("xnet: wifi control entered operation=%u\n", unsigned(operation));
+    if (traced) write_serial_fmt("xnet: wifi validate begin operation=%u\n", unsigned(operation));
+    if (int error = validate_call(call))
+    {
+        if (traced) write_serial_fmt("xnet: wifi validate failed operation=%u result=%d\n", unsigned(operation), error);
+        return error;
+    }
+    if (traced) write_serial_fmt("xnet: wifi permission check begin operation=%u\n", unsigned(operation));
+    if (operation != XNET_OP_WIFI_STATUS && !permissions_have(XPERM_CS))
+    {
+        if (traced) write_serial_fmt("xnet: wifi permission check denied operation=%u\n", unsigned(operation));
+        return -EACCES;
+    }
+    if (traced) write_serial_fmt("xnet: wifi permission check passed operation=%u\n", unsigned(operation));
+    if (!__atomic_load_n(&wifi_registered, __ATOMIC_ACQUIRE))
+    {
+        if (traced) write_serial_fmt("xnet: wifi provider unavailable operation=%u\n", unsigned(operation));
+        return -ENODEV;
+    }
+
+    switch (operation)
+    {
+    case XNET_OP_WIFI_STATUS:
+    {
+        struct WifiStatusHeader { uint32_t size, version; } header;
+        if (!copy_from_user_pagedir(image, &header, (void *)call.output, sizeof(header))) return -EFAULT;
+        if (header.size != sizeof(XNetWifiStatus) || header.version != XNET_ABI_VERSION) return -EINVAL;
+        if (int error = output_range(image, call.output, sizeof(XNetWifiStatus))) return error;
+        XNetWifiStatus status = {};
+        status.size = sizeof(status);
+        status.version = XNET_ABI_VERSION;
+        if (int error = wifi_provider.status(&status)) return error;
+        return copy_to_user_pagedir(image, (void *)call.output, &status, sizeof(status)) ? 0 : -EFAULT;
+    }
+    case XNET_OP_WIFI_SCAN: return wifi_provider.scan();
+    case XNET_OP_WIFI_DISCONNECT: return wifi_provider.disconnect();
+    case XNET_OP_WIFI_CONNECT:
+    {
+        write_serial_fmt("xnet: Wi-Fi connect request copy begin\n");
+        XNetWifiConnectDesc request = {};
+        if (!copy_from_user_pagedir(image, &request, (void *)call.input, sizeof(request)))
+        {
+            write_serial_fmt("xnet: Wi-Fi connect request copy failed\n");
+            return -EFAULT;
+        }
+        write_serial_fmt("xnet: Wi-Fi connect request copied bytes=%u flags=%u\n",
+                         unsigned(request.password_bytes), unsigned(request.reserved));
+        int result = -EINVAL;
+        if (request.size == sizeof(request) && request.version == XNET_ABI_VERSION)
+        {
+            write_serial_fmt("xnet: Wi-Fi provider connect begin\n");
+            result = wifi_provider.connect(&request);
+        }
+        volatile uint8_t *password = request.password;
+        for (unsigned i = 0; i < sizeof(request.password); ++i) password[i] = 0;
+        write_serial_fmt("xnet: Wi-Fi connect callback returned result=%d\n", result);
+        return result;
+    }
+    default: return -ENOSYS;
+    }
+}
+
 } // namespace
+
+extern "C" int xnet_wifi_profile_save(const uint8_t *ssid, uint8_t ssid_bytes, const uint8_t *pmk)
+{
+    if (!ssid || !ssid_bytes || ssid_bytes > 32 || !pmk) return -EINVAL;
+    for (unsigned i = 0; i < ssid_bytes; ++i)
+        if (!ssid[i] || ssid[i] == '\r' || ssid[i] == '\n') return -EINVAL;
+
+    int error = ensure_wifi_directory(WIFI_CONFIG_DIR, 0755);
+    if (!error) error = ensure_wifi_directory(WIFI_NETWORK_DIR, 0755);
+    if (error) return error;
+
+    char data[128] = {};
+    struct WipeData { char *data; size_t bytes; ~WipeData() { erase_profile_text(data, bytes); } } wipe = {data, sizeof(data)};
+    size_t used = 0;
+    memcpy(data + used, "ssid=", 5); used += 5;
+    memcpy(data + used, ssid, ssid_bytes); used += ssid_bytes;
+    data[used++] = '\n';
+    memcpy(data + used, "psk=", 4); used += 4;
+    constexpr char hex[] = "0123456789abcdef";
+    for (unsigned i = 0; i < 32; ++i)
+    {
+        data[used++] = hex[pmk[i] >> 4];
+        data[used++] = hex[pmk[i] & 15];
+    }
+    data[used++] = '\n';
+
+    char temporary_path[96];
+    int path_bytes = snprintf(temporary_path, sizeof(temporary_path), "/config/network/.wifi-profile-%llx.tmp",
+                              static_cast<unsigned long long>(bootNanoTime()));
+    if (path_bytes < 0 || size_t(path_bytes) >= sizeof(temporary_path)) return -EOVERFLOW;
+
+    permissions_clear_file_error();
+    vfs_node_t existing = vfs_open_no_follow(WIFI_PROFILE_PATH);
+    if (existing)
+    {
+        bool valid = wifi_path_node(existing, WIFI_PROFILE_PATH, false);
+        int close_error = vfs_close(existing);
+        if (!valid) return -ELOOP;
+        if (close_error) return -EIO;
+    }
+    else
+    {
+        error = file_error(-ENOENT);
+        if (error != -ENOENT) return error;
+    }
+
+    permissions_clear_file_error();
+    vfs_node_t stale = vfs_open_no_follow(temporary_path);
+    if (stale) { vfs_close(stale); return -EEXIST; }
+    if (file_error(-ENOENT) != -ENOENT) return file_error(-EIO);
+
+    permissions_clear_file_error();
+    if (vfs_mkfile_mode(temporary_path, 0600, 0, 0)) return file_error(-EIO);
+    permissions_clear_file_error();
+    vfs_node_t temporary = vfs_open_no_follow(temporary_path);
+    if (!temporary) return file_error(-EIO);
+    if (!wifi_path_node(temporary, temporary_path, false) || !ext4fs_owns_node(temporary))
+    {
+        vfs_close(temporary);
+        return -EOPNOTSUPP;
+    }
+    bool renamed = false;
+    if (vfs_resize(temporary, used)) error = file_error(-EIO);
+    else if (vfs_write(temporary, data, 0, used) != used) error = file_error(-EIO);
+    else error = ext4fs_sync(temporary);
+    if (!error)
+    {
+        if (vfs_rename(temporary, WIFI_PROFILE_PATH)) error = file_error(-EIO);
+        else
+        {
+            renamed = true;
+            error = sync_wifi_directory();
+        }
+    }
+    if (error)
+    {
+        if (!renamed) vfs_delete_owned(temporary);
+        else vfs_close(temporary);
+        return error;
+    }
+    return vfs_close(temporary) ? -EIO : 0;
+}
+
+extern "C" int xnet_wifi_profile_forget(void)
+{
+    permissions_clear_file_error();
+    vfs_node_t profile = vfs_open_no_follow(WIFI_PROFILE_PATH);
+    if (!profile) return file_error(-ENOENT) == -ENOENT ? 0 : file_error(-EIO);
+    if (!wifi_path_node(profile, WIFI_PROFILE_PATH, false) || !ext4fs_owns_node(profile))
+    {
+        vfs_close(profile);
+        return -EOPNOTSUPP;
+    }
+    int error = vfs_delete_owned(profile);
+    if (error) return file_error(-EIO);
+    return sync_wifi_directory();
+}
+
+EXPORT_SYMBOL(xnet_wifi_profile_save);
+EXPORT_SYMBOL(xnet_wifi_profile_forget);
 
 extern "C" int xnet_register_provider(const XNetProvider *p)
 {
@@ -1222,13 +1456,38 @@ int xnet_init()
 
 int64_t xnet_syscall(uint64_t address)
 {
+    write_serial_fmt("xnet: user request copy begin address=%llx\n", static_cast<unsigned long long>(address));
     tcb_t task    = get_current_task();
     pcb_t process = task ? task->parent_group : NULL;
-    if (!process || !process->pagedir) return -EFAULT;
+    if (!process || !process->pagedir)
+    {
+        write_serial_fmt("xnet: user request has no process address space\n");
+        return -EFAULT;
+    }
     page_directory_t *image = process->pagedir;
     XNetCall call;
-    if (!copy_from_user_pagedir(image, &call, (void *)address, sizeof(call))) return -EFAULT;
-    if (__atomic_load_n(&worker_state, __ATOMIC_ACQUIRE) != 2) return -ENODEV;
+    if (!copy_from_user_pagedir(image, &call, (void *)address, sizeof(call)))
+    {
+        write_serial_fmt("xnet: user request copy failed\n");
+        return -EFAULT;
+    }
+    const bool traced = call.operation != XNET_OP_WIFI_STATUS;
+    if (traced) write_serial_fmt("xnet: request copied operation=%u\n", unsigned(call.operation));
+    const int state = __atomic_load_n(&worker_state, __ATOMIC_ACQUIRE);
+    if (state != 2)
+    {
+        if (traced) write_serial_fmt("xnet: worker unavailable state=%d operation=%u\n", state,
+                                     unsigned(call.operation));
+        return -ENODEV;
+    }
+    // Wi-Fi provider callbacks only copy state or enqueue a command. Keep them
+    // out of the XNet worker queue so a long radio/network operation cannot
+    // block the control-panel thread while it submits a request.
+    if (call.operation >= XNET_OP_WIFI_STATUS && call.operation <= XNET_OP_WIFI_DISCONNECT)
+    {
+        if (traced) write_serial_fmt("xnet: direct Wi-Fi dispatch operation=%u\n", unsigned(call.operation));
+        return wifi_control_syscall(call, image);
+    }
     if (call.operation == XNET_OP_WAIT && !call.count && !call.io.timeout_ms)
     {
         // A zero-timeout wait without watched objects only checks cancellation.

@@ -40,13 +40,19 @@ review them before redistributing an image that includes the optional binary.
 
 The XNet Wi-Fi control API reports the latest scan and radio status. Clients
 can scan, select a BSSID from that scan, and connect or disconnect at runtime
-with ChangeSettings permission. Interactive credentials are kept in memory
-for one connection attempt and are never saved. A successful manual command
-replaces automatic retries for the rest of the boot. XJ380 exposes these
-controls in Control Center → Network, before the existing IP settings.
+with ChangeSettings permission. XJ380 exposes these controls in Control Center
+→ Network, before the existing IP settings. The password dialog includes an
+automatic-connection checkbox. When selected, the driver saves the SSID and
+derived PMK only after WPA2 authorization succeeds; when cleared, it removes
+the saved profile after the new connection succeeds. Saving requires an ext4
+system volume and writes the profile with mode `0600`. The checkbox is
+preselected only when the selected SSID matches the saved profile. Manual
+credentials are otherwise kept in memory for one connection attempt.
+A successful manual command replaces automatic retries for the rest of the boot.
 
 The driver reads the optional `/config/network/wifi.conf` at module startup
-for automatic connection. For a newly built image, create a profile outside the repository and
+for automatic connection. The Control Center can manage this profile after a
+successful join. For a newly built image, create a profile outside the repository and
 pass its path to image staging. The default system volume is ext4, and staging
 writes the profile with mode `0600` so ordinary accounts cannot read it. Do not
 use a FAT32 system volume for a profile containing a real password because

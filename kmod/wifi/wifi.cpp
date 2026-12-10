@@ -36,6 +36,7 @@ constexpr uint64_t MMIO_FLAGS = PTE_PRESENT | PTE_WRITEABLE | PTE_NO_EXECUTE | (
 constexpr char FIRMWARE_ROOT[] = "/system/firmware/iwlwifi/";
 constexpr char PROFILE_PATH[] = "/config/network/wifi.conf";
 constexpr size_t TX_RX_SLOTS = 32;
+constexpr unsigned CONTROL_LOCK_RETRIES = 4096;
 
 template <size_t Bytes>
 struct FrameQueue
@@ -45,15 +46,22 @@ struct FrameQueue
         size_t bytes;
         uint8_t data[Bytes];
     } frames[TX_RX_SLOTS];
-    unsigned read, count;
+    unsigned read = 0, count = 0, peak_count = 0;
+    uint64_t pushed = 0, dropped = 0;
 
     bool push(const void *data, size_t bytes)
     {
-        if (!bytes || bytes > Bytes || count == TX_RX_SLOTS) return false;
+        if (!bytes || bytes > Bytes || count == TX_RX_SLOTS)
+        {
+            ++dropped;
+            return false;
+        }
         auto &frame = frames[(read + count) % TX_RX_SLOTS];
         __builtin_memcpy(frame.data, data, bytes);
         frame.bytes = bytes;
         ++count;
+        ++pushed;
+        if (count > peak_count) peak_count = count;
         return true;
     }
 
@@ -63,7 +71,11 @@ struct FrameQueue
         const auto &frame = frames[read];
         read = (read + 1) % TX_RX_SLOTS;
         --count;
-        if (frame.bytes > capacity) return -EMSGSIZE;
+        if (frame.bytes > capacity)
+        {
+            ++dropped;
+            return -EMSGSIZE;
+        }
         __builtin_memcpy(data, frame.data, frame.bytes);
         return int(frame.bytes);
     }
@@ -82,11 +94,16 @@ struct Profile
     uint8_t ssid[32];
     size_t ssid_bytes;
     uint8_t pmk[WPA2_PMK_BYTES];
-    ~Profile() { erase_secret(pmk, sizeof(pmk)); }
+    ~Profile()
+    {
+        erase_secret(pmk, sizeof(pmk));
+        erase_secret(ssid, sizeof(ssid));
+    }
 
     void clear()
     {
         erase_secret(pmk, sizeof(pmk));
+        erase_secret(ssid, sizeof(ssid));
         ssid_bytes = 0;
     }
 };
@@ -112,6 +129,62 @@ uint32_t pending;
 XNetWifiConnectDesc pending_connect;
 bool worker_available, recovering;
 bool manual_control;
+uint32_t profile_error;
+uint64_t control_lock_contentions;
+
+// Syscall callbacks must not spin forever behind a wedged driver worker. The
+// regular worker paths retain the normal lock; user-triggered callbacks use a
+// bounded acquisition and let the UI retry if publication is currently busy.
+bool try_control_lock()
+{
+    for (unsigned attempt = 0; attempt < CONTROL_LOCK_RETRIES; ++attempt)
+    {
+        long flags;
+        __asm__ volatile("pushfq\n\tpop %0" : "=r"(flags) : : "memory");
+        __asm__ volatile("cli" ::: "memory");
+        unsigned char busy;
+        __asm__ volatile("lock btsq $0, %1\n\tsetc %0" : "=q"(busy), "+m"(control_lock.lock) : : "memory", "cc");
+        if (!busy)
+        {
+            __asm__ volatile("mfence" ::: "memory");
+            control_lock.rflags = flags;
+            return true;
+        }
+        __asm__ volatile("push %0\n\tpopfq" : : "r"(flags) : "memory");
+        __asm__ volatile("pause" ::: "memory");
+    }
+
+    return false;
+}
+
+void report_control_lock_contention(const char *operation)
+{
+    uint64_t count = __atomic_add_fetch(&control_lock_contentions, 1, __ATOMIC_RELAXED);
+    if (count <= 8 || !(count & (count - 1)))
+        write_serial_fmt("wifi: %s callback deferred: control lock busy retries=%u total=%llu\n", operation,
+                         CONTROL_LOCK_RETRIES, static_cast<unsigned long long>(count));
+}
+
+void publish_profile_status(const Profile &profile);
+
+void set_profile_error(uint32_t error)
+{
+    spin_lock(&control_lock);
+    profile_error = error;
+    status.profile_error = error;
+    spin_unlock(&control_lock);
+}
+
+void publish_profile_status(const Profile &profile)
+{
+    spin_lock(&control_lock);
+    status.profile_error = profile_error;
+    status.autoconnect_ssid_bytes = profile.ssid_bytes;
+    __builtin_memset(status.autoconnect_ssid, 0, sizeof(status.autoconnect_ssid));
+    if (profile.ssid_bytes)
+        __builtin_memcpy(status.autoconnect_ssid, profile.ssid, profile.ssid_bytes);
+    spin_unlock(&control_lock);
+}
 
 bool command_pending()
 {
@@ -139,7 +212,11 @@ void set_state(uint32_t state, uint32_t error = 0, const XNetWifiAccessPoint *ta
 
 int wifi_status(XNetWifiStatus *out)
 {
-    spin_lock(&control_lock);
+    if (!try_control_lock())
+    {
+        report_control_lock_contention("status");
+        return -EAGAIN;
+    }
     *out = status;
     spin_unlock(&control_lock);
     return 0;
@@ -148,7 +225,12 @@ int wifi_status(XNetWifiStatus *out)
 int submit(Action action, const XNetWifiConnectDesc *request = nullptr)
 {
     int error = 0;
-    spin_lock(&control_lock);
+    if (!try_control_lock())
+    {
+        report_control_lock_contention(action == Action::Connect ? "connect" :
+                                       action == Action::Scan ? "scan" : "disconnect");
+        return -EAGAIN;
+    }
     auto state = status.state;
     XNetWifiAccessPoint target = {};
     if (state == XNET_WIFI_UNSUPPORTED) error = -EOPNOTSUPP;
@@ -161,7 +243,11 @@ int submit(Action action, const XNetWifiConnectDesc *request = nullptr)
     else if (command_pending() || state == XNET_WIFI_CONNECTING || state == XNET_WIFI_SCANNING)
         error = -EBUSY;
     else if (action == Action::Scan && state == XNET_WIFI_CONNECTED) error = -EISCONN;
-    else if (action == Action::Connect) error = select_target(status, *request, target);
+    else if (action == Action::Connect)
+    {
+        if (request->reserved & ~XNET_WIFI_CONNECT_PROFILE_MASK) error = -EINVAL;
+        else error = select_target(status, *request, target);
+    }
 
     if (!error)
     {
@@ -172,6 +258,8 @@ int submit(Action action, const XNetWifiConnectDesc *request = nullptr)
         {
             pending_connect = *request;
             status.target = target;
+            // Profile persistence is completed by the worker, outside this
+            // lock and before the device restarts for the new connection.
         }
         else status.target = {};
         status.error = 0;
@@ -824,23 +912,59 @@ void set_port_link(Port &port, bool online)
 
 void queue_mpdu(void *context, const RxMpdu8260 &mpdu)
 {
-    static_cast<FrameQueue<MAX_WIFI_DATA> *>(context)->push(mpdu.frame, mpdu.bytes);
+    auto &incoming = *static_cast<FrameQueue<MAX_WIFI_DATA> *>(context);
+    if (!incoming.push(mpdu.frame, mpdu.bytes) && incoming.dropped == 1)
+        write_serial_fmt("wifi: RX MPDU queue full/invalid bytes=%u depth=%u peak=%u dropped=%llu\n",
+                         unsigned(mpdu.bytes), incoming.count, incoming.peak_count,
+                         static_cast<unsigned long long>(incoming.dropped));
 }
 
 struct LinkCounters
 {
     unsigned mpdus, invalid_mpdus, eapol, rejected_keys, key_tx_retries, handshake;
     unsigned m1, m3, rx, rx_group, rx_dropped, tx, tx_rejected;
+    uint64_t rx_bytes, tx_bytes;
 };
 
-void log_link_counters(const char *when, const LinkCounters &link)
+struct QueueSnapshot
 {
-    write_serial_fmt("wifi: %s WPA2 step=%u RX MPDUs=%u discarded=%u EAPOL=%u M1=%u M3=%u "
+    unsigned depth, peak;
+    uint64_t pushed, dropped;
+};
+
+template <size_t Bytes>
+QueueSnapshot queue_snapshot(const FrameQueue<Bytes> &queue)
+{
+    return {queue.count, queue.peak_count, queue.pushed, queue.dropped};
+}
+
+void log_link_counters(const char *when, uint64_t elapsed_us, const LinkCounters &link,
+                       const FrameQueue<MAX_WIFI_DATA> &incoming, Port &port)
+{
+    QueueSnapshot ethernet_rx {}, ethernet_tx {};
+    spin_lock(&port.lock);
+    ethernet_rx = queue_snapshot(port.rx);
+    ethernet_tx = queue_snapshot(port.tx);
+    spin_unlock(&port.lock);
+
+    write_serial_fmt("wifi: %s t=%llu ms WPA2 step=%u RX MPDUs=%u discarded=%u EAPOL=%u M1=%u M3=%u "
                      "rejected keys=%u key TX retries=%u\n",
-                     when, link.handshake, link.mpdus, link.invalid_mpdus, link.eapol, link.m1, link.m3,
+                     when, static_cast<unsigned long long>(elapsed_us / 1000), link.handshake,
+                     link.mpdus, link.invalid_mpdus, link.eapol, link.m1, link.m3,
                      link.rejected_keys, link.key_tx_retries);
-    write_serial_fmt("wifi: %s Ethernet RX=%u group RX=%u RX queue drops=%u TX=%u TX rejected=%u\n",
-                     when, link.rx, link.rx_group, link.rx_dropped, link.tx, link.tx_rejected);
+    write_serial_fmt("wifi: %s Ethernet RX=%u/%llu B group=%u driver_RX_drop=%u TX=%u/%llu B "
+                     "TX_rejected=%u\n",
+                     when, link.rx, static_cast<unsigned long long>(link.rx_bytes), link.rx_group,
+                     link.rx_dropped, link.tx, static_cast<unsigned long long>(link.tx_bytes), link.tx_rejected);
+    write_serial_fmt("wifi: %s MPDU_queue depth=%u peak=%u pushed=%llu dropped=%llu "
+                     "Ethernet_RX_queue depth=%u peak=%u pushed=%llu dropped=%llu "
+                     "Ethernet_TX_queue depth=%u peak=%u pushed=%llu dropped=%llu\n",
+                     when, incoming.count, incoming.peak_count, static_cast<unsigned long long>(incoming.pushed),
+                     static_cast<unsigned long long>(incoming.dropped), ethernet_rx.depth, ethernet_rx.peak,
+                     static_cast<unsigned long long>(ethernet_rx.pushed),
+                     static_cast<unsigned long long>(ethernet_rx.dropped), ethernet_tx.depth, ethernet_tx.peak,
+                     static_cast<unsigned long long>(ethernet_tx.pushed),
+                     static_cast<unsigned long long>(ethernet_tx.dropped));
 }
 
 BootError send_eapol(Station8260 &station, Wpa2 &security, const uint8_t *mac, const uint8_t *ap, const KeyResponse &reply)
@@ -856,17 +980,22 @@ BootError send_eapol(Station8260 &station, Wpa2 &security, const uint8_t *mac, c
 }
 
 BootError run_link(Device &device, PcieTransport &transport, Station8260 &station, FrameQueue<MAX_WIFI_DATA> &incoming,
-                   const Nvm8260 &nvm, const AccessPoint8260 &ap, Wpa2 &security, LinkCounters &link)
+                   const Nvm8260 &nvm, const AccessPoint8260 &ap, Wpa2 &security, LinkCounters &link,
+                   Profile *save_profile, bool forget_profile)
 {
     const uint64_t start = transport.now_us();
     auto &port = *device.port;
     bool online = false;
     uint64_t authorized_at = 0;
-    unsigned reports = 0;
-    constexpr uint64_t report_after[] = {5000000, 25000000};
+    uint64_t next_report = 0;
+    constexpr uint64_t report_interval = 10000000;
     for (;;)
     {
-        if (command_pending()) return BootError::None;
+        if (command_pending())
+        {
+            log_link_counters("link exit", transport.now_us() - start, link, incoming, port);
+            return BootError::None;
+        }
         auto error = station.poll();
         if (error == BootError::Disconnected)
         {
@@ -877,14 +1006,20 @@ BootError run_link(Device &device, PcieTransport &transport, Station8260 &statio
             else write_serial_fmt("wifi: link stopped waiting for a beacon\n");
         }
         if (error != BootError::None)
-            return !online && error == BootError::Disconnected ? BootError::WpaFailed : error;
-        const uint64_t now = transport.now_us();
-        if (!online && now - start >= 10000000) return BootError::WpaTimeout;
-        if (online && reports < sizeof(report_after) / sizeof(report_after[0]) &&
-            now - authorized_at >= report_after[reports])
         {
-            log_link_counters("link summary", link);
-            ++reports;
+            log_link_counters("link exit", transport.now_us() - start, link, incoming, port);
+            return !online && error == BootError::Disconnected ? BootError::WpaFailed : error;
+        }
+        const uint64_t now = transport.now_us();
+        if (!online && now - start >= 10000000)
+        {
+            log_link_counters("link timeout", now - start, link, incoming, port);
+            return BootError::WpaTimeout;
+        }
+        if (online && now - authorized_at >= next_report)
+        {
+            log_link_counters("link summary", now - authorized_at, link, incoming, port);
+            next_report += report_interval;
         }
         uint8_t frame[MAX_WIFI_DATA];
         EthernetFrame ethernet;
@@ -928,7 +1063,11 @@ BootError run_link(Device &device, PcieTransport &transport, Station8260 &statio
                     ++link.key_tx_retries;
                     continue;
                 }
-                if (error != BootError::None) return error;
+                if (error != BootError::None)
+                {
+                    log_link_counters("link exit", now - start, link, incoming, port);
+                    return error;
+                }
                 if (step && !online && link.handshake < step + 1)
                 {
                     link.handshake = step + 1;
@@ -936,7 +1075,43 @@ BootError run_link(Device &device, PcieTransport &transport, Station8260 &statio
                 }
                 if (reply.authorizes_port && !online)
                 {
-                    if (command_pending()) return BootError::None;
+                    if (command_pending())
+                    {
+                        log_link_counters("link exit", now - start, link, incoming, port);
+                        return BootError::None;
+                    }
+                    if (save_profile || forget_profile)
+                    {
+                        int result = save_profile ?
+                            xnet_wifi_profile_save(save_profile->ssid, save_profile->ssid_bytes, save_profile->pmk) :
+                            xnet_wifi_profile_forget();
+                        if (!result)
+                        {
+                            profile_error = XNET_WIFI_PROFILE_ERROR_NONE;
+                            if (save_profile)
+                            {
+                                publish_profile_status(*save_profile);
+                                write_serial_fmt("wifi: automatic connection profile saved\n");
+                            }
+                            else
+                            {
+                                Profile empty = {};
+                                publish_profile_status(empty);
+                                write_serial_fmt("wifi: automatic connection profile forgotten\n");
+                            }
+                        }
+                        else
+                        {
+                            write_serial_fmt("wifi: automatic connection profile save failed (%d)\n", result);
+                            set_profile_error(XNET_WIFI_PROFILE_ERROR_STORAGE);
+                        }
+                        if (save_profile)
+                        {
+                            save_profile->clear();
+                            save_profile = nullptr;
+                        }
+                        forget_profile = false;
+                    }
                     online = true;
                     authorized_at = now;
                     set_port_link(port, true);
@@ -955,6 +1130,7 @@ BootError run_link(Device &device, PcieTransport &transport, Station8260 &statio
                 {
                     ++link.rx;
                     if (ethernet.data[0] & 1) ++link.rx_group;
+                    link.rx_bytes += ethernet.bytes;
                 }
                 else ++link.rx_dropped;
             }
@@ -971,18 +1147,30 @@ BootError run_link(Device &device, PcieTransport &transport, Station8260 &statio
         if (tx_bytes > 0)
         {
             size_t bytes = security.transmit(ethernet.data, size_t(tx_bytes), true, frame);
-            if (!bytes) return BootError::WpaFailed;
+            if (!bytes)
+            {
+                log_link_counters("link exit", now - start, link, incoming, port);
+                return BootError::WpaFailed;
+            }
             error = station.send(frame, bytes);
-            if (error == BootError::None) ++link.tx;
+            if (error == BootError::None)
+            {
+                ++link.tx;
+                link.tx_bytes += tx_bytes;
+            }
             else if (error == BootError::TxRejected) ++link.tx_rejected;
-            else return error;
+            else
+            {
+                log_link_counters("link exit", now - start, link, incoming, port);
+                return error;
+            }
         }
         else if (!incoming.count) transport.delay_us(1000);
     }
 }
 
 uint32_t scan_and_connect(Device &device, PcieTransport &transport, Boot8260 &boot, const FirmwareView &firmware,
-                          Profile &profile, const XNetWifiAccessPoint *target)
+                          Profile &profile, const XNetWifiAccessPoint *target, uint8_t profile_action)
 {
     Mvm8260 mvm(boot, transport);
     auto error = mvm.initialize(firmware);
@@ -1056,6 +1244,15 @@ uint32_t scan_and_connect(Device &device, PcieTransport &transport, Boot8260 &bo
     }
     Wpa2 security(nvm.mac, ap->bssid, profile.pmk, nonce, ap->rsn, ap->rsn_bytes);
     erase_secret(nonce, sizeof(nonce));
+    Profile profile_to_save = {};
+    bool save_profile = (profile_action & XNET_WIFI_CONNECT_SAVE_PROFILE) != 0;
+    bool forget_profile = (profile_action & XNET_WIFI_CONNECT_FORGET_PROFILE) != 0;
+    if (target && save_profile)
+    {
+        __builtin_memcpy(profile_to_save.ssid, profile.ssid, profile.ssid_bytes);
+        profile_to_save.ssid_bytes = profile.ssid_bytes;
+        __builtin_memcpy(profile_to_save.pmk, profile.pmk, sizeof(profile_to_save.pmk));
+    }
     if (target) profile.clear();
     if (!security.association_rsn()) return XNET_WIFI_ERROR_WPA;
     if (!register_port(device, nvm.mac))
@@ -1074,8 +1271,8 @@ uint32_t scan_and_connect(Device &device, PcieTransport &transport, Boot8260 &bo
                          security.group_cipher() == Wpa2GroupCipher::Tkip ? "TKIP" : "CCMP");
         step = "WPA2 station";
         LinkCounters link = {};
-        error = run_link(device, transport, station, incoming, nvm, *ap, security, link);
-        log_link_counters("link stopped", link);
+        error = run_link(device, transport, station, incoming, nvm, *ap, security, link,
+                         save_profile ? &profile_to_save : nullptr, forget_profile);
     }
     // Registration can select the first netdev before association completes.
     // Always clear that candidate on failure and let a live Ethernet device
@@ -1100,7 +1297,7 @@ uint32_t scan_and_connect(Device &device, PcieTransport &transport, Boot8260 &bo
     }
 }
 
-uint32_t run_attempt(Device &device, Profile &profile, const XNetWifiAccessPoint *target)
+uint32_t run_attempt(Device &device, Profile &profile, const XNetWifiAccessPoint *target, uint8_t profile_action = 0)
 {
     const auto &pci = *device.pci;
     const auto subsystem = config_read(pci, PCI_SUBSYSTEM_IDS);
@@ -1120,7 +1317,7 @@ uint32_t run_attempt(Device &device, Profile &profile, const XNetWifiAccessPoint
         PcieTransport transport(*device.model, {&device, read_register, write_register, delay_us, now_us});
         Boot8260 boot(transport, {nullptr, allocate_dma, release_dma});
         boot.set_progress_handler(log_boot_progress, nullptr);
-        error = scan_and_connect(device, transport, boot, firmware, profile, target);
+        error = scan_and_connect(device, transport, boot, firmware, profile, target, profile_action);
         if (error == XNET_WIFI_ERROR_DRIVER || error == XNET_WIFI_ERROR_SCAN) log_attempt_failure(device, boot);
         if (target) profile.clear();
 
@@ -1162,6 +1359,7 @@ void wifi_worker(void *context)
     auto &device = *static_cast<Device *>(context);
     Profile boot_profile = {};
     load_profile(boot_profile);
+    publish_profile_status(boot_profile);
     bool first_scan = true;
     uint64_t retry_after = 0;
     for (;;)
@@ -1170,6 +1368,7 @@ void wifi_worker(void *context)
         XNetWifiAccessPoint target = {};
         bool manual;
         auto action = take_command(request, target, manual);
+        uint8_t connect_flags = request.reserved;
         if (manual && boot_profile.ssid_bytes) boot_profile.clear();
         if (action == Action::Disconnect)
         {
@@ -1192,7 +1391,9 @@ void wifi_worker(void *context)
         erase_secret(&request, sizeof(request));
         if (command_pending()) continue;
         uint32_t error = valid ? run_attempt(device, action == Action::Connect ? one_shot : boot_profile,
-                                            action == Action::Connect ? &target : nullptr) : XNET_WIFI_ERROR_WPA;
+                                            action == Action::Connect ? &target : nullptr,
+                                            action == Action::Connect ? connect_flags : 0) :
+                                XNET_WIFI_ERROR_WPA;
         set_state(error ? XNET_WIFI_FAILED : XNET_WIFI_IDLE, error);
         retry_after = bootNanoTime() + 5000000000ULL;
     }

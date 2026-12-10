@@ -32,7 +32,7 @@ inline bool valid_password(const XNetWifiConnectDesc &request)
 inline int select_target(const XNetWifiStatus &status, const XNetWifiConnectDesc &request,
                          XNetWifiAccessPoint &target)
 {
-    if (request.reserved || !valid_password(request)) return -EINVAL;
+    if ((request.reserved & ~XNET_WIFI_CONNECT_PROFILE_MASK) || !valid_password(request)) return -EINVAL;
     if (!request.scan_generation || request.scan_generation != status.scan_generation) return -ESTALE;
     for (unsigned i = 0; i < status.count; ++i)
     {

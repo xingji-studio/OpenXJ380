@@ -180,8 +180,9 @@ def emit_rules(n, base: str, describe) -> None:
         "-fno-builtin -m64 -fno-stack-protector -fno-exceptions -fno-strict-aliasing -std=gnu11 "
         "-fshort-wchar -nostdinc -mno-80387 -fPIC -fvisibility=hidden -MMD -MP",
     )
-    n.var("NETSERVER_CFLAGS", "$KMOD_CFLAGS " + net_includes)
-    n.var("NETSERVER_CXXFLAGS", "$KMOD_CXXFLAGS " + net_includes)
+    netserver_trace_flags = " -DCONFIG_NETSERVER_DEBUG_TRACE=1" if os.environ.get("XJ380_NETSERVER_DEBUG_TRACE") == "1" else ""
+    n.var("NETSERVER_CFLAGS", "$KMOD_CFLAGS " + net_includes + netserver_trace_flags)
+    n.var("NETSERVER_CXXFLAGS", "$KMOD_CXXFLAGS " + net_includes + netserver_trace_flags)
     n.var("kmod_cxxflags", "$KMOD_CXXFLAGS")
     n.var("netserver_cflags", "$NETSERVER_CFLAGS")
     n.var("netserver_cxxflags", "$NETSERVER_CXXFLAGS")
