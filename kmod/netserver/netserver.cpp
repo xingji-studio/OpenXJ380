@@ -1,4 +1,5 @@
 #include "log_policy.h"
+#include "tcp_diagnostics.h"
 
 extern "C" {
 #include "../../include/dlinker.h"
@@ -26,8 +27,10 @@ extern "C" {
 #include "lwip/netifapi.h"
 #include "lwip/pbuf.h"
 #include "lwip/priv/nd6_priv.h"
+#include "lwip/priv/tcp_priv.h"
 #include "lwip/prot/dhcp.h"
 #include "lwip/sockets.h"
+#include "lwip/stats.h"
 #include "lwip/tcp.h"
 #include "lwip/tcpip.h"
 #include "netif/ethernet.h"
@@ -68,6 +71,78 @@ static NetserverLogLimiter g_error_log_limit = {};
 static NetserverLogLimiter g_trace_log_limit = {}, g_retry_log_limit = {};
 #endif
 static uint64_t g_nonblocking_retries = 0;
+
+struct TcpWireSample
+{
+    netserver_diag::Sample tcp;
+    uint64_t ms;
+    int status;
+};
+
+struct TcpWireFlow
+{
+    uint16_t local, remote;
+    uint8_t family;
+    TcpWireSample rx, payload, tx;
+    uint32_t received, with_data, sent, tx_failed;
+};
+
+// All accesses are under the lwIP core lock, already held in both data paths.
+// Linear probing avoids losing simultaneous flows when ports hash alike.
+static TcpWireFlow g_tcp_wire[32];
+static uint64_t g_rx_no_buffer, g_rx_input_error, g_rx_oversize;
+static uint64_t g_next_tcp_report_ns;
+
+static TcpWireFlow *tcp_wire_flow(unsigned local, unsigned remote, unsigned family, bool create)
+{
+    const auto start = (local ^ remote) % 32;
+    TcpWireFlow *oldest = nullptr;
+    uint64_t oldest_time = ~uint64_t(0);
+    for (unsigned i = 0; i < 32; ++i)
+    {
+        auto &flow = g_tcp_wire[(start + i) % 32];
+        if (flow.local == local && flow.remote == remote && flow.family == family) return &flow;
+        const auto time = flow.rx.ms > flow.tx.ms ? flow.rx.ms : flow.tx.ms;
+        if (time < oldest_time) { oldest = &flow; oldest_time = time; }
+    }
+    if (!create || !oldest) return nullptr;
+    *oldest = {};
+    oldest->local = local;
+    oldest->remote = remote;
+    oldest->family = family;
+    return oldest;
+}
+
+static void note_tcp_wire(const uint8_t *frame, unsigned length, bool transmit, int status)
+{
+    netserver_diag::Frame meta {};
+    if (!netserver_diag::tcp_frame(frame, length, transmit, meta)) return;
+    auto *flow = tcp_wire_flow(meta.local, meta.remote, meta.family, true);
+    if (!flow) return;
+    const TcpWireSample sample {meta.tcp, bootNanoTime() / 1000000ULL, status};
+    if (transmit)
+    {
+        if ((sample.tcp.flags & 0x12) == 0x02)
+        {
+            // A retransmitted SYN has the same sequence number.
+            if (!flow->sent || flow->tx.tcp.seq != sample.tcp.seq)
+                *flow = {meta.local, meta.remote, meta.family, {}, {}, {}, 0, 0, 0, 0};
+        }
+        flow->tx = sample;
+        ++flow->sent;
+        if (status != int(length)) ++flow->tx_failed;
+    }
+    else
+    {
+        flow->rx = sample;
+        ++flow->received;
+        if (sample.tcp.bytes)
+        {
+            flow->payload = sample;
+            ++flow->with_data;
+        }
+    }
+}
 
 static bool netserver_log(const char *format, ...)
 {
@@ -310,6 +385,7 @@ static err_t xj380_linkoutput(struct netif *netif, struct pbuf *p)
     }
 
     int sent = dev->send(dev->desc, frame, length);
+    note_tcp_wire(frame, length, true, sent);
     // The driver can be up but temporarily out of TX slots. Keep that
     // distinct from interface failure; lwIP retains unsent TCP segments.
     if (sent == -ENOBUFS || sent == -EAGAIN) return ERR_MEM;
@@ -1417,7 +1493,12 @@ static RxBatch xj380_poll_input(struct pbuf *&spare)
         if (frame_len <= 0) {
             return {processed, false};
         }
-        if (spare == NULL || static_cast<unsigned>(frame_len) > sizeof(discard)) continue;
+        if (spare == NULL || static_cast<unsigned>(frame_len) > sizeof(discard))
+        {
+            if (spare == NULL) __atomic_add_fetch(&g_rx_no_buffer, 1ULL, __ATOMIC_RELAXED);
+            else __atomic_add_fetch(&g_rx_oversize, 1ULL, __ATOMIC_RELAXED);
+            continue;
+        }
 
         if (frame_len >= 14 && netserver_trace_allowed())
         {
@@ -1438,9 +1519,11 @@ static RxBatch xj380_poll_input(struct pbuf *&spare)
         // pbuf with the reused &g_netif would otherwise let an old NIC's frame
         // arrive after the active device and its MAC/address have changed.
         LOCK_TCPIP_CORE();
+        note_tcp_wire(rx_buffer, static_cast<unsigned>(frame_len), false, 0);
         err_t input_status = netdev_link_up(g_netdev) ? g_netif.input(packet, &g_netif) : ERR_IF;
         UNLOCK_TCPIP_CORE();
         if (input_status != ERR_OK) {
+            __atomic_add_fetch(&g_rx_input_error, 1ULL, __ATOMIC_RELAXED);
             pbuf_free(packet);
         } else {
             processed = true;
