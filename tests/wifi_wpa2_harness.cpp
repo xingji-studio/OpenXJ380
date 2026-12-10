@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-#include "../kmod/wifi/wpa2.h"
+#include "../kmod/wifi/station_rx.h"
 #include <cassert>
 #include <cstdio>
 #include <cstring>
@@ -125,12 +125,29 @@ int main(int argc, char **argv)
     assert(!receive("peer_ccmp") && !receive("broadcast_ccmp"));
     assert(receive("peer_ccmp_next"));
 
-    assert(!receive("broadcast_rekey") && receive("ap_group1") && output.protected_frame);
+    // Emulate an RX burst during data TX. The first frame after the GTK
+    // update needs the new key and must not be decrypted ahead of the update.
+    assert(!receive("broadcast_rekey"));
+    wifi::StationRxQueue queue;
+    const auto queue_frame = [&](const char *name) {
+        const auto &frame = get(name);
+        assert(queue.mpdus.push(frame.data(), frame.size()));
+    };
+    const auto decode = [&](const uint8_t *frame, size_t bytes, wifi::EthernetFrame &out) {
+        return station.receive(frame, bytes, out);
+    };
+    unsigned forwarded = 0;
+    const auto forward = [&](const wifi::EthernetFrame &) { ++forwarded; return true; };
+    queue_frame("ap_group1");
+    for (unsigned i = 1; i < wifi::StationRxQueue::SERVICE_BATCH; ++i) queue_frame("broadcast_rekey");
+    assert(queue.needs_service() && !queue.service_data(decode, forward) && !forwarded);
+    assert(!queue.needs_service() && queue.mpdus.count == wifi::StationRxQueue::SERVICE_BATCH - 1);
+    assert(queue.next(decode, output) == wifi::RxFrame::Ready && output.protected_frame);
     equal(output.data + 14, output.bytes - 14, "group1");
     assert(station.handle_key(output.data + 14, output.bytes - 14, true, reply));
     assert(reply.protect && !reply.authorizes_port);
     equal(reply.data, reply.bytes, "group2");
-    assert(receive("broadcast_rekey") && output.protected_frame);
+    assert(queue.next(decode, output) == wifi::RxFrame::Ready && output.protected_frame);
     equal(output.data, output.bytes, "broadcast_ethernet");
     assert(handle("group1", true) && handle("group_retry", true) && reply.protect && !reply.authorizes_port);
     equal(reply.data, reply.bytes, "group2_retry");
@@ -165,5 +182,29 @@ int main(int argc, char **argv)
     assert(key(mixed, "mixed_group_retry", true) && !rx(mixed, "tkip_rekey"));
     assert(!key(mixed, "mixed_michael_replacement", true) && rx(mixed, "tkip_rekey_next"));
     equal(output.data, output.bytes, "broadcast_ethernet");
+
+    // A single firmware poll can report more than one software queue of
+    // frames. Service bounded batches and verify forwarding remains FIFO.
+    wifi::StationRxQueue burst;
+    unsigned next = 0;
+    auto decode_data = [](const uint8_t *frame, size_t bytes, wifi::EthernetFrame &out) {
+        assert(bytes == 1);
+        out.data[0] = frame[0];
+        out.data[12] = 0x08;
+        out.data[13] = 0;
+        return true;
+    };
+    auto forward_data = [&](const wifi::EthernetFrame &frame) {
+        assert(frame.data[0] == next++);
+        return true;
+    };
+    for (unsigned i = 0; i < 2 * wifi::TX_RX_SLOTS; ++i)
+    {
+        uint8_t input = uint8_t(i);
+        assert(burst.mpdus.push(&input, sizeof(input)));
+        burst.service_data(decode_data, forward_data);
+    }
+    assert(next == 2 * wifi::TX_RX_SLOTS && !burst.mpdus.dropped &&
+           burst.mpdus.peak_count == wifi::StationRxQueue::SERVICE_BATCH);
     std::puts("WPA2 PBKDF2, four-way and group handshakes, CCMP and TKIP RX, integrity and replay protection: ok");
 }

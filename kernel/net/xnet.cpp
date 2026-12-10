@@ -133,27 +133,28 @@ bool wifi_path_node(vfs_node_t node, const char *path, bool directory)
     return matches;
 }
 
-int ensure_wifi_directory(const char *path, uint16_t mode)
+int check_wifi_directory(const char *path)
 {
     permissions_clear_file_error();
     vfs_node_t node = vfs_open_no_follow(path);
-    int error = node ? 0 : file_error(-ENOENT);
-    if (!node && error == -ENOENT)
-    {
-        permissions_clear_file_error();
-        errno_t result = vfs_mkdir_mode(path, mode, 0, 0);
-        if (result)
-        {
-            error = file_error(-EIO);
-            if (error != -EEXIST) return error;
-        }
-        permissions_clear_file_error();
-        node = vfs_open_no_follow(path);
-    }
     if (!node) return file_error(-ENOENT);
-    bool valid = wifi_path_node(node, path, true);
-    int close_error = vfs_close(node);
-    return !valid ? -ELOOP : close_error ? -EIO : 0;
+    int error = !wifi_path_node(node, path, true) ? -ELOOP :
+                !ext4fs_owns_node(node) ? -EOPNOTSUPP :
+                vfs_is_readonly(node) ? -EROFS : 0;
+    if (vfs_close(node) && !error) error = -EIO;
+    return error;
+}
+
+int ensure_wifi_directory(const char *path, const char *parent)
+{
+    int error = check_wifi_directory(path);
+    if (error != -ENOENT) return error;
+    error = check_wifi_directory(parent);
+    if (error) return error;
+
+    permissions_clear_file_error();
+    if (vfs_mkdir_mode(path, 0755, 0, 0) && file_error(-EIO) != -EEXIST) return file_error(-EIO);
+    return check_wifi_directory(path);
 }
 
 int sync_wifi_directory()
@@ -1310,8 +1311,14 @@ extern "C" int xnet_wifi_profile_save(const uint8_t *ssid, uint8_t ssid_bytes, c
     for (unsigned i = 0; i < ssid_bytes; ++i)
         if (!ssid[i] || ssid[i] == '\r' || ssid[i] == '\n') return -EINVAL;
 
-    int error = ensure_wifi_directory(WIFI_CONFIG_DIR, 0755);
-    if (!error) error = ensure_wifi_directory(WIFI_NETWORK_DIR, 0755);
+    // Check the volume before creating directories or even an empty temporary
+    // credential file. The profile's PMK needs permission enforcement.
+    int error = check_wifi_directory(WIFI_NETWORK_DIR);
+    if (error == -ENOENT)
+    {
+        error = ensure_wifi_directory(WIFI_CONFIG_DIR, "/");
+        if (!error) error = ensure_wifi_directory(WIFI_NETWORK_DIR, WIFI_CONFIG_DIR);
+    }
     if (error) return error;
 
     char data[128] = {};

@@ -277,7 +277,7 @@ void Station8260::receive_frame(const RxMpdu8260 &mpdu)
     const auto *frame = mpdu.frame;
     if ((frame[0] & 0x0f) == 8)
     {
-        if (aid_ && receive_data_) receive_data_(receive_context_, mpdu);
+        if (aid_ && !departure_subtype_ && receive_data_) receive_data_(receive_context_, mpdu);
         return;
     }
     if ((frame[0] & 0x0f) || (frame[1] & 0xc7) || (get_le16(frame + 22) & 0x0f) ||

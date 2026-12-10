@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "control.h"
 #include "station8260.h"
-#include "wpa2.h"
+#include "station_rx.h"
 
 extern "C"
 {
@@ -35,51 +35,7 @@ constexpr uint32_t BAR_BYTES = 0x2000;
 constexpr uint64_t MMIO_FLAGS = PTE_PRESENT | PTE_WRITEABLE | PTE_NO_EXECUTE | (1ULL << 3) | (1ULL << 4);
 constexpr char FIRMWARE_ROOT[] = "/system/firmware/iwlwifi/";
 constexpr char PROFILE_PATH[] = "/config/network/wifi.conf";
-constexpr size_t TX_RX_SLOTS = 32;
 constexpr unsigned CONTROL_LOCK_RETRIES = 4096;
-
-template <size_t Bytes>
-struct FrameQueue
-{
-    struct Frame
-    {
-        size_t bytes;
-        uint8_t data[Bytes];
-    } frames[TX_RX_SLOTS];
-    unsigned read = 0, count = 0, peak_count = 0;
-    uint64_t pushed = 0, dropped = 0;
-
-    bool push(const void *data, size_t bytes)
-    {
-        if (!bytes || bytes > Bytes || count == TX_RX_SLOTS)
-        {
-            ++dropped;
-            return false;
-        }
-        auto &frame = frames[(read + count) % TX_RX_SLOTS];
-        __builtin_memcpy(frame.data, data, bytes);
-        frame.bytes = bytes;
-        ++count;
-        ++pushed;
-        if (count > peak_count) peak_count = count;
-        return true;
-    }
-
-    int pop(void *data, size_t capacity)
-    {
-        if (!count) return 0;
-        const auto &frame = frames[read];
-        read = (read + 1) % TX_RX_SLOTS;
-        --count;
-        if (frame.bytes > capacity)
-        {
-            ++dropped;
-            return -EMSGSIZE;
-        }
-        __builtin_memcpy(data, frame.data, frame.bytes);
-        return int(frame.bytes);
-    }
-};
 
 struct Port
 {
@@ -129,7 +85,6 @@ uint32_t pending;
 XNetWifiConnectDesc pending_connect;
 bool worker_available, recovering;
 bool manual_control;
-uint32_t profile_error;
 uint64_t control_lock_contentions;
 
 // Syscall callbacks must not spin forever behind a wedged driver worker. The
@@ -170,7 +125,6 @@ void publish_profile_status(const Profile &profile);
 void set_profile_error(uint32_t error)
 {
     spin_lock(&control_lock);
-    profile_error = error;
     status.profile_error = error;
     spin_unlock(&control_lock);
 }
@@ -178,7 +132,6 @@ void set_profile_error(uint32_t error)
 void publish_profile_status(const Profile &profile)
 {
     spin_lock(&control_lock);
-    status.profile_error = profile_error;
     status.autoconnect_ssid_bytes = profile.ssid_bytes;
     __builtin_memset(status.autoconnect_ssid, 0, sizeof(status.autoconnect_ssid));
     if (profile.ssid_bytes)
@@ -258,6 +211,7 @@ int submit(Action action, const XNetWifiConnectDesc *request = nullptr)
         {
             pending_connect = *request;
             status.target = target;
+            status.profile_error = XNET_WIFI_PROFILE_ERROR_NONE;
             // Profile persistence is completed by the worker, outside this
             // lock and before the device restarts for the new connection.
         }
@@ -910,20 +864,76 @@ void set_port_link(Port &port, bool online)
     }
 }
 
-void queue_mpdu(void *context, const RxMpdu8260 &mpdu)
-{
-    auto &incoming = *static_cast<FrameQueue<MAX_WIFI_DATA> *>(context);
-    if (!incoming.push(mpdu.frame, mpdu.bytes) && incoming.dropped == 1)
-        write_serial_fmt("wifi: RX MPDU queue full/invalid bytes=%u depth=%u peak=%u dropped=%llu\n",
-                         unsigned(mpdu.bytes), incoming.count, incoming.peak_count,
-                         static_cast<unsigned long long>(incoming.dropped));
-}
-
 struct LinkCounters
 {
     unsigned mpdus, invalid_mpdus, eapol, rejected_keys, key_tx_retries, handshake;
-    unsigned m1, m3, rx, rx_group, rx_dropped, tx, tx_rejected;
+    unsigned m1, m3, rx, rx_group, rx_dropped, rx_early, tx, tx_rejected;
     uint64_t rx_bytes, tx_bytes;
+};
+
+struct LinkReceive
+{
+    LinkReceive(Wpa2 &security, Port &port) : security(security), port(port) {}
+
+    Wpa2 &security;
+    Port &port;
+    StationRxQueue queue;
+    LinkCounters counters = {};
+    bool service_during_poll = false;
+
+    bool decode(const uint8_t *frame, size_t bytes, EthernetFrame &ethernet)
+    {
+        ++counters.mpdus;
+        if (security.receive(frame, bytes, ethernet)) return true;
+        ++counters.invalid_mpdus;
+        return false;
+    }
+
+    bool forward(const EthernetFrame &ethernet)
+    {
+        if (!ethernet.protected_frame) return false;
+        spin_lock(&port.lock);
+        const bool queued = port.rx.push(ethernet.data, ethernet.bytes);
+        spin_unlock(&port.lock);
+        if (queued)
+        {
+            ++counters.rx;
+            if (ethernet.data[0] & 1) ++counters.rx_group;
+            counters.rx_bytes += ethernet.bytes;
+        }
+        else ++counters.rx_dropped;
+        return queued;
+    }
+
+    RxFrame next(EthernetFrame &ethernet)
+    {
+        return queue.next([this](const uint8_t *frame, size_t bytes, EthernetFrame &out) {
+            return decode(frame, bytes, out);
+        }, ethernet);
+    }
+
+    static void receive_mpdu(void *context, const RxMpdu8260 &mpdu)
+    {
+        auto &rx = *static_cast<LinkReceive *>(context);
+        auto &incoming = rx.queue.mpdus;
+        if (!incoming.push(mpdu.frame, mpdu.bytes) && incoming.dropped == 1)
+            write_serial_fmt("wifi: RX MPDU queue full/invalid bytes=%u depth=%u peak=%u dropped=%llu\n",
+                             unsigned(mpdu.bytes), incoming.count, incoming.peak_count,
+                             static_cast<unsigned long long>(incoming.dropped));
+        if (!rx.service_during_poll || !rx.queue.needs_service() || command_pending()) return;
+
+        // RX notifications can arrive in bursts, including while send_frame
+        // is waiting for firmware. Only data forwarding is allowed here:
+        // the callback never polls or submits any firmware work recursively.
+        const bool notify = rx.queue.service_data([&rx](const uint8_t *frame, size_t bytes, EthernetFrame &out) {
+            return rx.decode(frame, bytes, out);
+        }, [&rx](const EthernetFrame &ethernet) {
+            const bool queued = rx.forward(ethernet);
+            if (queued) ++rx.counters.rx_early;
+            return queued;
+        });
+        if (notify) netdev_notify_rx(rx.port.netdev);
+    }
 };
 
 struct QueueSnapshot
@@ -952,10 +962,11 @@ void log_link_counters(const char *when, uint64_t elapsed_us, const LinkCounters
                      when, static_cast<unsigned long long>(elapsed_us / 1000), link.handshake,
                      link.mpdus, link.invalid_mpdus, link.eapol, link.m1, link.m3,
                      link.rejected_keys, link.key_tx_retries);
-    write_serial_fmt("wifi: %s Ethernet RX=%u/%llu B group=%u driver_RX_drop=%u TX=%u/%llu B "
+    write_serial_fmt("wifi: %s Ethernet RX=%u/%llu B group=%u driver_RX_drop=%u early_RX=%u TX=%u/%llu B "
                      "TX_rejected=%u\n",
                      when, link.rx, static_cast<unsigned long long>(link.rx_bytes), link.rx_group,
-                     link.rx_dropped, link.tx, static_cast<unsigned long long>(link.tx_bytes), link.tx_rejected);
+                     link.rx_dropped, link.rx_early, link.tx, static_cast<unsigned long long>(link.tx_bytes),
+                     link.tx_rejected);
     write_serial_fmt("wifi: %s MPDU_queue depth=%u peak=%u pushed=%llu dropped=%llu "
                      "Ethernet_RX_queue depth=%u peak=%u pushed=%llu dropped=%llu "
                      "Ethernet_TX_queue depth=%u peak=%u pushed=%llu dropped=%llu\n",
@@ -979,12 +990,14 @@ BootError send_eapol(Station8260 &station, Wpa2 &security, const uint8_t *mac, c
     return bytes ? station.send(mpdu, bytes) : BootError::WpaFailed;
 }
 
-BootError run_link(Device &device, PcieTransport &transport, Station8260 &station, FrameQueue<MAX_WIFI_DATA> &incoming,
-                   const Nvm8260 &nvm, const AccessPoint8260 &ap, Wpa2 &security, LinkCounters &link,
-                   Profile *save_profile, bool forget_profile)
+BootError run_link(Device &device, PcieTransport &transport, Station8260 &station, LinkReceive &receive,
+                   const Nvm8260 &nvm, const AccessPoint8260 &ap, Profile *save_profile, bool forget_profile)
 {
     const uint64_t start = transport.now_us();
-    auto &port = *device.port;
+    auto &port = receive.port;
+    auto &security = receive.security;
+    auto &link = receive.counters;
+    auto &incoming = receive.queue.mpdus;
     bool online = false;
     uint64_t authorized_at = 0;
     uint64_t next_report = 0;
@@ -996,7 +1009,9 @@ BootError run_link(Device &device, PcieTransport &transport, Station8260 &statio
             log_link_counters("link exit", transport.now_us() - start, link, incoming, port);
             return BootError::None;
         }
+        receive.service_during_poll = online;
         auto error = station.poll();
+        receive.service_during_poll = false;
         if (error == BootError::Disconnected)
         {
             const uint8_t departure = station.departure_subtype();
@@ -1026,14 +1041,9 @@ BootError run_link(Device &device, PcieTransport &transport, Station8260 &statio
         bool notify = false;
         for (unsigned i = 0; i < TX_RX_SLOTS; ++i)
         {
-            int bytes = incoming.pop(frame, sizeof(frame));
-            if (bytes <= 0) break;
-            ++link.mpdus;
-            if (!security.receive(frame, size_t(bytes), ethernet))
-            {
-                ++link.invalid_mpdus;
-                continue;
-            }
+            const auto next = receive.next(ethernet);
+            if (next == RxFrame::Empty) break;
+            if (next == RxFrame::Invalid) continue;
             if (get_be16(ethernet.data + 12) == EAPOL_ETHERTYPE)
             {
                 ++link.eapol;
@@ -1087,7 +1097,6 @@ BootError run_link(Device &device, PcieTransport &transport, Station8260 &statio
                             xnet_wifi_profile_forget();
                         if (!result)
                         {
-                            profile_error = XNET_WIFI_PROFILE_ERROR_NONE;
                             if (save_profile)
                             {
                                 publish_profile_status(*save_profile);
@@ -1102,8 +1111,11 @@ BootError run_link(Device &device, PcieTransport &transport, Station8260 &statio
                         }
                         else
                         {
-                            write_serial_fmt("wifi: automatic connection profile save failed (%d)\n", result);
-                            set_profile_error(XNET_WIFI_PROFILE_ERROR_STORAGE);
+                            write_serial_fmt("wifi: automatic connection profile %s failed (%d)\n",
+                                             save_profile ? "save" : "removal", result);
+                            set_profile_error(result == -EOPNOTSUPP || result == -EROFS ?
+                                              XNET_WIFI_PROFILE_ERROR_UNSUPPORTED_FS :
+                                              XNET_WIFI_PROFILE_ERROR_STORAGE);
                         }
                         if (save_profile)
                         {
@@ -1120,20 +1132,7 @@ BootError run_link(Device &device, PcieTransport &transport, Station8260 &statio
                                      unsigned(ap.channel));
                 }
             }
-            else if (online && ethernet.protected_frame)
-            {
-                spin_lock(&port.lock);
-                const bool queued = port.rx.push(ethernet.data, ethernet.bytes);
-                spin_unlock(&port.lock);
-                notify |= queued;
-                if (queued)
-                {
-                    ++link.rx;
-                    if (ethernet.data[0] & 1) ++link.rx_group;
-                    link.rx_bytes += ethernet.bytes;
-                }
-                else ++link.rx_dropped;
-            }
+            else if (online) notify |= receive.forward(ethernet);
         }
         if (notify) netdev_notify_rx(port.netdev);
 
@@ -1152,7 +1151,9 @@ BootError run_link(Device &device, PcieTransport &transport, Station8260 &statio
                 log_link_counters("link exit", now - start, link, incoming, port);
                 return BootError::WpaFailed;
             }
+            receive.service_during_poll = true;
             error = station.send(frame, bytes);
+            receive.service_during_poll = false;
             if (error == BootError::None)
             {
                 ++link.tx;
@@ -1260,18 +1261,17 @@ uint32_t scan_and_connect(Device &device, PcieTransport &transport, Boot8260 &bo
         write_serial_fmt("wifi: %s: could not register Ethernet service with XNet\n", device.model->name);
         return XNET_WIFI_ERROR_DRIVER;
     }
-    FrameQueue<MAX_WIFI_DATA> incoming;
-    incoming.read = incoming.count = 0;
+    LinkReceive receive(security, *device.port);
     Station8260 station(boot, transport, nvm, *ap);
-    error = station.associate(firmware, security.association_rsn(), WPA2_RSN_IE_BYTES, queue_mpdu, &incoming);
+    error = station.associate(firmware, security.association_rsn(), WPA2_RSN_IE_BYTES, LinkReceive::receive_mpdu,
+                              &receive);
     const char *step = station.step();
     if (error == BootError::None && !command_pending())
     {
         write_serial_fmt("wifi: station associated; starting WPA2 (pairwise CCMP, group %s)\n",
                          security.group_cipher() == Wpa2GroupCipher::Tkip ? "TKIP" : "CCMP");
         step = "WPA2 station";
-        LinkCounters link = {};
-        error = run_link(device, transport, station, incoming, nvm, *ap, security, link,
+        error = run_link(device, transport, station, receive, nvm, *ap,
                          save_profile ? &profile_to_save : nullptr, forget_profile);
     }
     // Registration can select the first netdev before association completes.

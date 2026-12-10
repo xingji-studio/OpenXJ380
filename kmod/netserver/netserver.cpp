@@ -310,6 +310,9 @@ static err_t xj380_linkoutput(struct netif *netif, struct pbuf *p)
     }
 
     int sent = dev->send(dev->desc, frame, length);
+    // The driver can be up but temporarily out of TX slots. Keep that
+    // distinct from interface failure; lwIP retains unsent TCP segments.
+    if (sent == -ENOBUFS || sent == -EAGAIN) return ERR_MEM;
     return sent == length ? ERR_OK : ERR_IF;
 }
 
