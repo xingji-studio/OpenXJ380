@@ -17,22 +17,15 @@ struct FrameQueue
         size_t bytes;
         uint8_t data[Bytes];
     } frames[Slots];
-    unsigned read = 0, count = 0, peak_count = 0;
-    uint64_t pushed = 0, dropped = 0;
+    unsigned read = 0, count = 0;
 
     bool push(const void *data, size_t bytes)
     {
-        if (!bytes || bytes > Bytes || count == Slots)
-        {
-            ++dropped;
-            return false;
-        }
+        if (!bytes || bytes > Bytes || count == Slots) return false;
         auto &frame = frames[(read + count) % Slots];
         __builtin_memcpy(frame.data, data, bytes);
         frame.bytes = bytes;
         ++count;
-        ++pushed;
-        if (count > peak_count) peak_count = count;
         return true;
     }
 
@@ -42,11 +35,7 @@ struct FrameQueue
         const auto &frame = frames[read];
         read = (read + 1) % Slots;
         --count;
-        if (frame.bytes > capacity)
-        {
-            ++dropped;
-            return -EMSGSIZE;
-        }
+        if (frame.bytes > capacity) return -EMSGSIZE;
         __builtin_memcpy(data, frame.data, frame.bytes);
         return int(frame.bytes);
     }

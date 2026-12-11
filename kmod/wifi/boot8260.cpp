@@ -691,32 +691,20 @@ bool Boot8260::handle_tx_reply(const RxNotification &packet)
 {
     if (packet.id != IWM_TX_CMD || packet.sequence >> 8 != STATION_QUEUE) return false;
     const uint8_t index = uint8_t(packet.sequence);
-    if (!tx_pending_ || uint8_t(index + 1) != tx_cursor_)
-    {
-        ++tx_radio_.unexpected;
-        return true;
-    }
+    if (!tx_pending_ || uint8_t(index + 1) != tx_cursor_) return true;
 
     // One non-aggregated MPDU, followed by the scheduler's next sequence number.
     constexpr unsigned status_offset = 36, ssn_offset = 40;
     if (packet.bytes < ssn_offset + 4 || packet.data[0] != 1 || uint8_t(read32(packet.data + ssn_offset)) != tx_cursor_)
     {
-        ++tx_radio_.malformed;
         commands_ready_ = tx_ready_ = false;
         tx_result_ = BootError::MalformedRx;
     }
     else
     {
         unsigned status = packet.data[status_offset] & IWM_TX_STATUS_MSK;
-        ++tx_radio_.replied;
-        tx_radio_.last_status = status;
         tx_result_ = status == IWM_TX_STATUS_SUCCESS || status == IWM_TX_STATUS_DIRECT_DONE ?
                          BootError::None : BootError::TxRejected;
-        if (tx_result_ == BootError::TxRejected)
-        {
-            ++tx_radio_.rejected;
-            tx_radio_.last_rejected = status;
-        }
     }
     tx_pending_ = false;
     return true;

@@ -30,8 +30,7 @@ struct RxMpdu8260
 
 // The first four bits correspond to CCK; the rest are OFDM in firmware order.
 inline constexpr uint8_t LEGACY_RATES_500_KBPS[] = {2, 4, 11, 22, 12, 18, 24, 36, 48, 72, 96, 108};
-enum class MpduReject8260 : uint8_t { None, Format, Crc, Overrun };
-bool decode_mpdu8260(const RxNotification &packet, RxMpdu8260 &mpdu, MpduReject8260 *reject = nullptr);
+bool decode_mpdu8260(const RxNotification &packet, RxMpdu8260 &mpdu);
 bool decode_beacon8260(const RxMpdu8260 &mpdu, uint8_t channel, uint32_t device_timestamp, AccessPoint8260 &point);
 
 enum class BeaconReject8260 : uint8_t

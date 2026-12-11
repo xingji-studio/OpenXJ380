@@ -8,8 +8,6 @@ struct NativeSocket
     uint32_t            state, family, transport, shutdown;
     int64_t             connection_result;
     bool                eof;
-    uint64_t            read_bytes, last_read_ns, report_ns;
-    unsigned            read_waits;
 };
 struct NativeDns
 {
@@ -291,112 +289,6 @@ static int64_t native_send(void *impl, const void *data, uint32_t bytes, const X
     return error == ERR_OK ? int64_t(bytes) : xj380_err_to_errno(error);
 }
 
-static void native_receive_diagnostics(NativeSocket &socket, int64_t result)
-{
-    if (result <= 0 && result != -EAGAIN) return;
-    const auto now = bootNanoTime();
-    if (result > 0 || !socket.last_read_ns)
-    {
-        if (result > 0) socket.read_bytes += uint64_t(result);
-        socket.last_read_ns = now;
-        socket.read_waits = 0;
-        socket.report_ns = now + 3000000000ULL;
-        return;
-    }
-    ++socket.read_waits;
-    if (now < socket.report_ns) return;
-    auto next = __atomic_load_n(&g_next_tcp_report_ns, __ATOMIC_RELAXED);
-    if (now < next || !__atomic_compare_exchange_n(&g_next_tcp_report_ns, &next, now + 200000000ULL, false,
-                                                  __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return;
-    socket.report_ns = now + 5000000000ULL;
-
-    struct Snapshot
-    {
-        unsigned local, remote, state, flags, family;
-        unsigned rcv_nxt, rcv_wnd, announced, right_edge, ooseq, ooseq_bytes, refused, mss, scale;
-        unsigned snd_nxt, snd_ack, snd_wnd, cwnd, snd_qlen, unsent, unacked, dupacks, retransmits;
-        int rto, rtime, pending_err;
-        bool queued;
-        TcpWireFlow wire;
-        stats_proto tcp, ip;
-    } s {};
-    LOCK_TCPIP_CORE();
-    const auto *conn = socket.socket.conn;
-    const auto *pcb = conn->pcb.tcp;
-    if (pcb && pcb->state != LISTEN)
-    {
-        s.local = pcb->local_port;
-        s.remote = pcb->remote_port;
-        s.family = IP_IS_V6(&pcb->remote_ip) ? 6 : 4;
-        s.state = pcb->state;
-        s.flags = pcb->flags;
-        s.rcv_nxt = pcb->rcv_nxt;
-        s.rcv_wnd = pcb->rcv_wnd;
-        s.announced = pcb->rcv_ann_wnd;
-        s.right_edge = pcb->rcv_ann_right_edge;
-        s.scale = pcb->rcv_scale;
-        s.mss = pcb->mss;
-        s.refused = pcb->refused_data ? pcb->refused_data->tot_len : 0;
-#if TCP_QUEUE_OOSEQ
-        if (pcb->ooseq)
-        {
-            // tcp_input has already converted queued headers to host order.
-            s.ooseq = pcb->ooseq->tcphdr->seqno;
-            s.ooseq_bytes = pcb->ooseq->len;
-        }
-#endif
-        s.snd_nxt = pcb->snd_nxt;
-        s.snd_ack = pcb->lastack;
-        s.snd_wnd = pcb->snd_wnd;
-        s.cwnd = pcb->cwnd;
-        s.snd_qlen = pcb->snd_queuelen;
-        s.unsent = pcb->unsent ? pcb->unsent->len : 0;
-        s.unacked = pcb->unacked ? pcb->unacked->len : 0;
-        s.dupacks = pcb->dupacks;
-        s.retransmits = pcb->nrtx;
-        s.rto = pcb->rto;
-        s.rtime = pcb->rtime;
-        s.pending_err = conn->pending_err;
-        s.queued = xj380_mbox_has_data(&socket.socket.conn->recvmbox);
-        const auto *flow = tcp_wire_flow(s.local, s.remote, s.family, false);
-        if (flow) s.wire = *flow;
-        s.tcp = lwip_stats.tcp;
-        s.ip = s.family == 6 ? lwip_stats.ip6 : lwip_stats.ip;
-    }
-    UNLOCK_TCPIP_CORE();
-    if (!s.local) return;
-
-    netserver_log("tcp-diag: t_ms=%llu local=%u peer=%u ip=%u gap_ms=%llu reads=%llu waits=%u q=%u pbuf=%u err=%d "
-                  "state=%u flags=0x%x mss=%u rcv_nxt=%u wnd=%u ann=%u edge=%u scale=%u ooseq=%u/%u refused=%u\n",
-                  (unsigned long long)(now / 1000000), s.local, s.remote, s.family,
-                  (unsigned long long)((now - socket.last_read_ns) / 1000000),
-                  (unsigned long long)socket.read_bytes, socket.read_waits, unsigned(s.queued),
-                  socket.socket.rx_buf ? unsigned(socket.socket.rx_buf->tot_len) : 0, s.pending_err,
-                  s.state, s.flags, s.mss, s.rcv_nxt, s.rcv_wnd, s.announced, s.right_edge, s.scale,
-                  s.ooseq, s.ooseq_bytes, s.refused);
-    netserver_log("tcp-diag: local=%u send nxt=%u ack=%u wnd=%u cwnd=%u qlen=%u unsent=%u unacked=%u "
-                  "dup=%u retransmit=%u rto_ticks=%d rt_ticks=%d\n",
-                  s.local, s.snd_nxt, s.snd_ack, s.snd_wnd, s.cwnd, s.snd_qlen, s.unsent, s.unacked,
-                  s.dupacks, s.retransmits, s.rto, s.rtime);
-    netserver_log("tcp-diag: local=%u stack_tcp rx=%u tx=%u drop=%u checksum=%u len=%u mem=%u proto=%u opts=%u "
-                  "stack_ip drop=%u checksum=%u len=%u frame alloc=%llu oversize=%llu input_err=%llu\n",
-                  s.local, s.tcp.recv, s.tcp.xmit, s.tcp.drop, s.tcp.chkerr,
-                  s.tcp.lenerr, s.tcp.memerr, s.tcp.proterr, s.tcp.opterr, s.ip.drop, s.ip.chkerr, s.ip.lenerr,
-                  (unsigned long long)__atomic_load_n(&g_rx_no_buffer, __ATOMIC_RELAXED),
-                  (unsigned long long)__atomic_load_n(&g_rx_oversize, __ATOMIC_RELAXED),
-                  (unsigned long long)__atomic_load_n(&g_rx_input_error, __ATOMIC_RELAXED));
-    const auto &w = s.wire;
-    netserver_log("tcp-diag: local=%u wire rx=%u data=%u tx=%u tx_bad=%u "
-                  "rx_ms=%llu seq=%u ack=%u wnd=%u flags=0x%x bytes=%u "
-                  "data_ms=%llu seq=%u bytes=%u tx_ms=%llu seq=%u ack=%u wnd=%u flags=0x%x bytes=%u result=%d\n",
-                  s.local, w.received, w.with_data, w.sent, w.tx_failed,
-                  (unsigned long long)w.rx.ms, w.rx.tcp.seq, w.rx.tcp.ack, unsigned(w.rx.tcp.window),
-                  unsigned(w.rx.tcp.flags), unsigned(w.rx.tcp.bytes), (unsigned long long)w.payload.ms,
-                  w.payload.tcp.seq, unsigned(w.payload.tcp.bytes), (unsigned long long)w.tx.ms,
-                  w.tx.tcp.seq, w.tx.tcp.ack, unsigned(w.tx.tcp.window), unsigned(w.tx.tcp.flags),
-                  unsigned(w.tx.tcp.bytes), w.tx.status);
-}
-
 static int64_t native_receive(void *impl, void *data, uint32_t capacity, XNetDatagramInfo *info)
 {
     auto *socket = static_cast<NativeSocket *>(impl);
@@ -404,7 +296,6 @@ static int64_t native_receive(void *impl, void *data, uint32_t capacity, XNetDat
     {
         // Bound the receive by the request capacity and drain already queued data in one worker pass.
         int64_t result = xj380_socket_read_impl(&socket->socket, data, capacity, O_NONBLOCK, true);
-        if (capacity) native_receive_diagnostics(*socket, result);
         if (!result && capacity) socket->eof = true;
         return result;
     }

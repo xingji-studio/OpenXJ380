@@ -60,12 +60,6 @@ struct RxNotification
     uint32_t bytes;
 };
 
-struct TxRadio8260
-{
-    unsigned replied, rejected, unexpected, malformed;
-    unsigned last_status, last_rejected;
-};
-
 struct CommandReply
 {
     void *data;
@@ -139,7 +133,6 @@ public:
     HardwareError hardware_error() const { return hardware_error_; }
     const BootProgress8260 &progress() const { return progress_; }
     const CommandTrace8260 &last_command() const { return last_command_; }
-    const TxRadio8260 &tx_radio() const { return tx_radio_; }
     // Read at failure, before shutdown clears the device's boot state.
     BootRegisters8260 registers();
 
@@ -172,7 +165,6 @@ private:
     AliveInfo alive_ = {};
     BootProgress8260 progress_ = {};
     CommandTrace8260 last_command_ = {};
-    TxRadio8260 tx_radio_ = {};
     uint32_t alive_bytes_ = 0;
     uint16_t alive_status_ = 0;
     HardwareError hardware_error_ = HardwareError::None;

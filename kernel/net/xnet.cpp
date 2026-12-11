@@ -1374,26 +1374,9 @@ int copy_result(Job *j)
 int64_t wifi_control_syscall(const XNetCall &call, page_directory_t *image)
 {
     const uint32_t operation = call.operation;
-    const bool traced = operation != XNET_OP_WIFI_STATUS;
-    if (traced) write_serial_fmt("xnet: wifi control entered operation=%u\n", unsigned(operation));
-    if (traced) write_serial_fmt("xnet: wifi validate begin operation=%u\n", unsigned(operation));
-    if (int error = validate_call(call))
-    {
-        if (traced) write_serial_fmt("xnet: wifi validate failed operation=%u result=%d\n", unsigned(operation), error);
-        return error;
-    }
-    if (traced) write_serial_fmt("xnet: wifi permission check begin operation=%u\n", unsigned(operation));
-    if (operation != XNET_OP_WIFI_STATUS && !permissions_have(XPERM_CS))
-    {
-        if (traced) write_serial_fmt("xnet: wifi permission check denied operation=%u\n", unsigned(operation));
-        return -EACCES;
-    }
-    if (traced) write_serial_fmt("xnet: wifi permission check passed operation=%u\n", unsigned(operation));
-    if (!__atomic_load_n(&wifi_registered, __ATOMIC_ACQUIRE))
-    {
-        if (traced) write_serial_fmt("xnet: wifi provider unavailable operation=%u\n", unsigned(operation));
-        return -ENODEV;
-    }
+    if (int error = validate_call(call)) return error;
+    if (operation != XNET_OP_WIFI_STATUS && !permissions_have(XPERM_CS)) return -EACCES;
+    if (!__atomic_load_n(&wifi_registered, __ATOMIC_ACQUIRE)) return -ENODEV;
 
     switch (operation)
     {
@@ -1413,24 +1396,13 @@ int64_t wifi_control_syscall(const XNetCall &call, page_directory_t *image)
     case XNET_OP_WIFI_DISCONNECT: return wifi_provider.disconnect();
     case XNET_OP_WIFI_CONNECT:
     {
-        write_serial_fmt("xnet: Wi-Fi connect request copy begin\n");
         XNetWifiConnectDesc request = {};
-        if (!copy_from_user_pagedir(image, &request, (void *)call.input, sizeof(request)))
-        {
-            write_serial_fmt("xnet: Wi-Fi connect request copy failed\n");
-            return -EFAULT;
-        }
-        write_serial_fmt("xnet: Wi-Fi connect request copied bytes=%u flags=%u\n",
-                         unsigned(request.password_bytes), unsigned(request.reserved));
+        if (!copy_from_user_pagedir(image, &request, (void *)call.input, sizeof(request))) return -EFAULT;
         int result = -EINVAL;
         if (request.size == sizeof(request) && request.version == XNET_ABI_VERSION)
-        {
-            write_serial_fmt("xnet: Wi-Fi provider connect begin\n");
             result = wifi_provider.connect(&request);
-        }
         volatile uint8_t *password = request.password;
         for (unsigned i = 0; i < sizeof(request.password); ++i) password[i] = 0;
-        write_serial_fmt("xnet: Wi-Fi connect callback returned result=%d\n", result);
         return result;
     }
     default: return -ENOSYS;
@@ -1654,38 +1626,16 @@ int64_t xnet_syscall(uint64_t address)
 {
     tcb_t task    = get_current_task();
     pcb_t process = task ? task->parent_group : NULL;
-    if (!process || !process->pagedir)
-    {
-        write_serial_fmt("xnet: user request has no process address space\n");
-        return -EFAULT;
-    }
+    if (!process || !process->pagedir) return -EFAULT;
     page_directory_t *image = process->pagedir;
     XNetCall call;
-    if (!copy_from_user_pagedir(image, &call, (void *)address, sizeof(call)))
-    {
-        write_serial_fmt("xnet: user request copy failed\n");
-        return -EFAULT;
-    }
-    // This entry also serves high-frequency socket reads, writes and polling.
-    // Keep the connection setup milestones without filling the log with data I/O.
-    const bool wifi = call.operation >= XNET_OP_WIFI_STATUS && call.operation <= XNET_OP_WIFI_DISCONNECT;
-    const bool traced = wifi && call.operation != XNET_OP_WIFI_STATUS;
-    if (traced) write_serial_fmt("xnet: request copied operation=%u\n", unsigned(call.operation));
-    const int state = __atomic_load_n(&worker_state, __ATOMIC_ACQUIRE);
-    if (state != 2)
-    {
-        if (traced) write_serial_fmt("xnet: worker unavailable state=%d operation=%u\n", state,
-                                     unsigned(call.operation));
-        return -ENODEV;
-    }
+    if (!copy_from_user_pagedir(image, &call, (void *)address, sizeof(call))) return -EFAULT;
+    if (__atomic_load_n(&worker_state, __ATOMIC_ACQUIRE) != 2) return -ENODEV;
     // Wi-Fi provider callbacks only copy state or enqueue a command. Keep them
     // out of the XNet worker queue so a long radio/network operation cannot
     // block the control-panel thread while it submits a request.
-    if (wifi)
-    {
-        if (traced) write_serial_fmt("xnet: direct Wi-Fi dispatch operation=%u\n", unsigned(call.operation));
+    if (call.operation >= XNET_OP_WIFI_STATUS && call.operation <= XNET_OP_WIFI_DISCONNECT)
         return wifi_control_syscall(call, image);
-    }
     if (call.operation == XNET_OP_WAIT && !call.count && !call.io.timeout_ms)
     {
         // A zero-timeout wait without watched objects only checks cancellation.

@@ -467,25 +467,16 @@ size_t Wpa2::transmit(const uint8_t *ethernet, size_t bytes, bool protect, uint8
     return HEADER_80211 + CCMP_HEADER_BYTES + payload_bytes + CCMP_TAG_BYTES;
 }
 
-bool Wpa2::receive(const uint8_t *frame, size_t bytes, EthernetFrame &ethernet, DataReject *reject)
+bool Wpa2::receive(const uint8_t *frame, size_t bytes, EthernetFrame &ethernet)
 {
     ethernet.bytes = 0;
-    if (reject) *reject = DataReject::Format;
     if (!frame || bytes < HEADER_80211 + SNAP_BYTES || bytes > MAX_WIFI_DATA ||
         (frame[0] != 0x08 && frame[0] != 0x88) || (frame[1] & 0x87) != 0x02 || (frame[16] & 1) ||
-        (frame[22] & 0x0f)) return false;
+        (frame[22] & 0x0f) || !same_mac(frame + 10, bssid_)) return false;
     const bool multicast = frame[4] & 1;
-    if (!same_mac(frame + 10, bssid_) || (!multicast && !same_mac(frame + 4, mac_)))
-    {
-        if (reject) *reject = DataReject::OtherAddress;
-        return false;
-    }
+    if (!multicast && !same_mac(frame + 4, mac_)) return false;
     const bool qos = frame[0] == 0x88;
-    if (qos && (frame[HEADER_80211] & 0x80))
-    {
-        if (reject) *reject = DataReject::Aggregate; // No A-MSDU in the legacy association.
-        return false;
-    }
+    if (qos && (frame[HEADER_80211] & 0x80)) return false; // No A-MSDU in the legacy association.
     size_t header = HEADER_80211 + (qos ? 2 : 0);
     size_t payload_bytes = bytes - header;
     const auto *llc = frame + header;
@@ -514,19 +505,11 @@ bool Wpa2::receive(const uint8_t *frame, size_t bytes, EthernetFrame &ethernet, 
             pn = packet_number(llc, 4);
         }
         payload_bytes -= iv_bytes + trailer_bytes;
-        if (payload_bytes > sizeof(plain)) return false;
-        if (!key.installed || pn <= last_pn)
-        {
-            if (reject) *reject = key.installed ? DataReject::Replay : DataReject::Key;
-            return false;
-        }
+        if (!key.installed || pn <= last_pn || payload_bytes > sizeof(plain)) return false;
         const auto *data = llc + iv_bytes;
         if (tkip ? !tkip_decrypt_group(key.data, frame, header, pn, payload_bytes, plain) :
                    !ccmp(false, key.data, frame, header, pn, data, payload_bytes, plain, data + payload_bytes))
-        {
-            if (reject) *reject = DataReject::Integrity;
             return false;
-        }
         last_pn = pn;
         llc = plain;
     }
@@ -540,7 +523,6 @@ bool Wpa2::receive(const uint8_t *frame, size_t bytes, EthernetFrame &ethernet, 
     __builtin_memcpy(ethernet.data + 12, llc + sizeof(SNAP_PREFIX), payload_bytes - sizeof(SNAP_PREFIX));
     ethernet.bytes = ETHERNET_HEADER + payload_bytes - SNAP_BYTES;
     ethernet.protected_frame = protected_frame;
-    if (reject) *reject = DataReject::None;
     return true;
 }
 }

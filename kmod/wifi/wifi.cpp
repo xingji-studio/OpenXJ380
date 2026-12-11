@@ -85,7 +85,6 @@ uint32_t pending;
 XNetWifiConnectDesc pending_connect;
 bool worker_available, recovering;
 bool manual_control;
-uint64_t control_lock_contentions;
 
 // Syscall callbacks must not spin forever behind a wedged driver worker. The
 // regular worker paths retain the normal lock; user-triggered callbacks use a
@@ -110,14 +109,6 @@ bool try_control_lock()
     }
 
     return false;
-}
-
-void report_control_lock_contention(const char *operation)
-{
-    uint64_t count = __atomic_add_fetch(&control_lock_contentions, 1, __ATOMIC_RELAXED);
-    if (count <= 8 || !(count & (count - 1)))
-        write_serial_fmt("wifi: %s callback deferred: control lock busy retries=%u total=%llu\n", operation,
-                         CONTROL_LOCK_RETRIES, static_cast<unsigned long long>(count));
 }
 
 void publish_profile_status(const Profile &profile);
@@ -165,11 +156,7 @@ void set_state(uint32_t state, uint32_t error = 0, const XNetWifiAccessPoint *ta
 
 int wifi_status(XNetWifiStatus *out)
 {
-    if (!try_control_lock())
-    {
-        report_control_lock_contention("status");
-        return -EAGAIN;
-    }
+    if (!try_control_lock()) return -EAGAIN;
     *out = status;
     spin_unlock(&control_lock);
     return 0;
@@ -178,12 +165,7 @@ int wifi_status(XNetWifiStatus *out)
 int submit(Action action, const XNetWifiConnectDesc *request = nullptr)
 {
     int error = 0;
-    if (!try_control_lock())
-    {
-        report_control_lock_contention(action == Action::Connect ? "connect" :
-                                       action == Action::Scan ? "scan" : "disconnect");
-        return -EAGAIN;
-    }
+    if (!try_control_lock()) return -EAGAIN;
     auto state = status.state;
     XNetWifiAccessPoint target = {};
     if (state == XNET_WIFI_UNSUPPORTED) error = -EOPNOTSUPP;
@@ -438,27 +420,6 @@ const char *image_name(ImageType image)
     return image == ImageType::Init ? "INIT" : image == ImageType::Runtime ? "runtime" : "WoWLAN";
 }
 
-void log_boot_progress(void *, const BootProgress8260 &progress)
-{
-    const char *image = image_name(progress.image);
-    switch (progress.stage)
-    {
-    case BootStage8260::Revision:
-        write_serial_fmt("wifi: %s silicon: CSR_HW_REV=%08x AUX_MISC=%08x MAC step=%u dash=0 HW_IF_CONFIG=%08x\n",
-                         image, progress.revision, progress.aux_misc, progress.mac_step, progress.interface_config);
-        break;
-    case BootStage8260::Transfer:
-        write_serial_fmt("wifi: %s firmware CPU%u section=%u destination=%08x bytes=%u\n",
-                         image, progress.cpu, progress.section, progress.destination, progress.bytes);
-        break;
-    case BootStage8260::Ready:
-        write_serial_fmt("wifi: %s ALIVE received\n", image);
-        break;
-    default:
-        break;
-    }
-}
-
 void log_attempt_failure(const Device &device, Boot8260 &boot)
 {
     const auto &progress = boot.progress();
@@ -581,7 +542,6 @@ bool prepare_pci(Device &device)
                     delay_us(nullptr, 10000);
                     if (config_read(pci, pos + 4) & 3) return false;
                 }
-                write_serial_fmt("wifi: PCI PMCSR=%04x\n", config_read(pci, pos + 4) & 0xffffU);
                 break;
             }
             case PCI_CAP_ID_MSI:
@@ -612,9 +572,6 @@ bool prepare_pci(Device &device)
         const auto bridge = device.bridge_path.hops[i];
         uint32_t before = 0, after = 0;
         const bool enabled = enable_pci_bridge_master(config, bridge, before, after);
-        write_serial_fmt("wifi: PCIe bridge %04x:%02x:%02x.%u bus master command/status %08x -> %08x\n",
-                         unsigned(pci.segment), unsigned(bridge.bus), unsigned(bridge.slot),
-                         unsigned(bridge.function), before, after);
         if (!enabled) return false;
     }
 
@@ -624,7 +581,6 @@ bool prepare_pci(Device &device)
     if (retry == 0xffffffffU) return false;
     if (retry & PCI_RETRY_TIMEOUT_MASK) config_write(pci, PCI_RETRY_TIMEOUT_DWORD, retry & ~PCI_RETRY_TIMEOUT_MASK);
     const auto retry_after = config_read(pci, PCI_RETRY_TIMEOUT_DWORD);
-    write_serial_fmt("wifi: PCI retry timeout %02x -> %02x\n", (retry >> 8) & 0xff, (retry_after >> 8) & 0xff);
     if (retry_after == 0xffffffffU) return false;
 
     page_map_range(get_current_directory(), address, bar.address, BAR_BYTES, MMIO_FLAGS);
@@ -632,13 +588,7 @@ bool prepare_pci(Device &device)
     constexpr uint16_t enable = PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER | PCI_RCMD_DISABLE_INTR;
     config_write(pci, PCI_CONF_COMMAND, command | enable);
     status = config_read(pci, PCI_CONF_COMMAND);
-    if (status != 0xffffffffU && (status & enable) == enable)
-    {
-        write_serial_fmt("wifi: PCI command/status=%08x BAR0=%llx size=%llx\n", status,
-                         (unsigned long long)bar.address, (unsigned long long)bar.size);
-        log_pcie_path(device, "before firmware");
-        return true;
-    }
+    if (status != 0xffffffffU && (status & enable) == enable) return true;
     if (status != 0xffffffffU) config_write(pci, PCI_CONF_COMMAND, command);
     return false;
 }
@@ -663,12 +613,7 @@ uint8_t *read_firmware(const Model &model, FirmwareView &view)
     if (read_ok)
     {
         auto error = parse_firmware(buffer, bytes, model, &view);
-        if (error == FirmwareError::None)
-        {
-            write_serial_fmt("wifi: firmware=%s version=%08x build=%08x bytes=%zu CPUs=%u PHY=%08x\n",
-                             model.firmware, view.version, view.build, bytes, view.cpus, view.phy_config);
-            return buffer;
-        }
+        if (error == FirmwareError::None) return buffer;
         write_serial_fmt("wifi: %s: invalid firmware: %s\n", model.name, firmware_error_string(error));
     }
     else write_serial_fmt("wifi: %s: could not read %s (%zu bytes)\n", model.name, path, bytes);
@@ -860,15 +805,6 @@ void set_port_link(Port &port, bool online)
     }
 }
 
-struct LinkCounters
-{
-    unsigned mpdus, invalid_mpdus, eapol, rejected_keys, key_tx_retries, handshake;
-    unsigned m1, m3, rx, rx_group, rx_dropped, rx_early, tx, tx_rejected;
-    uint64_t rx_bytes, tx_bytes, tx_service_us, tx_max_us;
-    unsigned tx_samples, tx_over_4ms;
-    unsigned rejected_data[static_cast<unsigned>(DataReject::Count)];
-};
-
 struct LinkReceive
 {
     LinkReceive(Wpa2 &security, Port &port) : security(security), port(port) {}
@@ -876,18 +812,7 @@ struct LinkReceive
     Wpa2 &security;
     Port &port;
     StationRxQueue queue;
-    LinkCounters counters = {};
     bool service_during_poll = false;
-
-    bool decode(const uint8_t *frame, size_t bytes, EthernetFrame &ethernet)
-    {
-        ++counters.mpdus;
-        DataReject reject;
-        if (security.receive(frame, bytes, ethernet, &reject)) return true;
-        ++counters.invalid_mpdus;
-        ++counters.rejected_data[static_cast<unsigned>(reject)];
-        return false;
-    }
 
     bool forward(const EthernetFrame &ethernet)
     {
@@ -895,111 +820,33 @@ struct LinkReceive
         spin_lock(&port.lock);
         const bool queued = port.rx.push(ethernet.data, ethernet.bytes);
         spin_unlock(&port.lock);
-        if (queued)
-        {
-            ++counters.rx;
-            if (ethernet.data[0] & 1) ++counters.rx_group;
-            counters.rx_bytes += ethernet.bytes;
-        }
-        else ++counters.rx_dropped;
         return queued;
     }
 
     RxFrame next(EthernetFrame &ethernet)
     {
         return queue.next([this](const uint8_t *frame, size_t bytes, EthernetFrame &out) {
-            return decode(frame, bytes, out);
+            return security.receive(frame, bytes, out);
         }, ethernet);
     }
 
     static void receive_mpdu(void *context, const RxMpdu8260 &mpdu)
     {
         auto &rx = *static_cast<LinkReceive *>(context);
-        auto &incoming = rx.queue.mpdus;
-        if (!incoming.push(mpdu.frame, mpdu.bytes) && incoming.dropped == 1)
-            write_serial_fmt("wifi: RX MPDU queue full/invalid bytes=%u depth=%u peak=%u dropped=%llu\n",
-                             unsigned(mpdu.bytes), incoming.count, incoming.peak_count,
-                             static_cast<unsigned long long>(incoming.dropped));
+        rx.queue.mpdus.push(mpdu.frame, mpdu.bytes);
         if (!rx.service_during_poll || !rx.queue.needs_service() || command_pending()) return;
 
         // RX notifications can arrive in bursts, including while send_frame
         // is waiting for firmware. Only data forwarding is allowed here:
         // the callback never polls or submits any firmware work recursively.
         const bool notify = rx.queue.service_data([&rx](const uint8_t *frame, size_t bytes, EthernetFrame &out) {
-            return rx.decode(frame, bytes, out);
+            return rx.security.receive(frame, bytes, out);
         }, [&rx](const EthernetFrame &ethernet) {
-            const bool queued = rx.forward(ethernet);
-            if (queued) ++rx.counters.rx_early;
-            return queued;
+            return rx.forward(ethernet);
         });
         if (notify) netdev_notify_rx(rx.port.netdev);
     }
 };
-
-struct QueueSnapshot
-{
-    unsigned depth, peak;
-    uint64_t pushed, dropped;
-};
-
-template <size_t Bytes, unsigned Slots>
-QueueSnapshot queue_snapshot(const FrameQueue<Bytes, Slots> &queue)
-{
-    return {queue.count, queue.peak_count, queue.pushed, queue.dropped};
-}
-
-void log_link_counters(const char *when, uint64_t elapsed_us, const LinkCounters &link,
-                       const FrameQueue<MAX_WIFI_DATA> &incoming, Port &port)
-{
-    QueueSnapshot ethernet_rx {}, ethernet_tx {};
-    spin_lock(&port.lock);
-    ethernet_rx = queue_snapshot(port.rx);
-    ethernet_tx = queue_snapshot(port.tx);
-    spin_unlock(&port.lock);
-
-    write_serial_fmt("wifi: %s t=%llu ms WPA2 step=%u RX MPDUs=%u discarded=%u EAPOL=%u M1=%u M3=%u "
-                     "rejected keys=%u key TX retries=%u\n",
-                     when, static_cast<unsigned long long>(elapsed_us / 1000), link.handshake,
-                     link.mpdus, link.invalid_mpdus, link.eapol, link.m1, link.m3,
-                     link.rejected_keys, link.key_tx_retries);
-    write_serial_fmt("wifi: %s Ethernet RX=%u/%llu B group=%u driver_RX_drop=%u early_RX=%u TX=%u/%llu B "
-                     "TX_rejected=%u\n",
-                     when, link.rx, static_cast<unsigned long long>(link.rx_bytes), link.rx_group,
-                     link.rx_dropped, link.rx_early, link.tx, static_cast<unsigned long long>(link.tx_bytes),
-                     link.tx_rejected);
-    write_serial_fmt("wifi: %s MPDU_queue depth=%u peak=%u pushed=%llu dropped=%llu "
-                     "Ethernet_RX_queue depth=%u peak=%u pushed=%llu dropped=%llu "
-                     "Ethernet_TX_queue depth=%u peak=%u pushed=%llu dropped=%llu\n",
-                     when, incoming.count, incoming.peak_count, static_cast<unsigned long long>(incoming.pushed),
-                     static_cast<unsigned long long>(incoming.dropped), ethernet_rx.depth, ethernet_rx.peak,
-                     static_cast<unsigned long long>(ethernet_rx.pushed),
-                     static_cast<unsigned long long>(ethernet_rx.dropped), ethernet_tx.depth, ethernet_tx.peak,
-                     static_cast<unsigned long long>(ethernet_tx.pushed),
-                     static_cast<unsigned long long>(ethernet_tx.dropped));
-    if (link.tx_samples)
-        write_serial_fmt("wifi: %s TX service samples=%u avg_us=%llu max_us=%llu over_4ms=%u slots=%u\n",
-                         when, link.tx_samples, static_cast<unsigned long long>(link.tx_service_us / link.tx_samples),
-                         static_cast<unsigned long long>(link.tx_max_us), link.tx_over_4ms, STATION_ETHERNET_TX_SLOTS);
-}
-
-void log_radio_counters(const Station8260 &station, const LinkCounters &link, uint64_t now)
-{
-    const auto &rx = station.rx_radio();
-    const auto &tx = station.tx_radio();
-    const auto *bad = link.rejected_data;
-    const uint64_t beacon_age = station.last_beacon_us() ? (now - station.last_beacon_us()) / 1000 : 0;
-    write_serial_fmt("wifi-diag: t_ms=%llu beacon=%u age_ms=%llu rssi=%d phy=%u mpdu=%u crc=%u overrun=%u "
-                     "format=%u data=%u retry=%u tx_rate=0x%x tx_replied=%u tx_last=0x%x rejected=%u "
-                     "last_rejected=0x%x late=%u bad_reply=%u\n",
-                     static_cast<unsigned long long>(bootNanoTime() / 1000000), rx.beacons,
-                     static_cast<unsigned long long>(beacon_age), rx.beacon_rssi, rx.phy, rx.mpdu,
-                     rx.crc, rx.overrun, rx.format, rx.data, rx.retries, station.tx_rate(), tx.replied,
-                     tx.last_status, tx.rejected, tx.last_rejected, tx.unexpected, tx.malformed);
-    write_serial_fmt("wifi-diag: WPA2 data reject format=%u address=%u aggregate=%u key=%u replay=%u integrity=%u\n",
-                     bad[unsigned(DataReject::Format)], bad[unsigned(DataReject::OtherAddress)],
-                     bad[unsigned(DataReject::Aggregate)], bad[unsigned(DataReject::Key)],
-                     bad[unsigned(DataReject::Replay)], bad[unsigned(DataReject::Integrity)]);
-}
 
 BootError send_eapol(Station8260 &station, Wpa2 &security, const uint8_t *mac, const uint8_t *ap, const KeyResponse &reply)
 {
@@ -1019,19 +866,11 @@ BootError run_link(Device &device, PcieTransport &transport, Station8260 &statio
     const uint64_t start = transport.now_us();
     auto &port = receive.port;
     auto &security = receive.security;
-    auto &link = receive.counters;
     auto &incoming = receive.queue.mpdus;
     bool online = false;
-    uint64_t authorized_at = 0;
-    uint64_t next_report = 0;
-    constexpr uint64_t report_interval = 5000000;
     for (;;)
     {
-        if (command_pending())
-        {
-            log_link_counters("link exit", transport.now_us() - start, link, incoming, port);
-            return BootError::None;
-        }
+        if (command_pending()) return BootError::None;
         receive.service_during_poll = online;
         auto error = station.poll();
         receive.service_during_poll = false;
@@ -1044,23 +883,9 @@ BootError run_link(Device &device, PcieTransport &transport, Station8260 &statio
             else write_serial_fmt("wifi: link stopped waiting for a beacon\n");
         }
         if (error != BootError::None)
-        {
-            log_radio_counters(station, link, transport.now_us());
-            log_link_counters("link exit", transport.now_us() - start, link, incoming, port);
             return !online && error == BootError::Disconnected ? BootError::WpaFailed : error;
-        }
         const uint64_t now = transport.now_us();
-        if (!online && now - start >= 10000000)
-        {
-            log_link_counters("link timeout", now - start, link, incoming, port);
-            return BootError::WpaTimeout;
-        }
-        if (online && now - authorized_at >= next_report)
-        {
-            log_link_counters("link summary", now - authorized_at, link, incoming, port);
-            log_radio_counters(station, link, now);
-            next_report += report_interval;
-        }
+        if (!online && now - start >= 10000000) return BootError::WpaTimeout;
         uint8_t frame[MAX_WIFI_DATA];
         EthernetFrame ethernet;
         bool notify = false;
@@ -1071,50 +896,17 @@ BootError run_link(Device &device, PcieTransport &transport, Station8260 &statio
             if (next == RxFrame::Invalid) continue;
             if (get_be16(ethernet.data + 12) == EAPOL_ETHERTYPE)
             {
-                ++link.eapol;
                 KeyResponse reply;
                 const bool accepted = security.handle_key(ethernet.data + ETHERNET_HEADER,
                                                            ethernet.bytes - ETHERNET_HEADER,
                                                            ethernet.protected_frame, reply);
-                if (reply.stage == KeyStage::Message1) ++link.m1;
-                else if (reply.stage == KeyStage::Message3) ++link.m3;
-                if (!accepted)
-                {
-                    if (++link.rejected_keys <= 4)
-                        write_serial_fmt("wifi: WPA2 %s rejected: %s\n", key_stage_string(reply.stage),
-                                         key_reject_string(reply.rejection));
-                    continue;
-                }
-                // Report milestones, never the key frame, nonce or key material.
-                const unsigned step = reply.stage == KeyStage::Message3 ? 3 : reply.stage == KeyStage::Message1 ? 1 : 0;
-                if (step && !online && link.handshake < step)
-                {
-                    link.handshake = step;
-                    write_serial_fmt("wifi: WPA2 message %u accepted\n", step);
-                }
+                if (!accepted) continue;
                 error = send_eapol(station, security, nvm.mac, ap.bssid, reply);
-                if (error == BootError::TxRejected)
-                {
-                    ++link.key_tx_retries;
-                    continue;
-                }
-                if (error != BootError::None)
-                {
-                    log_link_counters("link exit", now - start, link, incoming, port);
-                    return error;
-                }
-                if (step && !online && link.handshake < step + 1)
-                {
-                    link.handshake = step + 1;
-                    write_serial_fmt("wifi: WPA2 message %u transmitted\n", step + 1);
-                }
+                if (error == BootError::TxRejected) continue;
+                if (error != BootError::None) return error;
                 if (reply.authorizes_port && !online)
                 {
-                    if (command_pending())
-                    {
-                        log_link_counters("link exit", now - start, link, incoming, port);
-                        return BootError::None;
-                    }
+                    if (command_pending()) return BootError::None;
                     if (save_profile || forget_profile)
                     {
                         int result = save_profile ?
@@ -1150,7 +942,6 @@ BootError run_link(Device &device, PcieTransport &transport, Station8260 &statio
                         forget_profile = false;
                     }
                     online = true;
-                    authorized_at = now;
                     set_port_link(port, true);
                     set_state(XNET_WIFI_CONNECTED);
                     write_serial_fmt("wifi: %s: WPA2 port authorized on channel %u\n", device.model->name,
@@ -1171,31 +962,11 @@ BootError run_link(Device &device, PcieTransport &transport, Station8260 &statio
         if (tx_bytes > 0)
         {
             size_t bytes = security.transmit(ethernet.data, size_t(tx_bytes), true, frame);
-            if (!bytes)
-            {
-                log_link_counters("link exit", now - start, link, incoming, port);
-                return BootError::WpaFailed;
-            }
-            const uint64_t tx_started = transport.now_us();
+            if (!bytes) return BootError::WpaFailed;
             receive.service_during_poll = true;
             error = station.send(frame, bytes);
             receive.service_during_poll = false;
-            const uint64_t tx_elapsed = transport.now_us() - tx_started;
-            ++link.tx_samples;
-            link.tx_service_us += tx_elapsed;
-            if (tx_elapsed > link.tx_max_us) link.tx_max_us = tx_elapsed;
-            if (tx_elapsed >= 4000) ++link.tx_over_4ms;
-            if (error == BootError::None)
-            {
-                ++link.tx;
-                link.tx_bytes += tx_bytes;
-            }
-            else if (error == BootError::TxRejected) ++link.tx_rejected;
-            else
-            {
-                log_link_counters("link exit", now - start, link, incoming, port);
-                return error;
-            }
+            if (error != BootError::None && error != BootError::TxRejected) return error;
         }
         else if (!incoming.count) transport.delay_us(1000);
     }
@@ -1206,12 +977,12 @@ uint32_t scan_and_connect(Device &device, PcieTransport &transport, Boot8260 &bo
 {
     Mvm8260 mvm(boot, transport);
     auto error = mvm.initialize(firmware);
-    const auto calibration = mvm.calibration_progress();
-    if (calibration.started)
-        write_serial_fmt("wifi: INIT calibration records=%u completion=%u malformed=%u\n",
-                         calibration.records, unsigned(calibration.complete), unsigned(calibration.invalid));
     if (error != BootError::None)
     {
+        const auto calibration = mvm.calibration_progress();
+        if (calibration.started)
+            write_serial_fmt("wifi: INIT calibration records=%u completion=%u malformed=%u\n",
+                             calibration.records, unsigned(calibration.complete), unsigned(calibration.invalid));
         const auto &nvm_access = mvm.nvm_access_trace();
         if (nvm_access.attempted)
             write_serial_fmt("wifi: NVM_ACCESS section=%u offset=%u requested=%u reply_bytes=%u header=%u "
@@ -1234,21 +1005,21 @@ uint32_t scan_and_connect(Device &device, PcieTransport &transport, Boot8260 &bo
     Scan8260 scan(boot, transport);
     ScanResults8260 results;
     error = scan.run(firmware, nvm, results);
-    const auto progress = scan.progress();
-    write_serial_fmt("wifi: scan channels=%u PHY=%u valid=%u short=%u unmatched=%u MPDUs=%u invalid=%u "
-                     "without-PHY=%u non-beacon=%u beacons=%u candidates=%u completed=%u status=%u\n",
-                     progress.channels, progress.phy_notifications, progress.valid_phy, progress.short_phy,
-                     progress.unmatched_phy, progress.frames, progress.invalid_mpdus, progress.no_phy_channel,
-                     progress.non_beacons, progress.decoded_beacons, progress.candidates, unsigned(progress.complete),
-                     unsigned(progress.completion));
-    write_serial_fmt("wifi: scan rejects short=%u frame=%u BSSID=%u capabilities=%u IE=%u SSID=%u rates=%u "
-                     "channel=%u TIM=%u RSN=%u missing-SSID=%u\n",
-                     progress.rejected_short_frame, progress.rejected_frame_control, progress.rejected_bssid,
-                     progress.rejected_capabilities, progress.rejected_ie, progress.rejected_ssid,
-                     progress.rejected_rates, progress.rejected_channel, progress.rejected_tim, progress.rejected_rsn,
-                     progress.missing_ssid);
     if (error != BootError::None)
     {
+        const auto progress = scan.progress();
+        write_serial_fmt("wifi: scan channels=%u PHY=%u valid=%u short=%u unmatched=%u MPDUs=%u invalid=%u "
+                         "without-PHY=%u non-beacon=%u beacons=%u candidates=%u completed=%u status=%u\n",
+                         progress.channels, progress.phy_notifications, progress.valid_phy, progress.short_phy,
+                         progress.unmatched_phy, progress.frames, progress.invalid_mpdus, progress.no_phy_channel,
+                         progress.non_beacons, progress.decoded_beacons, progress.candidates, unsigned(progress.complete),
+                         unsigned(progress.completion));
+        write_serial_fmt("wifi: scan rejects short=%u frame=%u BSSID=%u capabilities=%u IE=%u SSID=%u rates=%u "
+                         "channel=%u TIM=%u RSN=%u missing-SSID=%u\n",
+                         progress.rejected_short_frame, progress.rejected_frame_control, progress.rejected_bssid,
+                         progress.rejected_capabilities, progress.rejected_ie, progress.rejected_ssid,
+                         progress.rejected_rates, progress.rejected_channel, progress.rejected_tim, progress.rejected_rsn,
+                         progress.missing_ssid);
         write_serial_fmt("wifi: %s: %s failed: %s\n", device.model->name, scan.step(), boot_error_string(error));
         return error == BootError::RadioDisabled ? XNET_WIFI_ERROR_RADIO : XNET_WIFI_ERROR_SCAN;
     }
@@ -1264,7 +1035,6 @@ uint32_t scan_and_connect(Device &device, PcieTransport &transport, Boot8260 &bo
         return XNET_WIFI_ERROR_NOT_FOUND;
     }
     const auto selected = describe_point(nvm, *ap);
-    write_serial_fmt("wifi: station association starting on channel %u\n", unsigned(ap->channel));
     set_state(XNET_WIFI_CONNECTING, 0, &selected);
     if (command_pending()) return 0;
     uint8_t nonce[WPA2_NONCE_BYTES];
@@ -1299,8 +1069,6 @@ uint32_t scan_and_connect(Device &device, PcieTransport &transport, Boot8260 &bo
     const char *step = station.step();
     if (error == BootError::None && !command_pending())
     {
-        write_serial_fmt("wifi: station associated; starting WPA2 (pairwise CCMP, group %s)\n",
-                         security.group_cipher() == Wpa2GroupCipher::Tkip ? "TKIP" : "CCMP");
         step = "WPA2 station";
         error = run_link(device, transport, station, receive, nvm, *ap,
                          save_profile ? &profile_to_save : nullptr, forget_profile);
@@ -1330,12 +1098,6 @@ uint32_t scan_and_connect(Device &device, PcieTransport &transport, Boot8260 &bo
 
 uint32_t run_attempt(Device &device, Profile &profile, const XNetWifiAccessPoint *target, uint8_t profile_action = 0)
 {
-    const auto &pci = *device.pci;
-    const auto subsystem = config_read(pci, PCI_SUBSYSTEM_IDS);
-    write_serial_fmt("wifi: 8260-r7-scan-rx-relax %04x:%02x:%02x.%u PCI=%04x:%04x rev=%02x subsystem=%04x:%04x operation=%s\n",
-                     unsigned(pci.segment), unsigned(pci.bus), unsigned(pci.slot), unsigned(pci.func),
-                     unsigned(pci.vendor_id), unsigned(pci.device_id), unsigned(pci.revision_id),
-                     subsystem & 0xffffU, subsystem >> 16, profile.ssid_bytes ? "connect" : "scan");
     FirmwareView firmware;
     auto *image = read_firmware(*device.model, firmware);
     if (!image) return XNET_WIFI_ERROR_FIRMWARE;
@@ -1347,12 +1109,12 @@ uint32_t run_attempt(Device &device, Profile &profile, const XNetWifiAccessPoint
     {
         PcieTransport transport(*device.model, {&device, read_register, write_register, delay_us, now_us});
         Boot8260 boot(transport, {nullptr, allocate_dma, release_dma});
-        boot.set_progress_handler(log_boot_progress, nullptr);
         error = scan_and_connect(device, transport, boot, firmware, profile, target, profile_action);
         if (error == XNET_WIFI_ERROR_DRIVER || error == XNET_WIFI_ERROR_SCAN) log_attempt_failure(device, boot);
         if (target) profile.clear();
 
         auto stop = boot.shutdown();
+        const auto &pci = *device.pci;
         auto command = config_read(pci, PCI_CONF_COMMAND);
         if (command != 0xffffffffU) config_write(pci, PCI_CONF_COMMAND, (command & 0xffffU) & ~PCI_COMMAND_MASTER);
         if (stop != HardwareError::None)
