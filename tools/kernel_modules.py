@@ -167,7 +167,7 @@ def emit_rules(n, base: str, describe) -> None:
     net_includes = f"{includes} -I./{provider / 'kmod/netserver'} -I./{provider / 'kmod/netserver/lwip/include'}"
     n.var(
         "KMOD_CXXFLAGS",
-        "$DIAGNOSTIC_COLOR $OPT_FLAG $DEBUG_FLAG -mno-red-zone -mstackrealign -nostdlib -ffreestanding "
+        "$DIAGNOSTIC_COLOR $OPT_FLAG $DEBUG_FLAG $EDITION_FLAGS -mno-red-zone -mstackrealign -nostdlib -ffreestanding "
         "-fno-builtin -m64 -fno-stack-protector -fno-exceptions -fno-strict-aliasing -fno-rtti "
         "-std=gnu++17 -fshort-wchar -nostdinc -fno-use-cxa-atexit -fno-threadsafe-statics -mno-80387 "
         "-Wno-int-to-pointer-cast -Wno-macro-redefined -Wno-c11-extensions -Wno-c99-extensions "
@@ -176,7 +176,7 @@ def emit_rules(n, base: str, describe) -> None:
     )
     n.var(
         "KMOD_CFLAGS",
-        "$DIAGNOSTIC_COLOR $OPT_FLAG $DEBUG_FLAG -mno-red-zone -mstackrealign -nostdlib -ffreestanding "
+        "$DIAGNOSTIC_COLOR $OPT_FLAG $DEBUG_FLAG $EDITION_FLAGS -mno-red-zone -mstackrealign -nostdlib -ffreestanding "
         "-fno-builtin -m64 -fno-stack-protector -fno-exceptions -fno-strict-aliasing -std=gnu11 "
         "-fshort-wchar -nostdinc -mno-80387 -fPIC -fvisibility=hidden -MMD -MP",
     )
