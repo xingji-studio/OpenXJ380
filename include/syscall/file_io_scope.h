@@ -129,6 +129,7 @@ static inline bool syscall_file_io_may_block(uint64_t number)
     case XAPI_ACCOUNT_INFO:
     case XAPI_USER_OOBE_REQUIRED:
     case XAPI_USER_LIST:
+    case XAPI_OUTPUT_SERIAL:
     case XAPI_OPEN_FILE:
     case XAPI_CLOSE_FILE:
     case XAPI_SEARCH_FILE:

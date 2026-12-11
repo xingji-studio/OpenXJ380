@@ -1,0 +1,78 @@
+{
+  "repository": "https://github.com/torvalds/linux",
+  "revision": "ffc253263a1375a65fa6c9f62a893e9767fbebfa",
+  "tag": "v6.6",
+  "selected_license": "BSD-3-Clause",
+  "files": [
+    {
+      "path": "iwl-csr.h",
+      "upstream_path": "drivers/net/wireless/intel/iwlwifi/iwl-csr.h",
+      "upstream_sha256": "bb5273f3de17780ca64ae42d6fb97d22de1023a9372b427aad3b850f6ab47a5b",
+      "sha256": "bb5273f3de17780ca64ae42d6fb97d22de1023a9372b427aad3b850f6ab47a5b",
+      "changes": "none"
+    },
+    {
+      "path": "fw/api/alive.h",
+      "upstream_path": "drivers/net/wireless/intel/iwlwifi/fw/api/alive.h",
+      "upstream_sha256": "c9e706d3dccd0d8377b6b494a9dcb390bd8e8531f4012a071c67eaf4b77d74a4",
+      "sha256": "c9e706d3dccd0d8377b6b494a9dcb390bd8e8531f4012a071c67eaf4b77d74a4",
+      "changes": "none"
+    },
+    {
+      "path": "fw-format.h",
+      "upstream_path": "drivers/net/wireless/intel/iwlwifi/fw/file.h",
+      "upstream_sha256": "0f05e8ac5cd08ec1194d53f8bdaa93501e61f1db950132391c430daa2ffc2c69",
+      "sha256": "9a35e8b893e3a6473408435b3d8769650cea6c05e07b64a5582d9235bb997b8d",
+      "changes": "Retained the original copyright notice and TLV types/file header; omitted Linux includes and unrelated driver/debug definitions."
+    }
+  ],
+  "adapted_operations": [
+    {
+      "upstream_path": "drivers/net/wireless/intel/iwlwifi/pcie/trans.c",
+      "upstream_sha256": "e6b74b1eab28dc44adabe60941e4c83c26ea9aac67248aca3c5506ec9d7f6125",
+      "local_path": "../pcie.cpp",
+      "selected_license": "BSD-3-Clause",
+      "scope": "APM, post-reset ownership, and indirect register operations; no Linux kernel helpers are linked"
+    },
+    {
+      "upstream_path": "drivers/net/wireless/intel/iwlwifi/iwl-io.c",
+      "upstream_sha256": "fcc0d372eba996f8bb834bcb397139d0d391841c2c2b7f183b6f61ab03f0d915",
+      "local_path": "../pcie.cpp",
+      "selected_license": "BSD-3-Clause",
+      "scope": "APM, ownership and indirect register operations; no Linux kernel helpers are linked"
+    }
+  ],
+  "openbsd_reference": {
+    "repository": "https://github.com/openbsd/src",
+    "revision": "3c60a91250352edc7b36963f6b2f37d495045cb5",
+    "selected_licenses": [
+      "ISC",
+      "BSD-3-Clause"
+    ],
+    "files": [
+      {
+        "upstream_path": "sys/dev/pci/if_iwm.c",
+        "upstream_sha256": "1cb219b26022675e992a1c775cfb5679a5a7b3d3bffa5b6e94772354c06a3c01"
+      },
+      {
+        "upstream_path": "sys/dev/pci/if_iwmreg.h",
+        "upstream_sha256": "0c6cc83d43df01292fca2768f82cb821a640a66c444a5044a3b9c78ffd0c09e7"
+      },
+      {
+        "upstream_path": "sys/dev/pci/if_iwmvar.h",
+        "upstream_sha256": "a78dc039b560239a419b7ff65bc631f401ffcbcac31ea8b918d2a645085aacc3"
+      }
+    ],
+    "local_files": [
+      "../boot8260.cpp",
+      "../mvm8260.cpp",
+      "../scan8260.cpp",
+      "../station8260.cpp",
+      "iwm-registers.h",
+      "../NOTICE.iwm"
+    ],
+    "registers_sha256": "2eb2b15a43c27c96a7c07024ea5d04ce9d122ab203d4c7041e2a5128588e4f16",
+    "extraction": "tools/sync_wifi_registers.py selects constants and queue address helpers used by the Wi-Fi module",
+    "scope": "gen1 queues, secured firmware transfer, INIT and runtime paging, NVM and PHY calibration, LAR, UMAC passive scanning, and firmware contexts for station association"
+  }
+}

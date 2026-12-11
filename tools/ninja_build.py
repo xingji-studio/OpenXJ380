@@ -136,6 +136,42 @@ def stage_selfhost_user(root: Path) -> None:
     shell(f'find "{root / "apps/user"}" -type d -name .git -prune -exec rm -rf {{}} +')
 
 
+def stage_fastfetch(root: Path) -> None:
+    source = ROOT / Path(env("APP_FASTFETCH", "resources/apps/fastfetch")).expanduser()
+    executable = root / "apps/fastfetch/fastfetch"
+    mkdir(executable.parent)
+    run(["cp", "-aL", str(source), str(executable)])
+    executable.chmod(0o755)
+    deps_script = env("STAGE_ELF_DEPS", "")
+    if deps_script:
+        run([deps_script, str(root), str(source)])
+        return
+    dependencies = subprocess.run(["ldd", str(source)], cwd=ROOT, capture_output=True, text=True)
+    if dependencies.returncode:
+        message = (dependencies.stderr or dependencies.stdout).strip()
+        if message in ("not a dynamic executable", "statically linked"):
+            return
+        raise SystemExit(f"Cannot resolve Fastfetch libraries: {message}")
+    for line in dependencies.stdout.splitlines():
+        name, separator, resolved = line.strip().partition(" => ")
+        if resolved == "not found":
+            raise SystemExit(f"Missing Fastfetch library: {name}")
+        library = (resolved if separator else name).rsplit(" (", 1)[0]
+        if library.startswith("/"):
+            destination = root / library.lstrip("/")
+            mkdir(destination.parent)
+            run(["cp", "-aL", library, str(destination)])
+
+
+def stage_final_fastfetch_command(root: Path) -> None:
+    command = root / "usr/bin/fastfetch"
+    if not command.is_symlink() and command.is_file() and os.access(command, os.X_OK):
+        return
+    mkdir(command.parent)
+    command.unlink(missing_ok=True)
+    command.symlink_to("../../apps/fastfetch/fastfetch")
+
+
 def stage_linux_compat(root: Path) -> None:
     stage_selfhost_user(root)
     triple = host_gcc_triple()
@@ -152,8 +188,6 @@ def stage_linux_compat(root: Path) -> None:
         cp(env("APP_BUSYBOX", "resources/apps/busybox"), root / "apps/busybox/busybox")
     if (ROOT / "lolcat_100.0.1-3_all.deb").exists():
         cp(ROOT / "lolcat_100.0.1-3_all.deb", root / "apps/lolcat.deb")
-    mkdir(root / "apps/fastfetch")
-    cp(env("APP_FASTFETCH", "resources/apps/fastfetch"), root / "apps/fastfetch/fastfetch")
 
     stage_env = {
         "IMAGE_TOOLCHAIN": env("IMAGE_TOOLCHAIN", "clang"),
@@ -165,7 +199,7 @@ def stage_linux_compat(root: Path) -> None:
         "STAGE_ELF_DEPS": env("STAGE_ELF_DEPS", "tools/stage_elf_deps.sh"),
     }
     run(["sh", env("STAGE_IMAGE_TOOLCHAIN", "tools/stage_image_toolchain.sh"), str(root)], env_extra=stage_env)
-    run([env("STAGE_ELF_DEPS", "tools/stage_elf_deps.sh"), str(root), env("APP_FASTFETCH", "resources/apps/fastfetch")])
+    stage_fastfetch(root)
 
     package_manager = env("IMAGE_PACKAGE_MANAGER", "xbps")
     if package_manager == "xbps":
@@ -285,6 +319,10 @@ def copy_modules(root: Path) -> None:
         rm_rf(destination / "xhci.sys")
     for module_name in module_names:
         cp(ROOT / "out" / module_name, destination)
+    try:
+        KERNEL_MODULES.stage_image_wifi(root, ROOT)
+    except (OSError, ValueError) as error:
+        raise SystemExit(f"Intel Wi-Fi image staging: {error}") from error
 
 
 def copy_license_material(root: Path, *, complete: bool) -> None:
@@ -335,6 +373,10 @@ def stage_full_system(root: Path, *, include_linux_compat: bool, filesystem: str
     copy_system_apps(root)
     if include_linux_compat:
         stage_linux_compat(root)
+    if env_bool("XJ380_FINAL_RELEASE_MODE", "0"):
+        if not include_linux_compat:
+            stage_fastfetch(root)
+        stage_final_fastfetch_command(root)
     copy_common_assets(root)
     copy_modules(root)
     copy_license_material(root, complete=include_linux_compat)
@@ -520,13 +562,17 @@ def format_sources() -> None:
 
 def check_sources() -> None:
     c_files, cpp_files, _ = root_sources()
+    nodebug = env_bool("XJ380_NODEBUG_MODE", "0")
+    optimized = nodebug or env_bool("XJ380_FINAL_RELEASE_MODE", "0")
+    optimization_flag = "-O2" if optimized else "-O0"
+    debug_flag = "" if nodebug else "-g"
     c_flags = (
-        "-O0 -g -mno-red-zone -mstackrealign -nostdlib -ffreestanding -fno-builtin "
+        f"{optimization_flag} {debug_flag} -mno-red-zone -mstackrealign -nostdlib -ffreestanding -fno-builtin "
         "-m64 -fno-stack-protector -fno-exceptions -std=c11 -fshort-wchar -nostdinc "
         "-mno-80387 -I./include"
     ).split()
     cpp_flags = (
-        "-O0 -g -mno-red-zone -mstackrealign -nostdlib -ffreestanding -fno-builtin "
+        f"{optimization_flag} {debug_flag} -mno-red-zone -mstackrealign -nostdlib -ffreestanding -fno-builtin "
         "-m64 -fno-stack-protector -fno-exceptions -fno-rtti -std=gnu++17 -fshort-wchar "
         "-nostdinc -fno-use-cxa-atexit -fno-threadsafe-statics -mno-80387 "
         "-Wno-int-to-pointer-cast -Wno-macro-redefined -Wno-c11-extensions "

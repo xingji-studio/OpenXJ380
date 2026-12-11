@@ -8,6 +8,23 @@
 static const ImePlatform *platform;
 static const uint64_t PRIVATE_NODE = 1ULL << 60, READ_ONLY_NODE = 1ULL << 61, ANCHOR_NODE = 1ULL << 62;
 static const uint32_t MAX_PATH_RULES = 32;
+// Core file policies also apply in the standalone kernel, which has no product IME platform.
+static constexpr ImePathRule network_rules[] = {
+    {"/config/network", IME_PATH_READ_ONLY},
+    {"/config/network/wifi.conf", IME_PATH_PRIVATE},
+};
+static constexpr unsigned NETWORK_RULES = sizeof(network_rules) / sizeof(*network_rules);
+static constexpr uint64_t WIFI_PROFILE_PREFIX = 1ULL << 1;
+
+static unsigned file_rule_count(const ImePlatform *value)
+{
+    return NETWORK_RULES + (value ? value->path_count : 0);
+}
+
+static const ImePathRule &file_rule(const ImePlatform *value, unsigned index)
+{
+    return index < NETWORK_RULES ? network_rules[index] : value->paths[index - NETWORK_RULES];
+}
 
 const ImePlatform *ime_platform()
 {
@@ -60,10 +77,10 @@ static uint64_t rule_access(const ImePathRule &rule)
 static uint64_t path_policy(const ImePlatform *value, const char *path, bool *variable_anchor = NULL)
 {
     uint64_t result = 0;
-    if (!value) return result;
-    for (uint32_t i = 0; i < value->path_count; ++i)
+    for (unsigned i = 0; i < file_rule_count(value); ++i)
     {
-        const char *rule = value->paths[i].path + 1, *part = path + 1;
+        const auto &entry = file_rule(value, i);
+        const char *rule = entry.path + 1, *part = path + 1;
         bool variable = false;
         while (*rule && *part)
         {
@@ -73,7 +90,7 @@ static uint64_t path_policy(const ImePlatform *value, const char *path, bool *va
             rule = *r ? r + 1 : r;
             part = *p ? p + 1 : p;
         }
-        if (!*rule) result |= rule_access(value->paths[i]);
+        if (!*rule) result |= rule_access(entry);
         else if (!*part)
         {
             // Fixed ancestors cannot be shadowed even before they exist.
@@ -145,7 +162,7 @@ const ImeProviderPolicy *ime_settings_provider(const char *executable)
 static uint64_t name_policy(vfs_node_t parent, const char *name)
 {
     const ImePlatform *value = ime_platform();
-    if (!value || !parent || !name) return 0;
+    if (!parent || !name) return 0;
     const char *parts[64];
     unsigned depth = 0;
     vfs_node_t node = parent;
@@ -156,11 +173,13 @@ static uint64_t name_policy(vfs_node_t parent, const char *name)
     }
     if (node != rootdir) return 0;
     uint64_t result = 0;
-    for (uint32_t i = 0; i < value->path_count; ++i)
+    const uint64_t known_rules = __atomic_load_n(&parent->ime_protection, __ATOMIC_RELAXED);
+    for (unsigned i = 0; i < file_rule_count(value); ++i)
     {
-        const char *rule = value->paths[i].path + 1;
+        const auto &entry = file_rule(value, i);
+        const char *rule = entry.path + 1;
         bool matched = true;
-        bool known_parent = __atomic_load_n(&parent->ime_protection, __ATOMIC_RELAXED) & (1ULL << i);
+        bool known_parent = known_rules & (1ULL << i);
         for (unsigned j = 0; j <= depth; ++j)
         {
             if (!*rule) break;
@@ -173,7 +192,7 @@ static uint64_t name_policy(vfs_node_t parent, const char *name)
             rule = *end ? end + 1 : end;
         }
         if (!matched) continue;
-        if (!*rule) result |= rule_access(value->paths[i]);
+        if (!*rule) result |= rule_access(entry);
         else result |= (1ULL << i) | ANCHOR_NODE;
     }
     return result;
@@ -182,6 +201,12 @@ static uint64_t name_policy(vfs_node_t parent, const char *name)
 void ime_vfs_resolved_name(vfs_node_t node, const char *name)
 {
     if (node) __atomic_fetch_or(&node->ime_protection, name_policy(node->parent, name), __ATOMIC_RELAXED);
+}
+
+bool ime_vfs_needs_long_name(vfs_node_t parent)
+{
+    return parent && ((__atomic_load_n(&parent->ime_protection, __ATOMIC_RELAXED) |
+                       name_policy(parent->parent, parent->name)) & WIFI_PROFILE_PREFIX);
 }
 
 static uint64_t node_policy(vfs_node_t node)

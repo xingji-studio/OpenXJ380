@@ -28,6 +28,7 @@
 #include <task/inotify.h>
 #include <rng.h>
 #include <mutex.h>
+#include <dlinker.h>
 
 // Optional filesystem properties stay outside vfs_callback's module ABI.
 static bool fs_readonly[256];
@@ -188,6 +189,8 @@ int vfs_check_caller_view(vfs_node_t node)
     return view ? view(node, NULL) : 0;
 }
 
+extern "C" bool serial_log_write_allowed(vfs_node_t node) __attribute__((weak));
+
 bool vfs_check_access(vfs_node_t node, const char *path, int operation)
 {
     permissions_clear_file_error();
@@ -208,7 +211,9 @@ bool vfs_check_access(vfs_node_t node, const char *path, int operation)
             return false;
         }
     }
-    if (!ime_vfs_access(node, path, (ImeFileOperation)operation))
+    const bool serial_append = operation == IME_FILE_WRITE && node && serial_log_write_allowed &&
+                               serial_log_write_allowed(node);
+    if (!serial_append && !ime_vfs_access(node, path, (ImeFileOperation)operation))
     {
         if (!permissions_file_error()) permissions_set_file_error(EACCES);
         return false;
@@ -2722,6 +2727,10 @@ size_t vfs_read(vfs_node_t file, void *addr, size_t offset, size_t size) {
     if (file->type == file_dir) return VFS_STATUS_FAILED;
     return callbackof(file, read)(file->handle, addr, offset, size);
 }
+
+EXPORT_SYMBOL(vfs_open);
+EXPORT_SYMBOL(vfs_read);
+EXPORT_SYMBOL(vfs_close);
 
 size_t vfs_write(vfs_node_t file, void *addr, size_t offset, size_t size) {
     permissions_clear_file_error();

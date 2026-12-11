@@ -9,13 +9,13 @@ def emit(n, base="."):
     converter = base / "tools/elf_to_epf.py"
     includes = base / "include"
     n.rule("epf_rtld_cc", "mkdir -p $$(dirname $out) && $user_cc "
-           "-O2 -g -std=c11 -ffreestanding -fno-builtin -fno-stack-protector "
+           "-O2 $DEBUG_FLAG -std=c11 -ffreestanding -fno-builtin -fno-stack-protector "
            "-fno-asynchronous-unwind-tables -mno-red-zone -fPIC -Wall -Wextra -Werror "
            " $visibility $tls_model -I" + includes.as_posix() + " -MMD -MF $out.d -c $in -o $out",
            "[EPF CC] $in", depfile="$out.d")
     n.rule("epf_convert", "python3 " + converter.as_posix() + " $in --output $out $mode", "[EPF] $out")
     n.rule("epf_rtld_cxx", "mkdir -p $$(dirname $out) && $user_cxx "
-           "-O2 -g -std=c++17 -ffreestanding -fno-builtin -fno-stack-protector -fno-exceptions -fno-rtti "
+           "-O2 $DEBUG_FLAG -std=c++17 -ffreestanding -fno-builtin -fno-stack-protector -fno-exceptions -fno-rtti "
            "-fno-asynchronous-unwind-tables -mno-red-zone -fPIC -Wall -Wextra -Werror "
            "-I" + includes.as_posix() + " -MMD -MF $out.d -c $in -o $out",
            "[EPF CXX] $in", depfile="$out.d")

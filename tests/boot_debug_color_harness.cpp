@@ -9,6 +9,8 @@
 // scrolling, clearing and boot-marker code are the production implementations.
 extern const uint8_t _binary___font_hankaku_bin_start[256 * 16] = {};
 
+void write_serial_fmt_heapless(const char *, ...) {}
+
 static constexpr size_t GUARD = 64;
 static constexpr uint8_t SENTINEL = 0xa5;
 
@@ -40,7 +42,7 @@ static void normal_screen(PixelFormat format)
     auto untouched = storage;
     boot_debug::initialize(fbc);
     boot_debug::begin(fbc, boot_debug::Step::Cpu);
-#if DEVELOP_MODE_BOOT_DEBUG_COLOR == 1
+#if DEVELOP_MODE_BOOT_DEBUG_COLOR == 1 && BUILD_EDITION == DEBUG_VERSION
     assert(boot_debug::reserved_height(fbc) == 112);
     assert(pixel(fbc, 8 + 2 * 20, 8) == 0x00cfe8);
     assert(pixel(fbc, 8 + 2 * 20 + 8, 8) == 0x252b3b);
@@ -64,11 +66,25 @@ static void normal_screen(PixelFormat format)
     assert(std::equal(band.begin(), band.end(), fbc.frame_buffer));
 #else
     boot_debug::returned(fbc, boot_debug::Step::Cpu);
-    boot_debug::skip(fbc, boot_debug::Step::BootConfig, boot_debug::Step::Scheduler);
+    boot_debug::begin(fbc, boot_debug::Step::Idt);
+    boot_debug::skip(fbc, boot_debug::Step::InstallerPackages);
+    boot_debug::root_status("source read", 0, 512, 1024);
     assert(boot_debug::reserved_height(fbc) == 0);
     assert(storage == untouched);
     console_init(fbc);
     assert(pixel(fbc, 0, 0) == 0x0d1223);
+#if DEVELOP_MODE_BOOT_DEBUG_COLOR == 1
+    assert(boot_debug::show_failure(fbc) == 112);
+    assert(pixel(fbc, 8 + 2 * 20 + 15, 8) == 0x00cfe8);
+    assert(pixel(fbc, 8 + 3 * 20, 8) == 0x00cfe8);
+    assert(pixel(fbc, 8 + 3 * 20 + 8, 8) == 0x252b3b);
+    assert(pixel(fbc, 8 + 20, 8 + 2 * 20) == 0x6c7080);
+    boot_debug::initialize(fbc);
+    boot_debug::root_status("source rejected", -22, 0, 0);
+    assert(pixel(fbc, 8 + 2 * 20, 8) == 0x252b3b);
+#else
+    assert(boot_debug::show_failure(fbc) == 0);
+#endif
 #endif
     check_guards(storage, fbc);
 }

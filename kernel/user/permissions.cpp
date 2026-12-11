@@ -768,6 +768,9 @@ static bool path_access(const char *path, bool directory, int operation, uint8_t
     bool read = operation == IME_FILE_READ || operation == IME_FILE_READ_WRITE;
     bool metadata = operation == IME_FILE_STAT || operation == IME_FILE_LIST;
     if (!write && !read && !metadata) return false;
+    // Native network profiles include Wi-Fi PSKs and are consumed by kernel
+    // services. They are not user data, even for applications with NV access.
+    if (network_store_path(path, false) && (read || write)) return false;
     // The native CS-checked service serializes its two snapshots. Ordinary
     // writes must not race its commit marker or create writable aliases, even
     // when the application has broad NV/CS file permissions.

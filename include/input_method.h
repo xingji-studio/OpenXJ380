@@ -55,6 +55,7 @@ bool ime_vfs_access(vfs_node_t node, const char *path, ImeFileOperation operatio
 bool ime_vfs_requirements(vfs_node_t node, const char *path, ImeFileOperation operation, uint8_t *required);
 // Called by FAT after resolving a long/short filename, before opening data.
 void ime_vfs_resolved_name(vfs_node_t node, const char *name);
+bool ime_vfs_needs_long_name(vfs_node_t parent);
 
 void do_message_unfiltered(uint64_t type, uint64_t high, uint64_t low, void (*callback)(uint64_t, uint64_t, uint64_t),
                            tcb_t task);

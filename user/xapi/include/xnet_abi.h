@@ -36,6 +36,10 @@
 #define XNET_OP_CONFIG_SAVE    31U
 #define XNET_OP_CONFIG_RELOAD  32U
 #define XNET_OP_CONFIG_STATUS  33U
+#define XNET_OP_WIFI_STATUS    34U
+#define XNET_OP_WIFI_SCAN      35U
+#define XNET_OP_WIFI_CONNECT   36U
+#define XNET_OP_WIFI_DISCONNECT 37U
 
 // The syscall copies this envelope and each pointed input before publication.
 // input/output/auxiliary are user virtual addresses, never backend pointers.

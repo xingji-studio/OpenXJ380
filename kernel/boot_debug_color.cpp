@@ -14,6 +14,10 @@ constexpr uint32_t ROWS       = (STEP_COUNT + COLUMNS - 1) / COLUMNS;
 constexpr uint32_t BACKGROUND = 0x000d1223;
 constexpr uint32_t PENDING    = 0x00252b3b;
 constexpr uint32_t SKIPPED    = 0x006c7080;
+constexpr bool     SHOW_BOOT_PROGRESS = BUILD_EDITION == DEBUG_VERSION;
+
+enum class Cell : uint8_t { Pending, Entered, Returned, Skipped };
+static Cell steps[STEP_COUNT];
 static FrameBufferConfig root_framebuffer;
 static char root_previous[160], root_current[160], root_phase[80];
 static int root_error;
@@ -104,26 +108,71 @@ static void paint(const FrameBufferConfig &fbc, const Layout &layout, Step step,
     fill(fbc, x, y, width, layout.cell, color);
 }
 
-} // namespace
-
-uint32_t reserved_height(const FrameBufferConfig &fbc)
+static void paint_step(const FrameBufferConfig &fbc, const Layout &layout, uint32_t slot)
 {
-    return layout_for(fbc).height;
+    const Step step = static_cast<Step>(slot);
+    switch (steps[slot])
+    {
+    case Cell::Pending:
+        paint(fbc, layout, step, layout.cell, PENDING);
+        break;
+    case Cell::Entered:
+        paint(fbc, layout, step, layout.cell, PENDING);
+        paint(fbc, layout, step, layout.cell / 2, step_color(step));
+        break;
+    case Cell::Returned:
+        paint(fbc, layout, step, layout.cell, step_color(step));
+        break;
+    case Cell::Skipped:
+        paint(fbc, layout, step, layout.cell, SKIPPED);
+        break;
+    }
 }
 
-void initialize(const FrameBufferConfig &fbc)
+static uint32_t draw_steps(const FrameBufferConfig &fbc)
 {
-    Layout layout = layout_for(fbc);
-    if (layout.cell == 0) return;
-    root_framebuffer = fbc;
-    root_previous[0] = root_current[0] = root_phase[0] = 0;
-    root_error = 0;
+    const Layout layout = layout_for(fbc);
+    if (!layout.cell) return 0;
     // BSP-only, bounded, allocation-free stores: usable before CPU/heap setup.
     // No console or graphics locks are acquired, even with the boot gate shut.
     fill(fbc, 0, 0, fbc.horizontal_resolution, layout.height, BACKGROUND);
     for (uint32_t slot = 0; slot < STEP_COUNT; ++slot)
-        paint(fbc, layout, static_cast<Step>(slot), layout.cell, PENDING);
+        paint_step(fbc, layout, slot);
     __asm__ volatile("sfence" ::: "memory");
+    return layout.height;
+}
+
+static void update_steps(const FrameBufferConfig &fbc, Step first, Step last, Cell state)
+{
+    if (first > last || last >= Step::Count) return;
+    const Layout layout = SHOW_BOOT_PROGRESS ? layout_for(fbc) : Layout{};
+    for (uint32_t slot = static_cast<uint32_t>(first); slot <= static_cast<uint32_t>(last); ++slot)
+    {
+        steps[slot] = state;
+        if (layout.cell) paint_step(fbc, layout, slot);
+    }
+    if (layout.cell) __asm__ volatile("sfence" ::: "memory");
+}
+
+} // namespace
+
+uint32_t reserved_height(const FrameBufferConfig &fbc)
+{
+    return SHOW_BOOT_PROGRESS ? layout_for(fbc).height : 0;
+}
+
+uint32_t show_failure(const FrameBufferConfig &fbc)
+{
+    return draw_steps(fbc);
+}
+
+void initialize(const FrameBufferConfig &fbc)
+{
+    for (auto &step : steps) step = Cell::Pending;
+    root_framebuffer = fbc;
+    root_previous[0] = root_current[0] = root_phase[0] = 0;
+    root_error = 0;
+    if (SHOW_BOOT_PROGRESS) draw_steps(fbc);
 }
 
 void root_status(const char *phase, int error, uint64_t completed, uint64_t total)
@@ -142,10 +191,11 @@ void root_status(const char *phase, int error, uint64_t completed, uint64_t tota
         snprintf(root_current, sizeof(root_current), "ROOT: %s error=%d", phase, error);
     write_serial_fmt_heapless("%s\n", root_current);
 
+    if (!SHOW_BOOT_PROGRESS && !error) return;
     const auto &fbc = root_framebuffer;
-    Layout layout = layout_for(fbc);
-    if (!layout.cell) return;
-    uint32_t top = layout.height + 16; // Leave the existing progress bar intact.
+    const uint32_t height = SHOW_BOOT_PROGRESS ? reserved_height(fbc) : show_failure(fbc);
+    if (!height) return;
+    uint32_t top = height + 16;
     uint32_t color = error ? 0x00ff6b6b : 0x00e8edf2;
     const char *lines[] = {root_previous, root_current};
     for (unsigned row = 0; row < 2; ++row)
@@ -167,29 +217,17 @@ void root_status(const char *phase, int error, uint64_t completed, uint64_t tota
 
 void begin(const FrameBufferConfig &fbc, Step step)
 {
-    Layout layout = layout_for(fbc);
-    if (layout.cell == 0 || step >= Step::Count) return;
-    paint(fbc, layout, step, layout.cell, PENDING);
-    paint(fbc, layout, step, layout.cell / 2, step_color(step));
-    // Drain write-combining stores before entering a potentially stuck probe.
-    __asm__ volatile("sfence" ::: "memory");
+    update_steps(fbc, step, step, Cell::Entered);
 }
 
 void returned(const FrameBufferConfig &fbc, Step step)
 {
-    Layout layout = layout_for(fbc);
-    if (layout.cell == 0 || step >= Step::Count) return;
-    paint(fbc, layout, step, layout.cell, step_color(step));
-    __asm__ volatile("sfence" ::: "memory");
+    update_steps(fbc, step, step, Cell::Returned);
 }
 
 void skip(const FrameBufferConfig &fbc, Step first, Step last)
 {
-    Layout layout = layout_for(fbc);
-    if (layout.cell == 0 || first > last || last >= Step::Count) return;
-    for (uint32_t slot = static_cast<uint32_t>(first); slot <= static_cast<uint32_t>(last); ++slot)
-        paint(fbc, layout, static_cast<Step>(slot), layout.cell, SKIPPED);
-    __asm__ volatile("sfence" ::: "memory");
+    update_steps(fbc, first, last, Cell::Skipped);
 }
 
 } // namespace boot_debug
