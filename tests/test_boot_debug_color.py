@@ -22,13 +22,20 @@ class BootDebugColorTests(unittest.TestCase):
                 "inline void spin_lock(spin_t *) {}\n"
                 "inline void spin_unlock(spin_t *) {}\n"
             )
-            for value in (1, 0, 2):
-                with self.subTest(macro=value):
+            (work / "krlibc.h").write_text("#include <cstring>\n")
+            (work / "proto.hpp").write_text(
+                "#include <cstdio>\n"
+                "void write_serial_fmt_heapless(const char *, ...);\n"
+            )
+            for value, release in ((1, False), (0, False), (2, False), (1, True)):
+                with self.subTest(macro=value, release=release):
+                    edition = ["-DCONFIG_BUILD_EDITION_RELEASE"] if release else []
                     binary = work / f"boot-debug-{value}"
                     subprocess.run([
                         "clang++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-g", "-O2",
                         "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
                         f"-DDEVELOP_MODE_BOOT_DEBUG_COLOR={value}",
+                        *edition,
                         "-I", str(work), "-iquote", str(ROOT / "kernel"),
                         "-idirafter", str(ROOT / "include"),
                         str(ROOT / "tests/boot_debug_color_harness.cpp"),

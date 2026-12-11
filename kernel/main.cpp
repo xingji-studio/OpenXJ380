@@ -557,6 +557,7 @@ static void installer_boot_require(int result, const char *phase)
                                   unsigned(probe.interface_class), unsigned(probe.interface_subclass),
                                   unsigned(probe.interface_protocol), probe.request, probe.request_type,
                                   probe.opcode, probe.scsi_status);
+    boot_debug::root_status(phase, result, 0, 0);
     for (;;) __asm__ volatile("cli; hlt" ::: "memory");
 }
 
