@@ -15,16 +15,18 @@ constexpr uint32_t offer_base = 0xff000000U, offer_limit = 64;
 enum Kind { Display, Registry, Callback, Compositor, Shm, PoolObject, BufferObject,
             SurfaceObject, Region, Shell, XdgSurface, Toplevel, Output, Seat, PointerObject, KeyboardObject,
             DataManager, DataSourceObject, DataDevice, DataOffer, DmabufFactory, DmabufParams, Drm,
-            RelativeManager, RelativePointer, ConstraintsManager, LockedPointer, ConfinedPointer, DmabufFeedback };
+            RelativeManager, RelativePointer, ConstraintsManager, LockedPointer, ConfinedPointer, DmabufFeedback,
+            DecorationManager, ToplevelDecoration };
 constexpr const char *interfaces[] = {
     "wl_display", "wl_registry", "wl_callback", "wl_compositor", "wl_shm", "wl_shm_pool", "wl_buffer",
     "wl_surface", "wl_region", "xdg_wm_base", "xdg_surface", "xdg_toplevel", "wl_output", "wl_seat",
     "wl_pointer", "wl_keyboard", "wl_data_device_manager", "wl_data_source", "wl_data_device", "wl_data_offer",
     "zwp_linux_dmabuf_v1", "zwp_linux_buffer_params_v1", "wl_drm",
     "zwp_relative_pointer_manager_v1", "zwp_relative_pointer_v1", "zwp_pointer_constraints_v1",
-    "zwp_locked_pointer_v1", "zwp_confined_pointer_v1", "zwp_linux_dmabuf_feedback_v1"
+    "zwp_locked_pointer_v1", "zwp_confined_pointer_v1", "zwp_linux_dmabuf_feedback_v1",
+    "zxdg_decoration_manager_v1", "zxdg_toplevel_decoration_v1"
 };
-static_assert(sizeof(interfaces) / sizeof(interfaces[0]) == DmabufFeedback + 1, "protocol interface inventory");
+static_assert(sizeof(interfaces) / sizeof(interfaces[0]) == ToplevelDecoration + 1, "protocol interface inventory");
 struct Constraint
 {
     uint32_t lifetime;
@@ -68,9 +70,16 @@ struct Buffer
     Pool *pool;
     void *image;
 };
+struct Configure
+{
+    uint32_t serial;
+    Decoration decoration;
+};
 struct Surface
 {
-    uint32_t xdg, role;
+    uint32_t xdg, role, decoration;
+    Decoration preferred_decoration, acknowledged_decoration;
+    bool decoration_configured;
     Buffer *pending, *current;
     uint8_t *pixels;
     void *capture;
@@ -79,7 +88,8 @@ struct Surface
     bool x11, x11_mapped, x11_decorated;
     bool input_limited, pending_input_limited;
     uint32_t configure_width, configure_height;
-    uint32_t scale, pending_scale, configures[32];
+    uint32_t scale, pending_scale;
+    Configure configures[32];
     unsigned configure_count;
     uint32_t callbacks[32];
     unsigned callback_count;
@@ -100,7 +110,8 @@ constexpr Global globals[] = {
     {6, "wl_data_device_manager", 1, DataManager},
     {7, "zwp_linux_dmabuf_v1", dmabuf_feedback_version, DmabufFactory}, {8, "wl_drm", 2, Drm},
     {9, "zwp_relative_pointer_manager_v1", 1, RelativeManager},
-    {10, "zwp_pointer_constraints_v1", 1, ConstraintsManager}
+    {10, "zwp_pointer_constraints_v1", 1, ConstraintsManager},
+    {11, "zxdg_decoration_manager_v1", 1, DecorationManager}
 };
 
 class Reader
@@ -192,7 +203,7 @@ struct Session
     char render_node[128];
     uint64_t dmabuf_device;
     int (*create_dmabuf_table)(void *, const void *, size_t);
-    bool relative_pointer_enabled;
+    bool relative_pointer_enabled, server_decorations;
     PointerLockBackend pointer_lock;
     uint32_t active_lock;
     int32_t pointer_x, pointer_y;
@@ -603,9 +614,14 @@ struct Session
         if (state->resizing) states[count++] = 3;
         if (!Event(state->role, 0).word(width).word(height).array(states, count * sizeof(uint32_t)).send(backend))
             return false;
-        state->configures[state->configure_count++] = next_serial();
+        const Decoration decoration = state->decoration ? state->preferred_decoration : ClientSide;
+        if (state->decoration && !state->decoration_configured)
+        {
+            if (!Event(state->decoration, 0).word(decoration).send(backend)) return false;
+            state->decoration_configured = true;
+        }
+        state->configures[state->configure_count++] = {next_serial(), decoration};
         state->configured = true;
-        (void)id;
         return Event(state->xdg, 0).word(serial).send(backend);
     }
     bool output(uint32_t id, uint32_t version)
@@ -625,6 +641,7 @@ struct Session
             if (global.kind == Drm && !render_node[0]) continue;
             if (global.kind == RelativeManager && (!relative_pointer_enabled || !seat_available())) continue;
             if (global.kind == ConstraintsManager && (!pointer_lock.lock || !seat_available())) continue;
+            if (global.kind == DecorationManager && !server_decorations) continue;
             if (!Event(id, 0).word(global.name).string(global.interface).word(global_version(global)).send(backend))
                 return false;
         }
@@ -645,7 +662,8 @@ struct Session
                 constraint->region_pending = false;
             }
         }
-        if (state->role && !state->configured && !configure(id, state)) return false;
+        if (state->role && (!state->configured || (state->decoration && !state->decoration_configured)) &&
+            !configure(id, state)) return false;
         bool attached = state->attached;
         if (attached)
         {
@@ -687,10 +705,12 @@ struct Session
             if (right > width) right = width;
             if (bottom > height) bottom = height;
             if (right <= left || bottom <= top) return reject(state->xdg, 5, "empty window geometry");
+            const bool server_frame = state->x11 ? state->x11_decorated :
+                state->decoration && state->acknowledged_decoration == ServerSide;
             Frame frame = {state->pixels, buffer->width, buffer->height, buffer->width * 4,
                            buffer->format, state->scale,
                            left, top, int32_t(right - left), int32_t(bottom - top), state->title,
-                           state->x11 && state->x11_decorated ? ServerSide : ClientSide, state->capture};
+                           server_frame ? ServerSide : ClientSide, state->capture};
             if (!backend.present(backend.context, id, frame)) return reject(id, 2, "native presentation failed");
             if (!state->entered)
             {
@@ -704,6 +724,8 @@ struct Session
             if (!clear_focus(id)) return false;
             backend.hide(backend.context, id);
             state->configured = state->acknowledged = state->entered = false;
+            state->decoration_configured = false;
+            state->acknowledged_decoration = ClientSide;
             state->configure_count = 0;
             state->configure_width = state->configure_height = 0;
             state->maximized = state->resizing = false;
@@ -751,6 +773,8 @@ struct Session
                     return reject(id, 0, "relative pointer input is unavailable");
                 if (global.kind == ConstraintsManager && (!pointer_lock.lock || !seat_available()))
                     return reject(id, 0, "native pointer capture is unavailable");
+                if (global.kind == DecorationManager && !server_decorations)
+                    return reject(id, 0, "server decorations are unavailable");
                 if (strcmp(interface, global.interface) || !version || version > global_version(global))
                     return malformed();
                 if (!add(child, global.kind, version)) return false;
@@ -785,6 +809,41 @@ struct Session
                 return true;
             }
             return reject(id, 0, "unknown global");
+        }
+        case DecorationManager:
+        {
+            if (!opcode && reader.done()) return deleted(id);
+            if (opcode != 1) return malformed();
+            const uint32_t child = reader.word(), toplevel = reader.word();
+            Object *role = lookup(toplevel, Toplevel);
+            if (!reader.done() || !role) return malformed();
+            Surface *state = surface(role->parent);
+            if (state->decoration) return reject(id, 1, "toplevel already has a decoration object");
+            if (state->current || state->pending) return reject(id, 0, "toplevel already has a buffer");
+            if (!add(child, ToplevelDecoration, 1, role->parent)) return false;
+            state->decoration = child;
+            state->preferred_decoration = ServerSide;
+            state->decoration_configured = false;
+            return !state->configured || configure(role->parent, state);
+        }
+        case ToplevelDecoration:
+        {
+            Surface *state = surface(object->parent);
+            if (!opcode && reader.done())
+            {
+                state->decoration = 0;
+                state->acknowledged_decoration = ClientSide;
+                return deleted(id);
+            }
+            const uint32_t mode = opcode == 1 ? reader.word() : uint32_t(ServerSide);
+            if ((opcode != 1 && opcode != 2) || !reader.done() || (mode != ClientSide && mode != ServerSide))
+                return malformed();
+            if (state->preferred_decoration != mode)
+            {
+                state->preferred_decoration = Decoration(mode);
+                state->decoration_configured = false;
+            }
+            return !state->configured || configure(object->parent, state);
         }
         case ConstraintsManager:
         {
@@ -1123,6 +1182,8 @@ struct Session
                 int32_t x = int32_t(reader.word()), y = int32_t(reader.word());
                 Object *source = child ? lookup(child, BufferObject) : nullptr;
                 if (!reader.done() || (child && !source) || x || y) return malformed();
+                if (source && state->decoration && !state->decoration_configured)
+                    return reject(state->decoration, 0, "buffer attached before decoration configure");
                 Buffer *buffer = source ? static_cast<Buffer *>(source->data) : nullptr;
                 if (buffer) ++buffer->references;
                 release(state->pending);
@@ -1132,6 +1193,8 @@ struct Session
             }
             if (opcode == 2 || (opcode == 9 && object->version >= 4))
             {
+                if (state->decoration && !state->decoration_configured)
+                    return reject(state->decoration, 0, "buffer damaged before decoration configure");
                 reader.word(); reader.word(); reader.word(); reader.word();
                 return reader.done() || malformed();
             }
@@ -1217,12 +1280,12 @@ struct Session
             {
                 uint32_t ack = reader.word();
                 unsigned index = 0;
-                while (index < state->configure_count && state->configures[index] != ack) ++index;
+                while (index < state->configure_count && state->configures[index].serial != ack) ++index;
                 if (!reader.done() || !state->configured || index == state->configure_count)
                     return reject(id, 4, "invalid configure serial");
-                ++index;
+                state->acknowledged_decoration = state->configures[index++].decoration;
                 state->configure_count -= index;
-                memmove(state->configures, state->configures + index, state->configure_count * sizeof(uint32_t));
+                memmove(state->configures, state->configures + index, state->configure_count * sizeof(Configure));
                 state->acknowledged = true;
                 return true;
             }
@@ -1234,6 +1297,7 @@ struct Session
             if (!state) return malformed();
             if (!opcode && reader.done())
             {
+                if (state->decoration) return reject(state->decoration, 2, "decoration still owns the toplevel");
                 if (!clear_focus(object->parent)) return false;
                 backend.hide(backend.context, object->parent);
                 state->role = 0;
@@ -1387,6 +1451,14 @@ Session *create(const Backend &backend)
     session->objects[1] = display;
     session->error = "";
     return session;
+}
+
+bool enable_server_decorations(Session *session)
+{
+    if (!session || session->failed || session->request.object || session->length || session->descriptor_count)
+        return false;
+    session->server_decorations = true;
+    return true;
 }
 
 bool enable_render_node(Session *session, const char *path)
