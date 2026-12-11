@@ -22,19 +22,19 @@ The driver requires the exact firmware listed in
 [`kmod/wifi/firmware-pins.json`](../kmod/wifi/firmware-pins.json):
 `iwlwifi-8000C-36.ucode` (2,428,004 bytes,
 SHA-256 `a830767818a47b5c51ae3a763fa7a65b03703ce38d3ef5918d8cd7ba82859c64`).
-Firmware is optional at build time; without it the module loads but cannot
-initialize the adapter. To include it in a new image, obtain the pinned file
-and its matching `LICENCE.iwlwifi_firmware` from the Intel firmware release,
-then build with:
+System image builds include the pinned 8260 firmware and Intel license by
+default. The first build fetches the pinned files into `out/firmware/iwlwifi/`.
+To provide the two files from a local directory, set `IWLWIFI_FIRMWARE_DIR`.
+To deliberately build an image without these files, run:
 
 ```sh
-IWLWIFI_FIRMWARE_DIR=/absolute/path/to/firmware ./ninja -f build.ninja vdisk
+IWLWIFI_FIRMWARE=0 ./ninja -f build.ninja vdisk
 ```
 
 Staging verifies the pinned size and hash, installs the binary under
 `/system/firmware/iwlwifi/`, and copies its license and driver notices under
-`/system/licenses/iwlwifi/`. The Intel firmware license has its own terms;
-review them before redistributing an image that includes the optional binary.
+`/system/licenses/iwlwifi/`. Review the Intel firmware license before
+redistributing an image that includes the binary.
 
 ## Interactive Wi-Fi and boot profile
 
@@ -69,13 +69,11 @@ Keep that file private on the host, then build the image with:
 
 ```sh
 IWLWIFI_PROFILE_FILE=/absolute/path/to/wifi.conf \
-IWLWIFI_FIRMWARE_DIR=/absolute/path/to/firmware \
 ./ninja -f build.ninja vdisk
 ```
 
 `IWLWIFI_PROFILE_FILE` is optional; without it the image contains no Wi-Fi
-credentials. `IWLWIFI_FIRMWARE_DIR` must contain the pinned firmware and its
-license. The profile is validated during staging, copied to
+credentials. The profile is validated during staging, copied to
 `/config/network/wifi.conf`, and never printed by the build tools. For an
 existing installation, copy the same file into `/config/network/wifi.conf`
 using an administrator-controlled ext4 workflow and set its permissions to

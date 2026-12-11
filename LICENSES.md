@@ -15,7 +15,7 @@ binary distribution. The command-line image installs the repository notices at
 | FatFs | ChaN permissive license | `driver/fs/fatfs/ff.cpp` | `fatfs.txt` |
 | lwIP | BSD-style | compiled files under `kmod/netserver/lwip/` | `lwip-notice-full.txt` |
 | Intel iwlwifi and OpenBSD iwm driver adaptations | BSD-3-Clause AND ISC | `kmod/wifi/NOTICE`; `kmod/wifi/NOTICE.iwm`; `kmod/wifi/upstream/SOURCE.json` | `/system/licenses/iwlwifi/` |
-| Optional Intel Wi-Fi device firmware | Intel firmware license | `kmod/wifi/firmware-pins.json`; supplied separately | `/system/licenses/iwlwifi/LICENCE.iwlwifi_firmware` |
+| Intel Wi-Fi device firmware | Intel firmware license | `kmod/wifi/firmware-pins.json`; fetched separately | `/system/licenses/iwlwifi/LICENCE.iwlwifi_firmware` |
 | musl ELF definitions | MIT | `include/elf.h`; `third_party/musl-elf` | `musl-elf.txt`; `third-party compliance bundle` |
 | Rust alloc/compiler_builtins archive | Apache-2.0 OR MIT | `liballoc-x86_64.a`; `third_party/rust-runtime` | `liballoc.txt`; `third-party compliance bundle` |
 | talc allocator | MIT | `liballoc-x86_64.a`; `third_party/talc` | `third-party compliance bundle` |

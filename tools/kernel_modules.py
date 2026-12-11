@@ -4,6 +4,7 @@ Paths are relative to the selected OpenXJ380 checkout, while outputs stay in
 the caller's out/ directory. Product modules such as graphics are added by the
 parent build and never become dependencies of the standalone kernel.
 """
+import base64
 import hashlib
 import json
 import os
@@ -11,7 +12,12 @@ from pathlib import Path
 import shutil
 import stat
 import tempfile
+from urllib.request import urlopen
 
+
+PROVIDER_ROOT = Path(__file__).resolve().parents[1]
+WIFI_SOURCE_DIR = PROVIDER_ROOT / "kmod/wifi"
+WIFI_FIRMWARE_PINS = WIFI_SOURCE_DIR / "firmware-pins.json"
 
 DRIVER_SOURCES = {
     "e1000": ("e1000.cpp",),
@@ -113,30 +119,89 @@ def _stage_private_file(destination: Path, data: bytes) -> None:
         raise
 
 
-def stage_wifi_material(root: Path, firmware_dir: Path | None, profile_file: Path | None = None) -> None:
-    """Install driver notices and verify explicitly supplied firmware/profile inputs."""
-    provider = Path(__file__).resolve().parents[1]
-    wifi = provider / "kmod/wifi"
-    firmware_manifest = wifi / "firmware-pins.json"
+def _verify_firmware(data: bytes, pin: dict, source: Path | str) -> bytes:
+    if len(data) != pin["size"] or hashlib.sha256(data).hexdigest() != pin["sha256"]:
+        raise ValueError(f"Intel Wi-Fi firmware input does not match the pin: {source}")
+    return data
+
+
+def _read_firmware(source: Path, pin: dict) -> bytes:
+    with source.open("rb") as handle:
+        return _verify_firmware(handle.read(pin["size"] + 1), pin, source)
+
+
+def _cache_8260_firmware(cache: Path) -> None:
+    pins = json.loads(WIFI_FIRMWARE_PINS.read_text(encoding="utf-8"))
+    cache.mkdir(parents=True, exist_ok=True)
+    for pin in [pins["license"], *pins["models"]["8260"]["files"]]:
+        destination = cache / pin["name"]
+        try:
+            _read_firmware(destination, pin)
+        except (FileNotFoundError, ValueError):
+            url = f'{pins["gitiles"]}/{pin["name"]}?format=TEXT'
+            encoded_size = 4 * ((pin["size"] + 2) // 3)
+            with urlopen(url, timeout=30) as response:
+                data = base64.b64decode(response.read(encoded_size + 2).strip(), validate=True)
+            _verify_firmware(data, pin, url)
+            temporary = None
+            try:
+                with tempfile.NamedTemporaryFile(dir=cache, delete=False) as output:
+                    temporary = Path(output.name)
+                    output.write(data)
+                os.replace(temporary, destination)
+            finally:
+                if temporary is not None:
+                    temporary.unlink(missing_ok=True)
+
+
+def wifi_firmware_enabled() -> bool:
+    setting = os.environ.get("IWLWIFI_FIRMWARE", "1")
+    if setting not in ("0", "1"):
+        raise ValueError("IWLWIFI_FIRMWARE must be 0 or 1")
+    return setting == "1"
+
+
+def stage_image_wifi(root: Path, project: Path) -> None:
+    enabled = wifi_firmware_enabled()
+    profile = os.environ.get("IWLWIFI_PROFILE_FILE")
+    profile_file = project / Path(profile).expanduser() if profile else None
+    firmware_dir = None
+    if enabled:
+        supplied = os.environ.get("IWLWIFI_FIRMWARE_DIR")
+        firmware_dir = project / Path(supplied).expanduser() if supplied else project / "out/firmware/iwlwifi"
+        if not supplied:
+            try:
+                _cache_8260_firmware(firmware_dir)
+            except (OSError, ValueError) as error:
+                raise ValueError(f"could not provision Intel 8260 firmware: {error}. "
+                                 "Set IWLWIFI_FIRMWARE_DIR to a verified local copy or IWLWIFI_FIRMWARE=0.") from error
+    stage_wifi_material(root, firmware_dir, profile_file, require_8260=enabled)
+    if not enabled:
+        pins = json.loads(WIFI_FIRMWARE_PINS.read_text(encoding="utf-8"))
+        (root / "system/licenses/iwlwifi" / pins["license"]["name"]).unlink(missing_ok=True)
+        for model in pins["models"].values():
+            for pin in model["files"]:
+                (root / "system/firmware/iwlwifi" / pin["name"]).unlink(missing_ok=True)
+
+
+def stage_wifi_material(root: Path, firmware_dir: Path | None, profile_file: Path | None = None,
+                        *, require_8260: bool = False) -> None:
+    """Install driver notices and verify firmware and profile inputs."""
     files = {}
     if firmware_dir is not None:
-        pins = json.loads(firmware_manifest.read_text(encoding="utf-8"))
-        selected = [model["files"] for model in pins["models"].values()
-                    if any((firmware_dir / pin["name"]).exists() for pin in model["files"])]
+        pins = json.loads(WIFI_FIRMWARE_PINS.read_text(encoding="utf-8"))
+        selected = [model["files"] for name, model in pins["models"].items()
+                    if (require_8260 and name == "8260") or
+                    any((firmware_dir / pin["name"]).exists() for pin in model["files"])]
         if not selected:
             raise ValueError(f"no pinned Intel Wi-Fi firmware found in {firmware_dir}")
         for pin in [pins["license"], *(pin for model in selected for pin in model)]:
-            source = firmware_dir / pin["name"]
-            with source.open("rb") as handle:
-                data = handle.read(pin["size"] + 1)
-            if len(data) != pin["size"] or hashlib.sha256(data).hexdigest() != pin["sha256"]:
-                raise ValueError(f"Intel Wi-Fi firmware input does not match the pin: {source}")
-            files[pin["name"]] = data
+            files[pin["name"]] = _read_firmware(firmware_dir / pin["name"], pin)
 
     destination = root / "system/licenses/iwlwifi"
     destination.mkdir(parents=True, exist_ok=True)
-    for notice in (provider / "LICENSE", wifi / "NOTICE", wifi / "NOTICE.iwm",
-                   wifi / "upstream/SOURCE.json", firmware_manifest):
+    for notice in (PROVIDER_ROOT / "LICENSE", WIFI_SOURCE_DIR / "NOTICE", WIFI_SOURCE_DIR / "NOTICE.iwm",
+                   WIFI_SOURCE_DIR / "upstream/SOURCE.json", WIFI_FIRMWARE_PINS):
         shutil.copyfile(notice, destination / notice.name)
 
     if profile_file is not None:

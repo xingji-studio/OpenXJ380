@@ -2,6 +2,7 @@
   "schema": 1,
   "driver_baseline": "Linux v6.6, ffc253263a1375a65fa6c9f62a893e9767fbebfa",
   "source": "https://gitlab.com/kernel-firmware/linux-firmware/-/tree/20231030",
+  "gitiles": "https://kernel.googlesource.com/pub/scm/linux/kernel/git/firmware/linux-firmware/+/2b304bfecb274d53f38b676d85b43bcb83db30dd",
   "license": {
     "name": "LICENCE.iwlwifi_firmware",
     "size": 2046,

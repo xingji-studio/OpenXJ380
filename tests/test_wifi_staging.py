@@ -1,9 +1,15 @@
-"""Check that local Wi-Fi credentials are validated and staged privately."""
+"""Check Wi-Fi firmware acquisition and private profile staging."""
+import base64
+import hashlib
 import importlib.util
+import io
+import json
+import os
 from pathlib import Path
 import stat
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -13,6 +19,39 @@ SPEC.loader.exec_module(KERNEL_MODULES)
 
 
 class WifiStagingTests(unittest.TestCase):
+    def test_default_fetches_pinned_8260_then_reuses_cache_and_can_opt_out(self):
+        with tempfile.TemporaryDirectory(prefix="xj380-wifi-firmware-") as temporary:
+            work = Path(temporary)
+            files = {"iwlwifi-8000C-36.ucode": b"test firmware", "LICENCE.iwlwifi_firmware": b"test license"}
+            pins = {name: {"name": name, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+                    for name, data in files.items()}
+            manifest = work / "firmware-pins.json"
+            manifest.write_text(json.dumps({
+                "gitiles": "https://example.invalid/firmware",
+                "license": pins["LICENCE.iwlwifi_firmware"],
+                "models": {"8260": {"files": [pins["iwlwifi-8000C-36.ucode"]]}},
+            }))
+            firmware = work / "image/system/firmware/iwlwifi/iwlwifi-8000C-36.ucode"
+            license_file = work / "image/system/licenses/iwlwifi/LICENCE.iwlwifi_firmware"
+
+            def download(url, *, timeout):
+                file = url.rsplit("/", 1)[1].split("?", 1)[0]
+                return io.BytesIO(base64.b64encode(files[file]))
+
+            with (patch.dict(os.environ, {}, clear=True),
+                  patch.object(KERNEL_MODULES, "WIFI_FIRMWARE_PINS", manifest),
+                  patch.object(KERNEL_MODULES, "urlopen", side_effect=download) as fetch):
+                KERNEL_MODULES.stage_image_wifi(work / "image", work)
+                self.assertEqual(firmware.read_bytes(), files[firmware.name])
+                self.assertEqual(license_file.read_bytes(), files[license_file.name])
+                KERNEL_MODULES.stage_image_wifi(work / "image", work)
+                self.assertEqual(fetch.call_count, 2)
+                with patch.dict(os.environ, {"IWLWIFI_FIRMWARE": "0", "IWLWIFI_FIRMWARE_DIR": "missing"}):
+                    KERNEL_MODULES.stage_image_wifi(work / "image", work)
+                self.assertFalse(firmware.exists())
+                self.assertFalse(license_file.exists())
+                self.assertEqual(fetch.call_count, 2)
+
     def test_profile_parser_matches_driver_limits(self):
         valid_profiles = (
             b"ssid=Office WiFi\npsk=correct-horse-battery-staple\n",
