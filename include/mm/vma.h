@@ -11,6 +11,7 @@
 #define VMA_FILE_SHARED 0x80 // Coherent ordinary-file pages; no PROT_NONE/EOF fault restoration yet.
 #define VMA_FILE_SHARED_READ VMA_FILE_SHARED // Preserve the existing flag value and source compatibility.
 #define VMA_FILE_MAYWRITE 0x100 // Captured mapping rights, independent of later FD close or reuse.
+#define VMA_RENDER 0x200 // Device mappings cannot be made executable or moved with MREMAP_FIXED.
 
 #include "krlibc.h"
 

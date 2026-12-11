@@ -56,6 +56,7 @@ static const char *debug_syscall_name(uint64_t nr)
     case SYS_PREAD64: return "pread64";
     case SYS_PWRITE64: return "pwrite64";
     case SYS_POLL: return "poll";
+    case SYS_PPOLL: return "ppoll";
     case SYS_LSEEK: return "lseek";
     case SYS_MMAP: return "mmap";
     case SYS_MSYNC: return "msync";

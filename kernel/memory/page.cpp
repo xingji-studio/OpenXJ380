@@ -11,6 +11,7 @@
 #include <mm/uaccess.h>
 #include <proto.hpp>
 #include <task/pcb.h>
+#include <task/exit_status.h>
 #include <task/scheduler.h>
 #include <task/termination.h>
 #include <task/vfork.h>
@@ -503,7 +504,8 @@ err:;
         ulog_err("Page Fault (0x0000000e)");
         if (current_task != NULL && current_task->parent_group != NULL)
         {
-            kill_proc(current_task->parent_group, 128 + 11, true);
+            auto *process = current_task->parent_group;
+            kill_proc(process, process->linux_abi ? process_signal_exit(SIGSEGV) : 128 + SIGSEGV, true);
             scheduler_restore_depth(scheduler_depth);
             open_interrupt;
             scheduler_yield();

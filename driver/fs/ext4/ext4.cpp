@@ -1952,6 +1952,17 @@ void ext4fs_init()
     }
 }
 
+int ext4fs_prepare_mapping_unmount(vfs_node_t root)
+{
+    if (!ext4fs_owns_node(root) || !root->handle) return -EINVAL;
+    Guard guard;
+    Mount *mount = static_cast<Node *>(root->handle)->mount;
+    if (operation_has_failed() || mount->io_failed) return -EIO;
+    int error = prune_shared_files(mount);
+    if (error) return error;
+    return mount->shared_files ? -EBUSY : 0;
+}
+
 bool ext4fs_owns_node(vfs_node_t node)
 {
     return node && ((filesystem_id > 0 && node->fsid == filesystem_id) ||

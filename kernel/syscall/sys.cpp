@@ -3324,8 +3324,9 @@ sys_(mmap, uint64_t addr, size_t length, uint64_t prot, uint64_t flags, int fd,
     if (prot & PROT_WRITE) vma->vm_flags |= VMA_WRITE;
     if (prot & PROT_EXEC) vma->vm_flags |= VMA_EXEC;
     if (flags & MAP_SHARED) vma->vm_flags |= VMA_SHARED;
-    if (file_handle && (memfile_is_node(file_handle->node) || tmpfs_is_memory_file(file_handle->node) ||
-                        gfx_render_is_file(file_handle->node)))
+    if (file_handle && gfx_render_is_file(file_handle->node))
+        vma->vm_flags |= VMA_MEMFILE | VMA_RENDER;
+    else if (file_handle && (memfile_is_node(file_handle->node) || tmpfs_is_memory_file(file_handle->node)))
         vma->vm_flags |= VMA_MEMFILE;
     else if (file_handle && (file_handle->node->type & ~(file_delete | file_unlinked)) == file_none &&
              (flags & MAP_SHARED))
@@ -3620,6 +3621,11 @@ sys_(mprotect, uint64_t addr, size_t length, uint64_t prot)
                                       previous_end, next_start, data_addition, 0);
             return SYSCALL_FAULT_(ENOMEM);
         }
+        if ((vma->vm_flags & VMA_RENDER) && (prot & PROT_EXEC))
+        {
+            mm_op_lock_release();
+            return SYSCALL_FAULT_(EACCES);
+        }
         if ((vma->vm_flags & VMA_FILE_SHARED) &&
             (!prot || ((prot & PROT_WRITE) && !(vma->vm_flags & VMA_FILE_MAYWRITE))))
         {
@@ -3745,6 +3751,8 @@ sys_(mremap, uint64_t old_addr, uint64_t old_size, uint64_t new_size, uint64_t f
 
     vma_t *vma = vma_find(mgr, (unsigned long)old_addr);
     if (!vma || vma->vm_start != (unsigned long)old_addr) { return SYSCALL_FAULT_(EINVAL); }
+    if ((vma->vm_flags & VMA_RENDER) && (flags & MREMAP_FIXED))
+        return SYSCALL_FAULT_(EINVAL);
     if ((vma->vm_flags & (VMA_MEMFILE | VMA_FILE_SHARED_READ)) && new_size > vma->vm_end - vma->vm_start)
         return SYSCALL_FAULT_(EOPNOTSUPP);
 
@@ -4013,7 +4021,7 @@ static bool poll_node_notifies(vfs_node_t node)
     extern int pipefs_id;
     return eventfd_is_node(node) || inotify_is_node(node) ||
            (pipefs_id && int(node->fsid) == pipefs_id && (node->type & file_pipe)) ||
-           socket_poll_notifications_supported(node);
+           socket_poll_notifications_supported(node) || gfx_render_is_file(node) || gfx_prime_is_file(node);
 }
 
 static uint64_t poll_kernel_fds(struct pollfd *fds_user, size_t nfds, size_t timeout, bool nanoseconds = false)

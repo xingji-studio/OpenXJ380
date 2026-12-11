@@ -3,6 +3,7 @@
 #include <proto.hpp>
 #include <stdint.h>
 #include <task/scheduler.h>
+#include <task/exit_status.h>
 #include <cpu/regio.h>
 #include <wsod.h>
 
@@ -29,7 +30,7 @@ static bool deliver_user_exception(X64_REGS *regs, int sig, int code, uint64_t t
     // process; it must never close the global boot scheduler gate.
     try_write_serial_fmt("[linux-fault] task=%s sig=%d trap=%llu rip=%llx rsp=%llx rbp=%llx address=%llx\n",
                          task->name, sig, trap, regs->rip, regs->rsp, regs->rbp, address);
-    kill_proc(task->parent_group, 128 + sig, true);
+    kill_proc(task->parent_group, process_signal_exit(sig), true);
     open_interrupt;
     scheduler_yield();
     while (true) __asm__ volatile("hlt");
