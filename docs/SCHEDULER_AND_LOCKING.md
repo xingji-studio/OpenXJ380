@@ -44,8 +44,8 @@ runs after cache restoration; the BSP finalizes the firmware topology before
 publishing the fast path. Partial startup, missing features or failed readback
 retain the existing CPUID/LAPIC lookup. Tokens are bounded by the final CPU
 count and require an initialized scheduler queue. Preserve user GS state and
-the fixed entry ABI; the register stores CPU identity and does not change the
-HPET time source. The contract follows the [Intel RDPID instruction reference](https://www.intel.com/content/dam/www/public/us/en/documents/manuals/64-ia-32-architectures-software-developer-vol-2b-manual.pdf).
+the fixed entry ABI; the register stores CPU identity independently of the
+selected clock source. The contract follows the [Intel RDPID instruction reference](https://www.intel.com/content/dam/www/public/us/en/documents/manuals/64-ia-32-architectures-software-developer-vol-2b-manual.pdf).
 `tests/test_cpu_identity_aux.py` covers publication ordering, mixed feature
 support, readback failures, sparse APIC IDs and invalid-token fallback; the
 legacy identity fixture continues to exercise the CPUID/LAPIC paths.
@@ -109,15 +109,15 @@ Wake placement caps old sleeper lag with `max(old_vruntime, queue_base - credit)
 it must never erase consumed CPU time. A remote wake uses the target queue's
 non-idle runnable current task, or its minimum runnable vruntime, rather than the
 calling CPU's unrelated vruntime domain. CPU accounting and placement retain
-terminal-state CAS rules. The hardware timer remains at 250Hz; no task class
-receives an audio-specific priority or slice. The timer reevaluates selection
-at the first interrupt after the current task's nanosecond slice expires.
-Four interrupts remain a fallback for a stalled or regressing clock and the
-explicit yield path, not the normal conversion from a four-ms slice to ticks.
+terminal-state CAS rules. The native timer runs at 250 Hz. KVM guests with stable
+pvclock support target 4000 Hz. The timer reconsiders a running task at
+slice expiry or after four ticks, whichever comes first. This bounds the
+interval to 1 ms on a 4000 Hz guest. CPU accounting uses elapsed nanoseconds
+at every rate. An explicit yield can still request immediate selection.
 At 250Hz, waiting four interrupts would stretch that slice to sixteen ms and
 delay both runnable competitors and expired short sleepers. The product's
 `tests/test_scheduler_quantum.py` executes the production timer and selector at
-250Hz and 1000Hz, with the old four-tick condition as a failing control. It also
+250 Hz, 1000 Hz and 4000 Hz, with the old four-tick condition as a failing control. It also
 checks short slices, between-tick dispatch, blocking, yield and disabled gates.
 `tests/test_scheduler_fairness.py` executes the production timer and selection
 with sixteen sub-tick sleepers competing against an ordinary four-ms-slice
@@ -125,7 +125,13 @@ producer. An old-policy control reproduces starvation; the fixed policy has
 bounded dispatch. It also checks exact interval accounting, residual switch
 work, sleep exclusion, clock anomalies, remote queue domains and saturation.
 
-LAPIC timer calibration preserves the 250Hz target. Each endpoint brackets a
+Each CPU chooses the LAPIC period from the advertised stable KVM clock features.
+The BSP switches nanoTime to pvclock only after all vCPUs register their own
+records and a bounded HPET sample anchors the two time domains. An invalid or
+unstable sample switches readers back to HPET with a monotonic offset. The
+timer period chosen during calibration is independent of that fallback.
+
+During LAPIC calibration each endpoint brackets a
 current-count read with HPET reads; subtract two observed counts from the same
 continuous one-shot interval and normalize by their actual midpoint elapsed
 time. Never assume the minimum wait was the full calibration interval: MMIO

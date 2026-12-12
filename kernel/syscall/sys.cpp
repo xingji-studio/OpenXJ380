@@ -3358,7 +3358,11 @@ sys_(mmap, uint64_t addr, size_t length, uint64_t prot, uint64_t flags, int fd,
     }
 
     if (flags & MAP_FIXED) {
-        vma_unmap_range(mgr, start_addr, end_addr);
+        if (vma_unmap_range(mgr, start_addr, end_addr) != 0) {
+            vma_free(vma);
+            mm_op_lock_release();
+            return SYSCALL_FAULT_(ENOMEM);
+        }
         unmap_virtual_page(process, start_addr, aligned_len);
         unmap_page_range(pagedir, start_addr, aligned_len);
     }
@@ -3653,41 +3657,37 @@ sys_(mprotect, uint64_t addr, size_t length, uint64_t prot)
         return SYSCALL_FAULT_(ENOMEM);
     }
 
+    // A boundary split can fail to allocate metadata or retain the file.
+    // Prepare both boundaries before making any protection changes.
+    vma_t *first = vma_find(mgr, start);
+    if (first->vm_start < start && vma_split(first, start) != 0)
+    {
+        const uint64_t vma_start = first->vm_start;
+        const uint64_t vma_end = first->vm_end;
+        mm_op_lock_release();
+        linux_mprotect_diagnostic(process, "split-start", start, end, start,
+                                  vma_start, vma_end, data_addition, 0);
+        return SYSCALL_FAULT_(ENOMEM);
+    }
+    vma_t *last = vma_find(mgr, end - 1);
+    if (last->vm_end > end && vma_split(last, end) != 0)
+    {
+        const uint64_t vma_start = last->vm_start;
+        const uint64_t vma_end = last->vm_end;
+        mm_op_lock_release();
+        linux_mprotect_diagnostic(process, "split-end", start, end, vma_start,
+                                  vma_start, vma_end, data_addition, 0);
+        return SYSCALL_FAULT_(ENOMEM);
+    }
+
     cursor = start;
     while (cursor < end) {
         vma_t *vma = vma_find(mgr, cursor);
-        if (vma == NULL) break;
-
-        if (vma->vm_start < start) {
-            if (vma_split(vma, start) != 0)
-            {
-                uint64_t vma_start = vma->vm_start;
-                uint64_t vma_end = vma->vm_end;
-                mm_op_lock_release();
-                linux_mprotect_diagnostic(process, "split-start", start, end, cursor,
-                                          vma_start, vma_end, data_addition, 0);
-                return SYSCALL_FAULT_(ENOMEM);
-            }
-            vma = vma_find(mgr, start);
-        }
-        if (vma != NULL && vma->vm_end > end) {
-            if (vma_split(vma, end) != 0)
-            {
-                uint64_t vma_start = vma->vm_start;
-                uint64_t vma_end = vma->vm_end;
-                mm_op_lock_release();
-                linux_mprotect_diagnostic(process, "split-end", start, end, cursor,
-                                          vma_start, vma_end, data_addition, 0);
-                return SYSCALL_FAULT_(ENOMEM);
-            }
-        }
-        if (vma != NULL) {
-            vma->vm_flags &= ~(VMA_READ | VMA_WRITE | VMA_EXEC);
-            if (prot & PROT_READ) vma->vm_flags |= VMA_READ;
-            if (prot & PROT_WRITE) vma->vm_flags |= VMA_WRITE;
-            if (prot & PROT_EXEC) vma->vm_flags |= VMA_EXEC;
-            cursor = vma->vm_end;
-        }
+        vma->vm_flags &= ~(VMA_READ | VMA_WRITE | VMA_EXEC);
+        if (prot & PROT_READ) vma->vm_flags |= VMA_READ;
+        if (prot & PROT_WRITE) vma->vm_flags |= VMA_WRITE;
+        if (prot & PROT_EXEC) vma->vm_flags |= VMA_EXEC;
+        cursor = vma->vm_end;
     }
 
     // PROT_NONE leaves retain their original frames even without a present

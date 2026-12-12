@@ -1056,7 +1056,7 @@ static size_t scheduler_cpu_index(PROCESSOR_INFO *cpu)
     return (size_t)-1;
 }
 
-static size_t add_task_impl(tcb_t new_task, lock_node *prepared)
+static size_t add_task_impl(tcb_t new_task, lock_node *prepared, bool prefer_ap = false)
 {
     if (new_task == NULL) return -1;
 	    
@@ -1104,17 +1104,24 @@ static size_t add_task_impl(tcb_t new_task, lock_node *prepared)
     size_t min_queue_size = scheduler_queue_size(min_cpu->scheduler_queue);
     size_t cpu_count = get_cpu_num();
     if (cpu_count > MAX_CPU_NUM) cpu_count = MAX_CPU_NUM;
+    // Some boot-lived workers do enough work to contend with BSP services.
+    // Prefer an initialized AP for an opted-in worker at its initial enqueue.
+    const uint64_t bsp_lapic_id = prefer_ap ? get_bsp() : 0;
+    bool selected_bsp = prefer_ap && min_cpu->lapic_id == bsp_lapic_id;
     for (size_t i = 0; i < cpu_count; i++)
     {
         PROCESSOR_INFO *cpui = get_cpu(i);
         if (cpui == NULL || cpui->scheduler_queue == NULL || cpui == min_cpu) continue;
+        const bool candidate_bsp = prefer_ap && cpui->lapic_id == bsp_lapic_id;
+        if (candidate_bsp && !selected_bsp) continue;
 
         size_t queue_size = scheduler_queue_size(cpui->scheduler_queue);
-        if (queue_size < min_queue_size)
+        if (queue_size < min_queue_size || (selected_bsp && !candidate_bsp))
         {
             min_cpu = cpui;
             min_cpu_index = i;
             min_queue_size = queue_size;
+            selected_bsp = candidate_bsp;
         }
     }
 
@@ -1163,6 +1170,12 @@ size_t add_task_preallocated(tcb_t new_task, lock_node *prepared)
 {
     if (!prepared) return (size_t)-1;
     return add_task_impl(new_task, prepared);
+}
+
+size_t add_task_preallocated_prefer_ap(tcb_t new_task, lock_node *prepared)
+{
+    if (!prepared) return (size_t)-1;
+    return add_task_impl(new_task, prepared, true);
 }
 
 void remove_task(tcb_t task)
