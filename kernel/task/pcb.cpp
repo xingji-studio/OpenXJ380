@@ -2259,6 +2259,7 @@ static void prepare_clone_context(tcb_t task, const ThreadCloneState *clone, tcb
     task->user_stack_top = clone->stack ? clone->stack : creator->user_stack_top;
     task->fs = (clone->flags & CLONE_SETTLS_FLAG) ? 0 : creator->fs;
     task->fs_base = (clone->flags & CLONE_SETTLS_FLAG) ? clone->tls : creator->fs_base;
+    task->user_gs_base = creator->user_gs_base;
     memcpy(task->actions, creator->actions, sizeof(task->actions));
     task->blocked = creator->blocked;
     task->linux_no_new_privs = __atomic_load_n(&creator->linux_no_new_privs, __ATOMIC_ACQUIRE);
@@ -2285,6 +2286,7 @@ uint64_t thread_clone(struct X64_REGS *reg, uint64_t flags, uint64_t stack, int 
     if ((stack && check_user_overflow(stack, 1)) || !clone_tls_is_valid(flags, tls))
         return SYSCALL_FAULT_(EINVAL);
     creator->fs_base = read_fsbase();
+    creator->user_gs_base = read_gsbase();
     ThreadCloneState clone = {*reg, flags, stack, tls, parent_tid, child_tid, {}};
     memcpy(&clone.user_fpu, syscall_entry_fpu(reg), sizeof(clone.user_fpu));
     bool was_interrupt_enabled = are_interrupts_enabled();
@@ -2375,6 +2377,26 @@ static int exec_image_error(uint64_t entry, bool linux_abi, const LinuxCredentia
     // private image. A namespaced caller must stay within the Linux ABI.
     if (!linux_abi && linux_credential_user_namespace(credential)) return -EPERM;
     return 0;
+}
+
+// The initial stack has a lazy page reservation, but it also needs a VMA.
+// glibc locates the main thread's stack in /proc/self/maps for pthread_getattr_np.
+// Build this record while the exec image is still private.
+static bool register_linux_exec_stack(pcb_t image, uint64_t base)
+{
+    vma_t *stack = vma_alloc();
+    if (!stack) return false;
+    stack->vm_start = base;
+    stack->vm_end   = base + BIG_USER_STACK;
+    stack->vm_flags = VMA_READ | VMA_WRITE | VMA_ANON | VMA_INITIAL_STACK;
+    stack->vm_type  = VMA_TYPE_ANON;
+    stack->vm_name  = strdup("[stack]");
+    if (!stack->vm_name || vma_insert(&image->vma_manager, stack) != 0)
+    {
+        vma_free(stack);
+        return false;
+    }
+    return true;
 }
 
 uint64_t process_execve(char *path, char **argv, char **envp)
@@ -2643,7 +2665,7 @@ uint64_t process_execve(char *path, char **argv, char **envp)
         return (uint64_t)exec_ret;
     }
     uint64_t stack = page_reserve_process_user_range(&image, BIG_USER_STACK);
-    if (stack == 0)
+    if (stack == 0 || (image.linux_abi && !register_linux_exec_stack(&image, stack)))
     {
         free_owned_pointer_queue(new_virt_queue);
         vma_manager_exit_cleanup(&image.vma_manager);
@@ -2810,6 +2832,7 @@ uint64_t process_execve(char *path, char **argv, char **envp)
     current_task->winnum         = 0;
     current_task->fs             = GET_SEL(4 * 8, SA_RPL3);
     current_task->fs_base        = 0;
+    current_task->user_gs_base   = 0;
     // Old-image cleanup is complete. Release only this fork's caller, without
     // consuming another thread's child-exit record or allocating a message.
     vfork_completion_exec(process);
@@ -3393,6 +3416,7 @@ static uint64_t prepare_fork_process(tcb_t parent_task, const X64_REGS *frame, c
     const bool set_tls = (clone_flags & CLONE_SETTLS_FLAG) != 0;
     task->fs = set_tls ? 0 : parent_task->fs;
     task->fs_base = set_tls ? tls : parent_task->fs_base;
+    task->user_gs_base = parent_task->user_gs_base;
     task->tid = child->pid;
     {
         MmOperationScope memory;
@@ -3493,6 +3517,7 @@ uint64_t process_fork(struct X64_REGS *reg, bool is_vfork, uint64_t user_stack, 
     if (!clone_tls_is_valid(clone_flags, tls)) return uint64_t(-EINVAL);
 
     X64_REGS frame = *reg;
+    parent_task->user_gs_base = read_gsbase();
     uint64_t fs_base = read_fsbase();
     if (fs_base || !parent_task->fs_base) parent_task->fs_base = fs_base;
     ForkRuntimeScope runtime;

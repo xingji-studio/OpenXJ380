@@ -284,6 +284,7 @@ struct thread_control_block
     LinuxCredential *linux_credential; // Owned immutable Linux IDs; NULL uses live native role IDs.
     TaskFsContext *fs_context; // Owned by this TCB; may be shared by CLONE_FS.
     LinuxPidIdentity *linux_tid_identity; // Owned by a worker; null for a process leader or initial-namespace thread.
+    uint64_t user_gs_base; // Saved across preemption, including a blocked syscall.
 };
 
 extern pcb_t kernel_group;

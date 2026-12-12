@@ -396,10 +396,15 @@ ENTRY(syscall_handler)
     movq %r12, %rdi
     movq %gs:CPU_CURRENT_TASK, %rax
     movq THREAD_SYSCALL_USER_RSP(%rax), %rsi
+    // Keep the CPU pointer in KGSBASE in all preemptible code, just as on
+    // IRQ entry. Only the masked entry/return stubs dereference CPU-local GS.
+    swapgs
     call c_syscall_handler
     // Slow syscalls may enable IRQs after the entry image is complete. Mask
     // them again before restoring user FPU state and touching return scratch.
     cli
+    swapgs
+    lfence
     fxrstor64 (%rsp)
     movq %r12, %rsp
 

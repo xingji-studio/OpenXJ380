@@ -2428,12 +2428,21 @@ sys_(arch_prctl, uint64_t code, uint64_t addr)
         thread->fs_base = addr;
         write_fsbase(thread->fs_base);
         break;
-    case ARCH_GET_FS: return thread->fs_base;
-    // case ARCH_SET_GS:
-    //     thread->gs_base = addr;
-    //     write_gsbase(thread->gs_base);
-    //     break;
-    // case ARCH_GET_GS: return thread->gs_base;
+    case ARCH_SET_GS:
+        if (addr != 0 && check_user_overflow(addr, 1)) return SYSCALL_FAULT_(EPERM);
+        write_gsbase(addr);
+        thread->user_gs_base = addr;
+        break;
+    case ARCH_GET_FS:
+    case ARCH_GET_GS:
+    {
+        // Native xapi uses the return value. Linux writes to the caller's pointer.
+        uint64_t base = code == ARCH_GET_GS ? read_gsbase() : thread->fs_base;
+        if (!thread->parent_group || !thread->parent_group->linux_abi) return base;
+        if (!addr || !copy_to_user_pagedir(current_user_pagedir(), reinterpret_cast<void *>(addr), &base, sizeof(base)))
+            return SYSCALL_FAULT_(EFAULT);
+        break;
+    }
     default: return SYSCALL_FAULT;
     }
     return 0;
@@ -2449,9 +2458,8 @@ sys_(arch_prctl, uint64_t code, uint64_t addr)
 #define SECCOMP_SET_MODE_STRICT 0
 #define SECCOMP_SET_MODE_FILTER 1
 #define SECCOMP_GET_ACTION_AVAIL 2
-#define SECCOMP_FILTER_FLAG_TSYNC 1
 
-static uint64_t linux_seccomp_install(tcb_t task, uint64_t program_address, bool synchronize)
+static uint64_t linux_seccomp_install(tcb_t task, uint64_t program_address)
 {
     if (task == NULL || task->parent_group == NULL) return SYSCALL_FAULT_(ESRCH);
     if (program_address == 0) return SYSCALL_FAULT_(EFAULT);
@@ -2485,44 +2493,8 @@ static uint64_t linux_seccomp_install(tcb_t task, uint64_t program_address, bool
     if (filter == NULL) return static_cast<uint64_t>(error);
 
     linux_seccomp_filter *previous = task->linux_seccomp;
-    if (synchronize)
-    {
-        pcb_t process = task->parent_group;
-        lock_queue *threads = process ? process->thread_queue : NULL;
-        if (threads == NULL)
-        {
-            seccomp_filter_unref(filter);
-            return SYSCALL_FAULT_(EOPNOTSUPP);
-        }
-
-        bool found = false, has_sibling = false;
-        spin_lock(&threads->lock);
-        queue_foreach(threads, node)
-        {
-            tcb_t thread = static_cast<tcb_t>(node->data);
-            if (thread == NULL) continue;
-            TaskStatus status = __atomic_load_n(&thread->status, __ATOMIC_ACQUIRE);
-            if (status == DEATH || status == OUT) continue;
-            if (thread == task) found = true;
-            else has_sibling = true;
-        }
-        if (found && !has_sibling)
-        {
-            task->linux_seccomp = filter;
-            __atomic_add_fetch(&task->linux_seccomp_filters, size_t(1), __ATOMIC_RELEASE);
-        }
-        spin_unlock(&threads->lock);
-        if (!found || has_sibling)
-        {
-            seccomp_filter_unref(filter);
-            return SYSCALL_FAULT_(EOPNOTSUPP);
-        }
-    }
-    else
-    {
-        task->linux_seccomp = filter;
-        __atomic_add_fetch(&task->linux_seccomp_filters, size_t(1), __ATOMIC_RELEASE);
-    }
+    task->linux_seccomp = filter;
+    __atomic_add_fetch(&task->linux_seccomp_filters, size_t(1), __ATOMIC_RELEASE);
     seccomp_filter_unref(previous);
     return 0;
 }
@@ -2532,8 +2504,11 @@ sys_(seccomp, uint32_t operation, uint32_t flags, uint64_t arguments)
     tcb_t task = get_current_task();
     if (operation == SECCOMP_SET_MODE_FILTER)
     {
-        if (flags & ~SECCOMP_FILTER_FLAG_TSYNC) return SYSCALL_FAULT_(EOPNOTSUPP);
-        return linux_seccomp_install(task, arguments, (flags & SECCOMP_FILTER_FLAG_TSYNC) != 0);
+        // Flag validation precedes the program copy. EFAULT on a null TSYNC
+        // probe would advertise synchronization that we cannot provide once
+        // siblings exist. Let Linux callers install filters per thread.
+        if (flags != 0) return SYSCALL_FAULT_(EINVAL);
+        return linux_seccomp_install(task, arguments);
     }
     if (operation == SECCOMP_GET_ACTION_AVAIL)
     {
@@ -2568,7 +2543,7 @@ sys_(prctl, int option, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
     case PR_SET_SECCOMP:
         if (a2 == 1) return SYSCALL_FAULT_(EOPNOTSUPP);
         if (a2 != 2) return SYSCALL_FAULT_(EINVAL);
-        return linux_seccomp_install(task, a3, false);
+        return linux_seccomp_install(task, a3);
     case PR_SET_NAME:
         if (task == NULL) return SYSCALL_FAULT_(ESRCH);
         if (a2 == 0) return SYSCALL_FAULT_(EFAULT);
@@ -3135,7 +3110,8 @@ static uint64_t linux_data_bytes_in_range(pcb_t process, uint64_t start, uint64_
     uint64_t total = 0;
     for (vma_t *vma = process->vma_manager.vma_list; vma != NULL; vma = vma->vm_next)
     {
-        if (!(vma->vm_flags & VMA_WRITE) || (vma->vm_flags & (VMA_SHARED | VMA_FILE_SHARED))) continue;
+        if (!(vma->vm_flags & VMA_WRITE) || (vma->vm_flags & (VMA_SHARED | VMA_FILE_SHARED | VMA_INITIAL_STACK)))
+            continue;
         uint64_t overlap_start = vma->vm_start > start ? vma->vm_start : start;
         uint64_t overlap_end = vma->vm_end < end ? vma->vm_end : end;
         if (overlap_end <= overlap_start) continue;
@@ -3637,7 +3613,7 @@ sys_(mprotect, uint64_t addr, size_t length, uint64_t prot)
             return SYSCALL_FAULT_(!prot ? EOPNOTSUPP : EACCES);
         }
         if ((prot & PROT_WRITE) &&
-            !(vma->vm_flags & (VMA_SHARED | VMA_FILE_SHARED)) &&
+            !(vma->vm_flags & (VMA_SHARED | VMA_FILE_SHARED | VMA_INITIAL_STACK)) &&
             !(vma->vm_flags & VMA_WRITE))
         {
             uint64_t segment_end = vma->vm_end < end ? vma->vm_end : end;
@@ -3753,7 +3729,9 @@ sys_(mremap, uint64_t old_addr, uint64_t old_size, uint64_t new_size, uint64_t f
     if (!vma || vma->vm_start != (unsigned long)old_addr) { return SYSCALL_FAULT_(EINVAL); }
     if ((vma->vm_flags & VMA_RENDER) && (flags & MREMAP_FIXED))
         return SYSCALL_FAULT_(EINVAL);
-    if ((vma->vm_flags & (VMA_MEMFILE | VMA_FILE_SHARED_READ)) && new_size > vma->vm_end - vma->vm_start)
+    // mremap cannot grow the fixed stack reservation beyond its stack limit.
+    if ((vma->vm_flags & (VMA_MEMFILE | VMA_FILE_SHARED_READ | VMA_INITIAL_STACK)) &&
+        new_size > vma->vm_end - vma->vm_start)
         return SYSCALL_FAULT_(EOPNOTSUPP);
 
     // 如果新大小更小，直接截断

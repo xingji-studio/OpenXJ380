@@ -12,6 +12,7 @@
 #define VMA_FILE_SHARED_READ VMA_FILE_SHARED // Preserve the existing flag value and source compatibility.
 #define VMA_FILE_MAYWRITE 0x100 // Captured mapping rights, independent of later FD close or reuse.
 #define VMA_RENDER 0x200 // Device mappings cannot be made executable or moved with MREMAP_FIXED.
+#define VMA_INITIAL_STACK 0x400 // Initial process stack reservation, accounted separately from RLIMIT_DATA.
 
 #include "krlibc.h"
 

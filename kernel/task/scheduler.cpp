@@ -297,25 +297,24 @@ __attribute__((naked)) void save_registers()
 void change_proccess(registers_t *reg, tcb_t current_task0, tcb_t target)
 {
     current_task0->fs_base = read_fsbase();
+    if (current_task0->task_level == TASK_APPLICATION_LEVEL) current_task0->user_gs_base = read_gsbase();
 
     switch_page_directory(target->parent_group->pagedir);
     set_kernel_stack(target->kernel_stack);
-    write_kgsbase((uint64_t)get_current_cpu());
+    uint64_t cpu_base = (uint64_t)get_current_cpu();
+    write_kgsbase(cpu_base);
+    // A user task can be descheduled in user code, an IRQ, or a syscall.
+    // handler.S swaps GS only in the non-preemptible assembly stubs.
+    write_gsbase(target->task_level == TASK_APPLICATION_LEVEL ? target->user_gs_base : cpu_base);
 
     if ((target->context0.cs & 0x3) == 0x3) {
-        // Returning to user mode: keep user GSBASE clear and leave CPU-local
-        // data in KGSBASE for the next syscall/swapgs entry.
-        write_gsbase(0);
         __asm__ __volatile__("movq %0, %%fs\n\t" ::"r"(target->fs));
     } else {
-        // Returning to kernel mode (for example, resuming inside a syscall):
-        // kernel code expects %gs to point at the current CPU area.
         uint64_t fs_selector = target->fs;
         if (target->task_level != TASK_APPLICATION_LEVEL && fs_selector == 0)
         {
             fs_selector = 0x10;
         }
-        write_gsbase((uint64_t)get_current_cpu());
         __asm__ __volatile__("movq %0, %%fs\n\t" ::"r"(fs_selector));
     }
     write_fsbase(target->fs_base);

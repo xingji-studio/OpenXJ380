@@ -38,6 +38,14 @@ in `kernel/task/scheduler.cpp` are intentional ABI checks. New per-CPU state
 belongs after those assembly fields unless every assembly offset is reviewed
 and updated together.
 
+For application threads, preemptible code runs with the user GS base active
+and the CPU pointer in IA32_KERNEL_GS_BASE. The syscall entry stub uses
+`swapgs` for its CPU-local accesses and swaps back before calling C.
+The return stub masks interrupts before swapping again and restores user GS
+on both SYSRET and IRET paths. Keep these pairs balanced. The scheduler
+saves the live GS base and restores it even when resuming a blocked syscall.
+Use `get_current_cpu()` in C code because the application controls GS.
+
 CPU identity can use a tagged array index in IA32_TSC_AUX when every online
 CPU advertises RDPID and verifies its own register during startup. AP setup
 runs after cache restoration; the BSP finalizes the firmware topology before
