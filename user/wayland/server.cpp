@@ -16,29 +16,82 @@ constexpr uint32_t offer_base = 0xff000000U, offer_limit = 64;
 enum Kind { Display, Registry, Callback, Compositor, Shm, PoolObject, BufferObject,
             SurfaceObject, Region, Shell, XdgSurface, Toplevel, Output, Seat, PointerObject, KeyboardObject,
             DataManager, DataSourceObject, DataDevice, DataOffer, DmabufFactory, DmabufParams, Drm,
-            RelativeManager, RelativePointer, ConstraintsManager, LockedPointer, ConfinedPointer, DmabufFeedback,
-            DecorationManager, ToplevelDecoration, TextInputManager, TextInputObject };
-constexpr const char *interfaces[] = {
-    "wl_display", "wl_registry", "wl_callback", "wl_compositor", "wl_shm", "wl_shm_pool", "wl_buffer",
-    "wl_surface", "wl_region", "xdg_wm_base", "xdg_surface", "xdg_toplevel", "wl_output", "wl_seat",
-    "wl_pointer", "wl_keyboard", "wl_data_device_manager", "wl_data_source", "wl_data_device", "wl_data_offer",
-    "zwp_linux_dmabuf_v1", "zwp_linux_buffer_params_v1", "wl_drm",
-    "zwp_relative_pointer_manager_v1", "zwp_relative_pointer_v1", "zwp_pointer_constraints_v1",
-    "zwp_locked_pointer_v1", "zwp_confined_pointer_v1", "zwp_linux_dmabuf_feedback_v1",
-    "zxdg_decoration_manager_v1", "zxdg_toplevel_decoration_v1",
-    "zwp_text_input_manager_v3", "zwp_text_input_v3"
+            RelativeManager,
+            RelativePointer,
+            ConstraintsManager,
+            LockedPointer,
+            ConfinedPointer,
+            DmabufFeedback,
+            Subcompositor,
+            Subsurface,
+            PositionerObject,
+            Popup
 };
-static_assert(sizeof(interfaces) / sizeof(interfaces[0]) == TextInputObject + 1, "protocol interface inventory");
-struct TextInput
+constexpr const char *interfaces[] = {"wl_display",
+                                      "wl_registry",
+                                      "wl_callback",
+                                      "wl_compositor",
+                                      "wl_shm",
+                                      "wl_shm_pool",
+                                      "wl_buffer",
+                                      "wl_surface",
+                                      "wl_region",
+                                      "xdg_wm_base",
+                                      "xdg_surface",
+                                      "xdg_toplevel",
+                                      "wl_output",
+                                      "wl_seat",
+                                      "wl_pointer",
+                                      "wl_keyboard",
+                                      "wl_data_device_manager",
+                                      "wl_data_source",
+                                      "wl_data_device",
+                                      "wl_data_offer",
+                                      "zwp_linux_dmabuf_v1",
+                                      "zwp_linux_buffer_params_v1",
+                                      "wl_drm",
+                                      "zwp_relative_pointer_manager_v1",
+                                      "zwp_relative_pointer_v1",
+                                      "zwp_pointer_constraints_v1",
+                                      "zwp_locked_pointer_v1",
+                                      "zwp_confined_pointer_v1",
+                                      "zwp_linux_dmabuf_feedback_v1",
+                                      "wl_subcompositor",
+                                      "wl_subsurface",
+                                      "xdg_positioner",
+                                      "xdg_popup"};
+static_assert(sizeof(interfaces) / sizeof(interfaces[0]) == Popup + 1, "protocol interface inventory");
+constexpr unsigned tree_depth_limit = 64;
+struct RectOp
 {
-    TextInputState pending;
-    uint32_t commits;
-    bool changed;
+    int32_t x, y, width, height;
+    bool    add;
+};
+struct InputRegion
+{
+    RectOp   rects[64];
+    unsigned count;
+};
+struct Placement
+{
+    uint32_t surface;
+    int32_t  x, y;
+};
+struct Layout
+{
+    Placement *items;
+    unsigned   count;
+};
+struct Positioner
+{
+    int32_t  width, height, x, y, anchor_width, anchor_height, offset_x, offset_y;
+    uint32_t anchor, gravity, adjustment;
 };
 struct Constraint
 {
     uint32_t lifetime;
     bool active, defunct, limited, pending_limited, region_pending;
+    bool     cached_limited, cached_pending;
 };
 struct DataSource
 {
@@ -78,10 +131,12 @@ struct Buffer
     Pool *pool;
     void *image;
 };
-struct Configure
+struct Surface;
+struct CachedChild
 {
-    uint32_t serial;
-    Decoration decoration;
+    uint32_t     id;
+    Surface     *state;
+    CachedChild *next;
 };
 struct Surface
 {
@@ -103,6 +158,19 @@ struct Surface
     unsigned callback_count;
     int32_t x, y, width, height, pending_x, pending_y, pending_width, pending_height;
     char title[256];
+    // Pending state is snapshotted at commit, even when an ancestor delays its
+    // application. Cached pixels are owned copies, never released SHM aliases.
+    Surface     *cached;
+    CachedChild *children;
+    Layout       layout, pending_layout;
+    InputRegion  input, pending_input;
+    uint32_t     subsurface, parent;
+    bool         sub_role, synchronized;
+    uint32_t     popup_parent;
+    uint64_t     popup_order;
+    Positioner   positioner;
+    int32_t      popup_x, popup_y, popup_width, popup_height;
+    bool         popup_role, toplevel_role, dismissed, grabbed;
 };
 struct Object
 {
@@ -113,14 +181,17 @@ struct Object
 };
 struct Global { uint32_t name; const char *interface; uint32_t version; Kind kind; };
 constexpr Global globals[] = {
-    {1, "wl_compositor", 4, Compositor}, {2, "wl_shm", 1, Shm},
-    {3, "xdg_wm_base", 1, Shell}, {4, "wl_output", 2, Output}, {5, "wl_seat", 5, Seat},
-    {6, "wl_data_device_manager", 1, DataManager},
-    {7, "zwp_linux_dmabuf_v1", dmabuf_feedback_version, DmabufFactory}, {8, "wl_drm", 2, Drm},
-    {9, "zwp_relative_pointer_manager_v1", 1, RelativeManager},
-    {10, "zwp_pointer_constraints_v1", 1, ConstraintsManager},
-    {11, "zxdg_decoration_manager_v1", 1, DecorationManager},
-    {12, "zwp_text_input_manager_v3", 1, TextInputManager}
+    {1,  "wl_compositor",                   4,                       Compositor        },
+    {2,  "wl_shm",                          1,                       Shm               },
+    {3,  "xdg_wm_base",                     1,                       Shell             },
+    {4,  "wl_output",                       2,                       Output            },
+    {5,  "wl_seat",                         5,                       Seat              },
+    {6,  "wl_data_device_manager",          1,                       DataManager       },
+    {7,  "zwp_linux_dmabuf_v1",             dmabuf_feedback_version, DmabufFactory     },
+    {8,  "wl_drm",                          2,                       Drm               },
+    {9,  "zwp_relative_pointer_manager_v1", 1,                       RelativeManager   },
+    {10, "zwp_pointer_constraints_v1",      1,                       ConstraintsManager},
+    {11, "wl_subcompositor",                1,                       Subcompositor     }
 };
 
 class Reader
@@ -202,6 +273,7 @@ struct Session
     size_t mapped_bytes;
     size_t imported_bytes;
     size_t retained_bytes;
+    unsigned    cached_count;
     uint32_t serial;
     uint32_t keyboard_surface, pointer_surface;
     uint32_t pointer_press_surface, pointer_press_serial;
@@ -216,17 +288,9 @@ struct Session
     PointerLockBackend pointer_lock;
     uint32_t active_lock;
     int32_t pointer_x, pointer_y;
-    TextInputBackend text_input;
-    uint32_t active_text_input, text_control;
-    bool text_password;
-
-    void deactivate_text_input()
-    {
-        if (!active_text_input) return;
-        active_text_input = 0;
-        text_password = false;
-        text_input.update(backend.context, keyboard_surface, {});
-    }
+    uint64_t           popup_order;
+    uint32_t           keyboard_press_serial;
+    uint32_t           pointer_buttons, pointer_grab_surface;
 
     bool reject(uint32_t object, uint32_t code, const char *message)
     {
@@ -378,6 +442,336 @@ struct Session
         Object *object = lookup(id, SurfaceObject);
         return object ? static_cast<Surface *>(object->data) : nullptr;
     }
+    bool copy_layout(Layout &destination, const Layout &source)
+    {
+        auto *items = static_cast<Placement *>(malloc(source.count * sizeof(Placement)));
+        if (!items) return reject(1, 2, "surface layout allocation failed");
+        memcpy(items, source.items, source.count * sizeof(Placement));
+        free(destination.items);
+        destination = {items, source.count};
+        return true;
+    }
+    void remove_child(Layout &layout, uint32_t child)
+    {
+        for (unsigned i = 0; i < layout.count; ++i)
+            if (layout.items[i].surface == child)
+            {
+                memmove(layout.items + i, layout.items + i + 1, (--layout.count - i) * sizeof(Placement));
+                return;
+            }
+    }
+    bool insert_child(Layout &layout, uint32_t child)
+    {
+        if (layout.count >= object_limit) return reject(child, 2, "surface layout limit");
+        auto *items = static_cast<Placement *>(realloc(layout.items, (layout.count + 1) * sizeof(Placement)));
+        if (!items) return reject(child, 2, "surface layout allocation failed");
+        layout.items                 = items;
+        layout.items[layout.count++] = {child, 0, 0};
+        return true;
+    }
+    void discard_cache(Surface *state)
+    {
+        if (!state->cached) return;
+        free_snapshot(state->cached);
+        state->cached = nullptr;
+    }
+    void free_snapshot(Surface *snapshot)
+    {
+        while (snapshot->children)
+        {
+            CachedChild *child = snapshot->children;
+            snapshot->children = child->next;
+            free_snapshot(child->state);
+            free(child);
+        }
+        clear_pixels(snapshot);
+        release(snapshot->current);
+        free(snapshot->layout.items);
+        free(snapshot);
+        --cached_count;
+    }
+    bool merge_snapshot(Surface *older, Surface *newer)
+    {
+        if (older->callback_count + newer->callback_count > 32) return reject(1, 2, "cached callback limit");
+        if (newer->attached)
+        {
+            release(older->current);
+            clear_pixels(older);
+            older->current     = newer->current;
+            newer->current     = nullptr;
+            older->pixels      = newer->pixels;
+            newer->pixels      = nullptr;
+            older->capture     = newer->capture;
+            newer->capture     = nullptr;
+            older->pixel_bytes = newer->pixel_bytes;
+            newer->pixel_bytes = 0;
+            older->attached    = true;
+        }
+        older->scale         = newer->scale;
+        older->x             = newer->x;
+        older->y             = newer->y;
+        older->width         = newer->width;
+        older->height        = newer->height;
+        older->input         = newer->input;
+        older->input_limited = newer->input_limited;
+        free(older->layout.items);
+        older->layout = newer->layout;
+        newer->layout = {};
+        memcpy(older->callbacks + older->callback_count, newer->callbacks, newer->callback_count * sizeof(uint32_t));
+        older->callback_count += newer->callback_count;
+        while (newer->children)
+        {
+            CachedChild *child    = newer->children;
+            CachedChild *previous = older->children;
+            while (previous && previous->id != child->id)
+                previous = previous->next;
+            if (previous)
+            {
+                if (!merge_snapshot(previous->state, child->state)) return false;
+                newer->children = child->next;
+                free(child);
+            }
+            else
+            {
+                newer->children = child->next;
+                child->next     = older->children;
+                older->children = child;
+            }
+        }
+        free_snapshot(newer);
+        return true;
+    }
+    bool capture_children(uint32_t id, Surface *snapshot)
+    {
+        bool inherited = effectively_synchronized(id);
+        for (uint32_t child = 2; child < object_limit; ++child)
+        {
+            Surface *sub = surface(child);
+            if (!sub || !sub->subsurface || sub->parent != id || !sub->cached || (!inherited && !sub->synchronized))
+                continue;
+            CachedChild *previous = snapshot->children;
+            while (previous && previous->id != child)
+                previous = previous->next;
+            if (previous)
+            {
+                if (!merge_snapshot(previous->state, sub->cached)) return false;
+                sub->cached = nullptr;
+            }
+            else
+            {
+                auto *link = static_cast<CachedChild *>(calloc(1, sizeof(CachedChild)));
+                if (!link) return reject(id, 2, "cached child allocation failed");
+                *link              = {child, sub->cached, snapshot->children};
+                snapshot->children = link;
+                sub->cached        = nullptr;
+            }
+        }
+        return true;
+    }
+    uint32_t root(uint32_t id)
+    {
+        for (unsigned depth = 0; id && depth < tree_depth_limit; ++depth)
+        {
+            Surface *state = surface(id);
+            if (!state) return 0;
+            uint32_t parent = state->sub_role ? state->parent : state->popup_parent;
+            if (!parent) return state->sub_role || state->popup_role ? 0 : id;
+            id = parent;
+        }
+        return 0;
+    }
+    bool effectively_synchronized(uint32_t id)
+    {
+        for (unsigned depth = 0; id && depth < tree_depth_limit; ++depth)
+        {
+            Surface *state = surface(id);
+            if (!state || !state->subsurface) return false;
+            if (state->synchronized) return true;
+            id = state->parent;
+        }
+        return false;
+    }
+    bool descendant(uint32_t child, uint32_t ancestor)
+    {
+        for (unsigned depth = 0; child && depth < tree_depth_limit; ++depth)
+        {
+            if (child == ancestor) return true;
+            Surface *state = surface(child);
+            child          = state ? state->sub_role ? state->parent : state->popup_parent : 0;
+        }
+        return false;
+    }
+    unsigned branch_height(uint32_t id, unsigned depth = 0)
+    {
+        if (depth >= tree_depth_limit) return tree_depth_limit;
+        unsigned height = 1;
+        for (uint32_t child = 2; child < object_limit; ++child)
+        {
+            Surface *state = surface(child);
+            if (!state || (state->parent != id && state->popup_parent != id)) continue;
+            unsigned next = 1 + branch_height(child, depth + 1);
+            if (next > height) height = next;
+        }
+        return height;
+    }
+    bool surface_offset(uint32_t child, uint32_t ancestor, int64_t &x, int64_t &y)
+    {
+        x = y = 0;
+        for (unsigned depth = 0; child && depth < tree_depth_limit; ++depth)
+        {
+            if (child == ancestor) return true;
+            Surface *state = surface(child);
+            if (!state) return false;
+            uint32_t parent_id = state->sub_role ? state->parent : state->popup_parent;
+            Surface *parent    = surface(parent_id);
+            if (!parent) return false;
+            if (state->sub_role)
+            {
+                bool found = false;
+                for (unsigned i = 0; i < parent->layout.count; ++i)
+                    if (parent->layout.items[i].surface == child)
+                    {
+                        x     += parent->layout.items[i].x;
+                        y     += parent->layout.items[i].y;
+                        found  = true;
+                        break;
+                    }
+                if (!found) return false;
+            }
+            else
+            {
+                x += int64_t(parent->x) + state->popup_x - state->x;
+                y += int64_t(parent->y) + state->popup_y - state->y;
+            }
+            child = parent_id;
+        }
+        return false;
+    }
+    uint32_t top_grab(uint32_t target)
+    {
+        uint32_t result = 0;
+        uint64_t order  = 0;
+        for (uint32_t id = 2; id < object_limit; ++id)
+        {
+            Surface *state = surface(id);
+            if (state && state->grabbed && !state->dismissed && state->role && state->current &&
+                (!target || root(id) == target) && state->popup_order > order)
+            {
+                result = id;
+                order  = state->popup_order;
+            }
+        }
+        return result;
+    }
+    bool release_desynchronized(Surface *snapshot)
+    {
+        CachedChild **cursor = &snapshot->children;
+        while (*cursor)
+        {
+            CachedChild *child = *cursor;
+            if (!effectively_synchronized(child->id))
+            {
+                *cursor      = child->next;
+                bool applied = apply_snapshot(child->id, child->state);
+                free(child);
+                if (!applied) return false;
+            }
+            else
+            {
+                if (!release_desynchronized(child->state)) return false;
+                cursor = &child->next;
+            }
+        }
+        return true;
+    }
+    bool forget_snapshot_child(Surface *snapshot, uint32_t target)
+    {
+        remove_child(snapshot->layout, target);
+        CachedChild **cursor = &snapshot->children;
+        while (*cursor)
+        {
+            CachedChild *child = *cursor;
+            if (child->id == target)
+            {
+                if (!discard_snapshot_callbacks(child->state)) return false;
+                *cursor = child->next;
+                free_snapshot(child->state);
+                free(child);
+            }
+            else
+            {
+                if (!forget_snapshot_child(child->state, target)) return false;
+                cursor = &child->next;
+            }
+        }
+        return true;
+    }
+    bool input_contains(Surface *state, int64_t x, int64_t y)
+    {
+        if (!state->input_limited) return true;
+        bool inside = false;
+        for (unsigned i = 0; i < state->input.count; ++i)
+        {
+            const RectOp &rect = state->input.rects[i];
+            if (x >= int64_t(rect.x) * 256 && y >= int64_t(rect.y) * 256 && x < (int64_t(rect.x) + rect.width) * 256 &&
+                y < (int64_t(rect.y) + rect.height) * 256)
+                inside = rect.add;
+        }
+        return inside;
+    }
+    uint32_t hit_test(uint32_t id, int64_t &x, int64_t &y, unsigned depth = 0)
+    {
+        Surface *state = surface(id);
+        if (!state || !state->current || state->dismissed || depth >= tree_depth_limit) return 0;
+        uint64_t order = ~uint64_t(0);
+        for (;;)
+        {
+            uint32_t target   = 0;
+            uint64_t selected = 0;
+            for (uint32_t child = 2; child < object_limit; ++child)
+            {
+                Surface *popup = surface(child);
+                if (popup && popup->popup_parent == id && popup->role && !popup->dismissed &&
+                    popup->popup_order < order && popup->popup_order > selected)
+                {
+                    selected = popup->popup_order;
+                    target   = child;
+                }
+            }
+            if (!target) break;
+            Surface *popup   = surface(target);
+            int64_t  local_x = x - int64_t(state->x + int64_t(popup->popup_x) - popup->x) * 256;
+            int64_t  local_y = y - int64_t(state->y + int64_t(popup->popup_y) - popup->y) * 256;
+            uint32_t hit     = hit_test(target, local_x, local_y, depth + 1);
+            if (hit)
+            {
+                x = local_x;
+                y = local_y;
+                return hit;
+            }
+            order = selected;
+        }
+        for (unsigned i = state->layout.count; i-- > 0;)
+        {
+            const Placement &item = state->layout.items[i];
+            if (item.surface == id)
+            {
+                if (x >= 0 && y >= 0 && x < int64_t(state->current->width / state->scale) * 256 &&
+                    y < int64_t(state->current->height / state->scale) * 256 && input_contains(state, x, y))
+                    return id;
+                continue;
+            }
+            int64_t  local_x = x - int64_t(item.x) * 256, local_y = y - int64_t(item.y) * 256;
+            uint32_t hit = hit_test(item.surface, local_x, local_y, depth + 1);
+            if (hit)
+            {
+                x = local_x;
+                y = local_y;
+                return hit;
+            }
+        }
+        return 0;
+    }
     bool dmabuf_available() const
     {
         return backend.dmabuf && backend.dmabuf->import && backend.dmabuf->snapshot && backend.dmabuf->destroy;
@@ -443,7 +837,9 @@ struct Session
             backend.dmabuf->destroy(backend.context, image);
             return reject(id, 7, "GPU buffer allocation failed");
         }
-        *buffer = {1, child, 0, d.width, d.height, d.width * 4, 0, nullptr, image};
+        *buffer = {
+            1,       child, 0, d.width, d.height, d.width * 4, uint32_t(d.format == xrgb8888 || d.format == xbgr8888),
+            nullptr, image};
         imported_bytes += bytes;
         created->data = buffer;
         return immediate || Event(id, 0).word(child).send(backend);
@@ -576,6 +972,7 @@ struct Session
                 if (lookup(id, KeyboardObject) && !Event(id, 2).word(next_serial()).word(keyboard_surface).send(backend))
                     return false;
         keyboard_surface = target;
+        keyboard_press_serial = 0;
         // Native window activation is our desktop policy for CSD styling.
         // Keyboard enter/leave alone does not update xdg_toplevel state.
         // Teardown withdraws focus without configuring an unmapped role.
@@ -585,7 +982,8 @@ struct Session
             for (uint32_t id : transition)
             {
                 Surface *state = id ? surface(id) : nullptr;
-                if (state && state->configured && state->current && !configure(id, state)) return false;
+                if (state && !state->popup_role && state->configured && state->current && !configure(id, state))
+                    return false;
             }
         }
         if (!target) return update_constraints();
@@ -600,6 +998,7 @@ struct Session
     bool pointer_focus(uint32_t target, int32_t x, int32_t y, uint32_t time)
     {
         if (target && !surface(target)) return false;
+        if (!target) pointer_buttons = pointer_grab_surface = 0;
         bool changed = pointer_surface != target;
         if (pointer_surface != target)
         {
@@ -656,9 +1055,10 @@ struct Session
     }
     bool clear_focus(uint32_t target)
     {
-        if (pointer_press_surface == target) pointer_press_surface = pointer_press_serial = 0;
-        if (keyboard_surface == target && !keyboard_focus(0, false)) return false;
-        if (pointer_surface == target && !pointer_focus(0, 0, 0, backend.milliseconds(backend.context))) return false;
+        if (descendant(pointer_press_surface, target)) pointer_press_surface = pointer_press_serial = 0;
+        if (descendant(keyboard_surface, target) && !keyboard_focus(0, false)) return false;
+        if (descendant(pointer_surface, target) && !pointer_focus(0, 0, 0, backend.milliseconds(backend.context)))
+            return false;
         return true;
     }
     bool configure(uint32_t id, Surface *state, uint32_t width = 0, uint32_t height = 0)
@@ -677,20 +1077,28 @@ struct Session
             width = state->configure_width;
             height = state->configure_height;
         }
-        uint32_t states[3] = {};
-        unsigned count = 0;
-        if (keyboard_surface == id) states[count++] = 4;
-        if (state->maximized) states[count++] = 1;
-        if (state->resizing) states[count++] = 3;
-        if (!Event(state->role, 0).word(width).word(height).array(states, count * sizeof(uint32_t)).send(backend))
-            return false;
-        const Decoration decoration = state->decoration ? state->preferred_decoration : ClientSide;
-        if (state->decoration && !state->decoration_configured)
+        if (state->popup_role)
         {
-            if (!Event(state->decoration, 0).word(decoration).send(backend)) return false;
-            state->decoration_configured = true;
+            if (state->dismissed) return true;
+            if (!Event(state->role, 0)
+                     .word(uint32_t(state->popup_x))
+                     .word(uint32_t(state->popup_y))
+                     .word(uint32_t(state->popup_width))
+                     .word(uint32_t(state->popup_height))
+                     .send(backend))
+                return false;
         }
-        state->configures[state->configure_count++] = {next_serial(), decoration};
+        else
+        {
+            uint32_t states[3] = {};
+            unsigned count     = 0;
+            if (keyboard_surface == id) states[count++] = 4;
+            if (state->maximized) states[count++] = 1;
+            if (state->resizing) states[count++] = 3;
+            if (!Event(state->role, 0).word(width).word(height).array(states, count * sizeof(uint32_t)).send(backend))
+                return false;
+        }
+        state->configures[state->configure_count++] = next_serial();
         state->configured = true;
         return Event(state->xdg, 0).word(serial).send(backend);
     }
@@ -718,101 +1126,515 @@ struct Session
         }
         return true;
     }
-    bool commit(uint32_t id, Surface *state)
+    struct Layer
     {
-        state->input_limited = state->pending_input_limited;
+        uint32_t id;
+        int64_t  x, y;
+    };
+    bool layers(uint32_t id, int64_t x, int64_t y, Layer *items, unsigned &count, unsigned depth = 0)
+    {
+        Surface *state = surface(id);
+        if (!state || !state->current || state->dismissed) return true;
+        if (depth >= tree_depth_limit) return reject(id, 2, "surface tree depth limit");
+        for (unsigned i = 0; i < state->layout.count; ++i)
+        {
+            const Placement &item = state->layout.items[i];
+            if (item.surface == id)
+            {
+                if (count == object_limit) return reject(id, 2, "surface tree size limit");
+                items[count++] = {id, x, y};
+            }
+            else if (!layers(item.surface, x + item.x, y + item.y, items, count, depth + 1))
+                return false;
+        }
+        uint64_t order = 0;
+        for (;;)
+        {
+            uint32_t target   = 0;
+            uint64_t selected = ~uint64_t(0);
+            for (uint32_t child = 2; child < object_limit; ++child)
+            {
+                Surface *popup = surface(child);
+                if (popup && popup->popup_parent == id && popup->role && !popup->dismissed &&
+                    popup->popup_order > order && popup->popup_order < selected)
+                {
+                    target   = child;
+                    selected = popup->popup_order;
+                }
+            }
+            if (!target) break;
+            Surface *popup = surface(target);
+            if (!layers(target, x + state->x + int64_t(popup->popup_x) - popup->x,
+                        y + state->y + int64_t(popup->popup_y) - popup->y, items, count, depth + 1))
+                return false;
+            order = selected;
+        }
+        return true;
+    }
+    bool readable_pixels(uint32_t id, Surface *state)
+    {
+        if (!state->capture) return true;
+        if (!backend.dmabuf->read_capture) return reject(id, 2, "immutable GPU capture read unavailable");
+        if (state->pixel_bytes > pool_limit - retained_bytes) return reject(id, 2, "composition pixel limit");
+        auto *pixels = static_cast<uint8_t *>(malloc(state->pixel_bytes));
+        if (!pixels) return reject(id, 2, "composition pixel allocation failed");
+        if (!backend.dmabuf->read_capture(backend.context, state->capture, pixels))
+        {
+            free(pixels);
+            return reject(id, 2, "immutable GPU capture read failed");
+        }
+        backend.dmabuf->release_capture(backend.context, state->capture);
+        state->capture = nullptr;
+        state->pixels  = pixels;
+        return true;
+    }
+    bool present_tree(uint32_t id)
+    {
+        Surface *state = surface(id);
+        if (!state) return true;
+        if (!state->current || (!state->role && !(state->x11 && state->x11_mapped)))
+        {
+            backend.hide(backend.context, id);
+            return true;
+        }
+        auto *items = static_cast<Layer *>(malloc(object_limit * sizeof(Layer)));
+        if (!items) return reject(id, 2, "composition layer allocation failed");
+        unsigned count   = 0;
+        bool     success = layers(id, 0, 0, items, count);
+        if (!success || !count)
+        {
+            free(items);
+            return success;
+        }
+        int64_t left = 0, top = 0;
+        int64_t right = state->current->width / state->scale, bottom = state->current->height / state->scale;
+        for (unsigned i = 0; i < count; ++i)
+        {
+            Surface *layer = surface(items[i].id);
+            if (items[i].x < left) left = items[i].x;
+            if (items[i].y < top) top = items[i].y;
+            int64_t r = items[i].x + layer->current->width / layer->scale;
+            int64_t b = items[i].y + layer->current->height / layer->scale;
+            if (r > right) right = r;
+            if (b > bottom) bottom = b;
+        }
+        // Explicit xdg geometry crops the root/subsurface window, but popups
+        // remain visible outside it. The bounded canvas also carries a separate
+        // surface origin so native input never confuses pixels with coordinates.
+        if (state->width)
+        {
+            if (left < state->x) left = state->x;
+            if (top < state->y) top = state->y;
+            if (right > int64_t(state->x) + state->width) right = int64_t(state->x) + state->width;
+            if (bottom > int64_t(state->y) + state->height) bottom = int64_t(state->y) + state->height;
+            for (unsigned i = 0; i < count; ++i)
+            {
+                Surface *layer = surface(items[i].id);
+                if (!layer->popup_role) continue;
+                if (items[i].x < left) left = items[i].x;
+                if (items[i].y < top) top = items[i].y;
+                int64_t r = items[i].x + layer->current->width / layer->scale;
+                int64_t b = items[i].y + layer->current->height / layer->scale;
+                if (r > right) right = r;
+                if (b > bottom) bottom = b;
+            }
+        }
+        if (right <= left || bottom <= top || right - left > 8192 || bottom - top > 8192 || left < -0x7fffff ||
+            top < -0x7fffff || right > 0x7fffff || bottom > 0x7fffff)
+        {
+            free(items);
+            return reject(id, 2, "invalid compound window geometry");
+        }
+        Frame    frame        = {state->pixels,
+                                 state->current->width,
+                                 state->current->height,
+                                 state->current->width * 4,
+                                 state->current->format,
+                                 state->scale,
+                                 int32_t(left),
+                                 int32_t(top),
+                                 int32_t(right - left),
+                                 int32_t(bottom - top),
+                                 state->title,
+                                 state->x11 && state->x11_decorated ? ServerSide : ClientSide,
+                                 state->capture,
+                                 int32_t(left),
+                                 int32_t(top)};
+        uint8_t *canvas       = nullptr;
+        size_t   canvas_bytes = 0;
+        if (count > 1)
+        {
+            size_t bytes = size_t(right - left) * size_t(bottom - top) * 4;
+            if (bytes > pool_limit - retained_bytes)
+            {
+                free(items);
+                return reject(id, 2, "composition pixel limit");
+            }
+            canvas = static_cast<uint8_t *>(calloc(1, bytes));
+            if (!canvas)
+            {
+                free(items);
+                return reject(id, 2, "composition allocation failed");
+            }
+            retained_bytes += bytes;
+            canvas_bytes    = bytes;
+            for (unsigned i = 0; i < count && success; ++i)
+            {
+                Surface *layer = surface(items[i].id);
+                success        = readable_pixels(items[i].id, layer);
+                if (!success) break;
+                int64_t x0 = items[i].x > left ? items[i].x : left;
+                int64_t y0 = items[i].y > top ? items[i].y : top;
+                int64_t x1 = items[i].x + layer->current->width / layer->scale;
+                int64_t y1 = items[i].y + layer->current->height / layer->scale;
+                if (x1 > right) x1 = right;
+                if (y1 > bottom) y1 = bottom;
+                for (int64_t y = y0; y < y1; ++y)
+                    for (int64_t x = x0; x < x1; ++x)
+                    {
+                        const uint8_t *source =
+                            layer->pixels + (size_t(y - items[i].y) * layer->scale * layer->current->width +
+                                             size_t(x - items[i].x) * layer->scale) *
+                                                4;
+                        uint8_t *destination = canvas + (size_t(y - top) * size_t(right - left) + size_t(x - left)) * 4;
+                        unsigned alpha       = layer->current->format == 1 ? 255 : source[3];
+                        for (unsigned channel = 0; channel < 3; ++channel)
+                        {
+                            unsigned value       = source[channel] + (destination[channel] * (255 - alpha) + 127) / 255;
+                            destination[channel] = uint8_t(value > 255 ? 255 : value);
+                        }
+                        destination[3] = uint8_t(alpha + (destination[3] * (255 - alpha) + 127) / 255);
+                    }
+            }
+            frame.pixels  = canvas;
+            frame.capture = nullptr;
+            frame.width   = uint32_t(right - left);
+            frame.height  = uint32_t(bottom - top);
+            frame.stride  = frame.width * 4;
+            frame.format  = 0;
+            frame.scale   = 1;
+            frame.x = frame.y = 0;
+        }
+        if (success && !backend.present(backend.context, id, frame))
+            success = reject(id, 2, "native presentation failed");
+        free(canvas);
+        retained_bytes -= canvas_bytes;
+        for (unsigned i = 0; success && i < count; ++i)
+        {
+            Surface *layer = surface(items[i].id);
+            if (!layer->entered)
+                for (uint32_t output_id = 2; output_id < object_limit; ++output_id)
+                    if (lookup(output_id, Output) && !Event(items[i].id, 0).word(output_id).send(backend))
+                    {
+                        success = false;
+                        break;
+                    }
+            layer->entered = true;
+        }
+        free(items);
+        return success;
+    }
+    bool cache_commit(uint32_t id, Surface *state)
+    {
+        if (state->role && !state->configured && !configure(id, state)) return false;
+        if (state->attached && state->pending && state->xdg && (!state->role || !state->acknowledged))
+            return reject(state->xdg, 3, "buffer committed before configure acknowledgement");
+        if (!state->cached)
+        {
+            if (cached_count == object_limit) return reject(id, 2, "surface cache count limit");
+            state->cached = static_cast<Surface *>(calloc(1, sizeof(Surface)));
+            if (!state->cached) return reject(id, 2, "surface cache allocation failed");
+            ++cached_count;
+        }
+        Surface *cached = state->cached;
+        Buffer  *buffer = state->attached ? state->pending : cached->attached ? cached->current : state->current;
+        if (buffer && (buffer->width % state->pending_scale || buffer->height % state->pending_scale))
+            return reject(id, 2, "buffer dimensions are not divisible by scale");
+        if (cached->callback_count + state->callback_count > 32) return reject(id, 2, "cached frame callback limit");
+        if (!copy_layout(cached->layout, state->pending_layout)) return false;
+        cached->scale         = state->pending_scale;
+        cached->x             = state->pending_x;
+        cached->y             = state->pending_y;
+        cached->width         = state->pending_width;
+        cached->height        = state->pending_height;
+        cached->input_limited = state->pending_input_limited;
+        cached->input         = state->pending_input;
+        if (state->attached)
+        {
+            if (buffer && !copy_pixels(id, cached, buffer)) return false;
+            if (!buffer) clear_pixels(cached);
+            release(cached->current);
+            cached->current  = state->pending;
+            state->pending   = nullptr;
+            state->attached  = false;
+            cached->attached = true;
+            if (buffer && buffer->id && !Event(buffer->id, 0).send(backend)) return false;
+        }
+        memcpy(cached->callbacks + cached->callback_count, state->callbacks, state->callback_count * sizeof(uint32_t));
+        cached->callback_count += state->callback_count;
+        state->callback_count   = 0;
         for (uint32_t child = 2; pointer_lock.lock && child < object_limit; ++child)
         {
             Object *object = this->object(child);
-            if (!object || (object->kind != LockedPointer && object->kind != ConfinedPointer) ||
-                object->parent != id) continue;
+            if (!object || (object->kind != LockedPointer && object->kind != ConfinedPointer) || object->parent != id)
+                continue;
             auto *constraint = static_cast<Constraint *>(object->data);
             if (constraint->region_pending)
             {
-                constraint->limited = constraint->pending_limited;
+                constraint->cached_limited = constraint->pending_limited;
+                constraint->cached_pending = true;
                 constraint->region_pending = false;
             }
         }
-        if (state->role && (!state->configured || (state->decoration && !state->decoration_configured)) &&
-            !configure(id, state)) return false;
-        bool attached = state->attached;
-        if (attached)
+        return capture_children(id, cached);
+    }
+    bool apply_snapshot(uint32_t id, Surface *cached, unsigned depth = 0)
+    {
+        Surface *state = surface(id);
+        if (!state)
         {
-            if (state->pending && state->xdg && !state->acknowledged)
-                return reject(state->xdg, 3, "buffer committed before configure acknowledgement");
-            release(state->current);
-            state->current = state->pending;
-            state->pending = nullptr;
-            state->attached = false;
+            free_snapshot(cached);
+            return true;
         }
-        state->scale = state->pending_scale;
-        state->x = state->pending_x;
-        state->y = state->pending_y;
-        state->width = state->pending_width;
-        state->height = state->pending_height;
-        Buffer *buffer = state->current;
-        if (buffer && (buffer->width % state->scale || buffer->height % state->scale))
-            return reject(id, 2, "buffer dimensions are not divisible by scale");
-        // Only a new attach transfers client pixels to this commit. After
-        // wl_buffer.release the client may immediately overwrite that memory;
-        // geometry/damage-only commits must use our retained copy instead.
-        if (attached)
+        // Each dependency is captured at its parent's commit, not at eventual
+        // application. A later grandchild commit must not travel backwards in
+        // time into an already cached parent content update.
+        if (cached)
         {
-            if (buffer)
+            if (cached->attached)
             {
-                if (!copy_pixels(id, state, buffer)) return false;
+                release(state->current);
+                clear_pixels(state);
+                state->current      = cached->current;
+                cached->current     = nullptr;
+                state->pixels       = cached->pixels;
+                cached->pixels      = nullptr;
+                state->capture      = cached->capture;
+                cached->capture     = nullptr;
+                state->pixel_bytes  = cached->pixel_bytes;
+                cached->pixel_bytes = 0;
             }
-            else clear_pixels(state);
-        }
-        if (buffer && (state->role || (state->x11 && state->x11_mapped)))
-        {
-            int32_t width = int32_t(buffer->width / state->scale), height = int32_t(buffer->height / state->scale);
-            // Window geometry is clipped against the surface bounds before
-            // exposing pixels to a backend. No client size reaches allocation
-            // or pointer arithmetic without these overflow-safe bounds.
-            int32_t left = state->x > 0 ? state->x : 0, top = state->y > 0 ? state->y : 0;
-            int64_t right = state->width ? int64_t(state->x) + state->width : width;
-            int64_t bottom = state->height ? int64_t(state->y) + state->height : height;
-            if (right > width) right = width;
-            if (bottom > height) bottom = height;
-            if (right <= left || bottom <= top) return reject(state->xdg, 5, "empty window geometry");
-            const bool server_frame = state->x11 ? state->x11_decorated :
-                state->decoration && state->acknowledged_decoration == ServerSide;
-            Frame frame = {state->pixels, buffer->width, buffer->height, buffer->width * 4,
-                           buffer->format, state->scale,
-                           left, top, int32_t(right - left), int32_t(bottom - top), state->title,
-                           server_frame ? ServerSide : ClientSide, state->capture};
-            if (!backend.present(backend.context, id, frame)) return reject(id, 2, "native presentation failed");
-            if (!state->entered)
+            state->scale         = cached->scale;
+            state->x             = cached->x;
+            state->y             = cached->y;
+            state->width         = cached->width;
+            state->height        = cached->height;
+            state->input_limited = cached->input_limited;
+            state->input         = cached->input;
+            free(state->layout.items);
+            state->layout  = cached->layout;
+            cached->layout = {};
+            for (uint32_t child = 2; pointer_lock.lock && child < object_limit; ++child)
             {
-                for (uint32_t output_id = 2; output_id < object_limit; ++output_id)
-                    if (lookup(output_id, Output) && !Event(id, 0).word(output_id).send(backend)) return false;
-                state->entered = true;
+                Object *object = this->object(child);
+                if (!object || (object->kind != LockedPointer && object->kind != ConfinedPointer) ||
+                    object->parent != id)
+                    continue;
+                auto *constraint = static_cast<Constraint *>(object->data);
+                if (constraint->cached_pending)
+                {
+                    constraint->limited        = constraint->cached_limited;
+                    constraint->cached_pending = false;
+                }
             }
+            if (cached->attached && !state->current)
+            {
+                if (!clear_focus(id))
+                {
+                    free_snapshot(cached);
+                    return false;
+                }
+                state->configured = state->acknowledged = state->entered = false;
+                state->configure_count                                   = 0;
+                state->configure_width = state->configure_height = 0;
+                state->maximized = state->resizing = false;
+            }
+            for (unsigned i = 0; i < cached->callback_count; ++i)
+            {
+                uint32_t callback = cached->callbacks[i];
+                if (!Event(callback, 0).word(backend.milliseconds(backend.context)).send(backend) || !deleted(callback))
+                {
+                    free_snapshot(cached);
+                    return false;
+                }
+            }
+            while (cached->children)
+            {
+                CachedChild *child = cached->children;
+                cached->children   = child->next;
+                bool applied       = depth < tree_depth_limit && apply_snapshot(child->id, child->state, depth + 1);
+                if (depth >= tree_depth_limit) free_snapshot(child->state);
+                free(child);
+                if (!applied)
+                {
+                    free_snapshot(cached);
+                    return false;
+                }
+            }
+            free_snapshot(cached);
         }
-        else if (attached && !buffer)
+        return true;
+    }
+    bool apply_cached(uint32_t id)
+    {
+        Surface *state = surface(id);
+        if (!state || !state->cached) return true;
+        Surface *snapshot = state->cached;
+        state->cached     = nullptr;
+        return apply_snapshot(id, snapshot);
+    }
+    bool commit(uint32_t id, Surface *state)
+    {
+        if (state->xdg && !state->role) return reject(state->xdg, 1, "xdg surface has no role");
+        if (state->popup_role && state->dismissed && state->attached && state->pending)
+            return reject(state->xdg, 4, "buffer committed to dismissed popup");
+        if (state->popup_role && state->attached && state->pending)
         {
-            if (!clear_focus(id)) return false;
-            backend.hide(backend.context, id);
-            state->configured = state->acknowledged = state->entered = false;
-            state->decoration_configured = false;
-            state->acknowledged_decoration = ClientSide;
-            state->configure_count = 0;
-            state->configure_width = state->configure_height = 0;
-            state->maximized = state->resizing = false;
+            Surface *parent = surface(state->popup_parent);
+            if (!parent || !parent->current || parent->dismissed || !parent->role)
+                return reject(objects[state->xdg]->factory, 3, "popup parent is not mapped");
         }
-        // The CPU snapshot or private GPU copy completed synchronously.
-        // Release each newly committed client buffer, including cursor/unmapped
-        // surfaces. Metadata refs and owned pixels survive until replacement.
-        if (attached && buffer && buffer->id && !Event(buffer->id, 0).send(backend)) return false;
-        for (unsigned index = 0; index < state->callback_count; ++index)
-        {
-            uint32_t callback = state->callbacks[index];
-            if (!Event(callback, 0).word(backend.milliseconds(backend.context)).send(backend) || !deleted(callback))
-                return false;
-        }
-        state->callback_count = 0;
+        if (!cache_commit(id, state)) return false;
+        if (effectively_synchronized(id)) return true;
+        if (!apply_cached(id)) return false;
+        uint32_t target = root(id);
+        if (target && !present_tree(target)) return false;
+        uint32_t grab = top_grab(target);
+        if (grab && !keyboard_focus(grab)) return false;
         return update_constraints();
+    }
+    void detach_subsurface(uint32_t id, Surface *state)
+    {
+        Surface *parent = surface(state->parent);
+        if (parent)
+        {
+            remove_child(parent->layout, id);
+            remove_child(parent->pending_layout, id);
+            if (parent->cached) remove_child(parent->cached->layout, id);
+        }
+        state->parent     = 0;
+        state->subsurface = 0;
+        state->entered    = false;
+    }
+    bool discard_snapshot_callbacks(Surface *snapshot)
+    {
+        for (unsigned i = 0; i < snapshot->callback_count; ++i)
+            if (!deleted(snapshot->callbacks[i])) return false;
+        snapshot->callback_count = 0;
+        for (CachedChild *child = snapshot->children; child; child = child->next)
+            if (!discard_snapshot_callbacks(child->state)) return false;
+        return true;
+    }
+    bool discard_callbacks(Surface *state)
+    {
+        for (unsigned i = 0; i < state->callback_count; ++i)
+            if (!deleted(state->callbacks[i])) return false;
+        state->callback_count = 0;
+        return !state->cached || discard_snapshot_callbacks(state->cached);
+    }
+    bool dismiss_popup(uint32_t id)
+    {
+        Surface *state = surface(id);
+        if (!state || state->dismissed) return true;
+        // Dismiss nested popups in reverse creation order before the parent.
+        for (;;)
+        {
+            uint32_t target = 0;
+            uint64_t order  = 0;
+            for (uint32_t child = 2; child < object_limit; ++child)
+            {
+                Surface *popup = surface(child);
+                if (popup && popup->popup_parent == id && popup->role && !popup->dismissed &&
+                    popup->popup_order > order)
+                {
+                    target = child;
+                    order  = popup->popup_order;
+                }
+            }
+            if (!target) break;
+            if (!dismiss_popup(target)) return false;
+        }
+        state->dismissed = true;
+        state->grabbed   = false;
+        return clear_focus(id) && (!state->role || Event(state->role, 1).send(backend));
+    }
+    static int direction(uint32_t value, bool horizontal)
+    {
+        if (horizontal)
+        {
+            if (value == 3 || value == 5 || value == 6) return -1;
+            if (value == 4 || value == 7 || value == 8) return 1;
+        }
+        else
+        {
+            if (value == 1 || value == 5 || value == 7) return -1;
+            if (value == 2 || value == 6 || value == 8) return 1;
+        }
+        return 0;
+    }
+    bool position_popup(uint32_t id, Surface *state, const Positioner &positioner, Surface *parent)
+    {
+        if (positioner.width <= 0 || positioner.height <= 0 || positioner.anchor_width <= 0 ||
+            positioner.anchor_height <= 0)
+            return reject(id, 5, "incomplete popup positioner");
+        int64_t origins[] = {positioner.x, positioner.y};
+        int64_t lengths[] = {positioner.anchor_width, positioner.anchor_height};
+        int64_t sizes[]   = {positioner.width, positioner.height};
+        int64_t offsets[] = {positioner.offset_x, positioner.offset_y};
+        // The embedding window is our work area. Do not pretend to know its
+        // native desktop position, which the portable backend does not expose.
+        int64_t bounds[] = {parent->width     ? parent->width
+                            : parent->current ? parent->current->width / parent->scale
+                                              : backend.output_width,
+                            parent->height    ? parent->height
+                            : parent->current ? parent->current->height / parent->scale
+                                              : backend.output_height};
+        if (positioner.x < 0 || positioner.y < 0 || int64_t(positioner.x) + positioner.anchor_width > bounds[0] ||
+            int64_t(positioner.y) + positioner.anchor_height > bounds[1])
+            return reject(id, 5, "anchor rectangle extends outside parent geometry");
+        int64_t positions[2];
+        for (unsigned axis = 0; axis < 2; ++axis)
+        {
+            int  anchor = direction(positioner.anchor, axis == 0), gravity = direction(positioner.gravity, axis == 0);
+            auto locate = [&](int a, int g) {
+                return origins[axis] +
+                       (a < 0   ? 0
+                        : a > 0 ? lengths[axis]
+                                : lengths[axis] / 2) +
+                       (g < 0   ? -sizes[axis]
+                        : g > 0 ? 0
+                                : -sizes[axis] / 2) +
+                       offsets[axis];
+            };
+            int64_t position    = locate(anchor, gravity);
+            bool    constrained = position < 0 || position + sizes[axis] > bounds[axis];
+            if (constrained && (positioner.adjustment & (4U << axis)))
+            {
+                int64_t flipped = locate(-anchor, -gravity);
+                if (flipped >= 0 && flipped + sizes[axis] <= bounds[axis]) position = flipped;
+            }
+            if ((position < 0 || position + sizes[axis] > bounds[axis]) && (positioner.adjustment & (1U << axis)))
+            {
+                if (position + sizes[axis] > bounds[axis]) position = bounds[axis] - sizes[axis];
+                if (position < 0) position = 0;
+            }
+            if ((position < 0 || position + sizes[axis] > bounds[axis]) && (positioner.adjustment & (16U << axis)))
+            {
+                int64_t end = position + sizes[axis];
+                if (position < 0) position = 0;
+                if (end > bounds[axis]) end = bounds[axis];
+                if (end > position) sizes[axis] = end - position;
+            }
+            if (position < -0x7fffff || position > 0x7fffff || sizes[axis] > 8192)
+                return reject(id, 5, "popup geometry limit");
+            positions[axis] = position;
+        }
+        state->positioner   = positioner;
+        state->popup_x      = int32_t(positions[0]);
+        state->popup_y      = int32_t(positions[1]);
+        state->popup_width  = int32_t(sizes[0]);
+        state->popup_height = int32_t(sizes[1]);
+        return true;
     }
 
     bool dispatch(uint32_t id, unsigned opcode, Reader &reader)
@@ -1210,6 +2032,117 @@ struct Session
             backend.close_fd(backend.context, fd);
             return sent;
         }
+        case Subcompositor: {
+            if (!opcode && reader.done()) return deleted(id);
+            if (opcode != 1) return malformed();
+            uint32_t child = reader.word(), target = reader.word(), parent_id = reader.word();
+            Surface *state = surface(target), *parent = surface(parent_id);
+            if (!reader.done() || !state || state->subsurface || state->xdg || state->role || state->popup_role ||
+                state->cursor || state->x11)
+                return reject(id, 0, "surface already has another role");
+            if (!parent || target == parent_id) return reject(id, 1, "invalid subsurface parent");
+            uint32_t ancestor = parent_id;
+            unsigned depth    = 0;
+            for (; ancestor && depth < tree_depth_limit; ++depth)
+            {
+                if (ancestor == target) return reject(id, 1, "surface tree cycle");
+                Surface *candidate = surface(ancestor);
+                ancestor           = candidate ? candidate->sub_role ? candidate->parent : candidate->popup_parent : 0;
+            }
+            if (depth + branch_height(target) > tree_depth_limit) return reject(id, 1, "surface tree depth limit");
+            if (!add(child, Subsurface, 1, target) || !insert_child(parent->pending_layout, target)) return false;
+            state->sub_role     = true;
+            state->subsurface   = child;
+            state->parent       = parent_id;
+            state->synchronized = true;
+            return true;
+        }
+        case Subsurface: {
+            Surface *state = surface(object->parent);
+            if (!opcode && reader.done())
+            {
+                uint32_t target = root(object->parent);
+                if (state)
+                {
+                    if (!clear_focus(object->parent) || !discard_callbacks(state)) return false;
+                    for (uint32_t parent_id = 2; parent_id < object_limit; ++parent_id)
+                    {
+                        Surface *parent = surface(parent_id);
+                        if (parent && parent->cached && !forget_snapshot_child(parent->cached, object->parent))
+                            return false;
+                    }
+                    detach_subsurface(object->parent, state);
+                    discard_cache(state);
+                }
+                return deleted(id) && (!target || present_tree(target));
+            }
+            // Destroyed parents leave an inert object, not a reference to a
+            // subsequently reused numeric surface ID.
+            if (!state || !state->parent)
+            {
+                if (opcode == 1)
+                {
+                    reader.word();
+                    reader.word();
+                }
+                else if (opcode == 2 || opcode == 3)
+                    reader.word();
+                return (opcode >= 1 && opcode <= 5 && reader.done()) || malformed();
+            }
+            Surface *parent = surface(state->parent);
+            if (opcode == 1)
+            {
+                int32_t x = int32_t(reader.word()), y = int32_t(reader.word());
+                if (!reader.done()) return malformed();
+                for (unsigned i = 0; i < parent->pending_layout.count; ++i)
+                    if (parent->pending_layout.items[i].surface == object->parent)
+                    {
+                        parent->pending_layout.items[i].x = x;
+                        parent->pending_layout.items[i].y = y;
+                    }
+                return true;
+            }
+            if (opcode == 2 || opcode == 3)
+            {
+                uint32_t sibling = reader.word();
+                Layout  &layout  = parent->pending_layout;
+                unsigned from = layout.count, to = layout.count;
+                for (unsigned i = 0; i < layout.count; ++i)
+                {
+                    if (layout.items[i].surface == object->parent) from = i;
+                    if (layout.items[i].surface == sibling) to = i;
+                }
+                if (!reader.done() || from == layout.count || to == layout.count || sibling == object->parent)
+                    return reject(id, 0, "stack reference is not a sibling or parent");
+                Placement item = layout.items[from];
+                remove_child(layout, object->parent);
+                if (from < to) --to;
+                if (opcode == 2) ++to;
+                memmove(layout.items + to + 1, layout.items + to, (layout.count - to) * sizeof(Placement));
+                layout.items[to] = item;
+                ++layout.count;
+                return true;
+            }
+            if ((opcode == 4 || opcode == 5) && reader.done())
+            {
+                state->synchronized = opcode == 4;
+                if (state->synchronized || effectively_synchronized(object->parent)) return true;
+                for (uint32_t child = 2; child < object_limit; ++child)
+                {
+                    Surface *sub = surface(child);
+                    if (sub && sub->cached && !release_desynchronized(sub->cached)) return false;
+                }
+                for (uint32_t child = 2; child < object_limit; ++child)
+                {
+                    Surface *sub = surface(child);
+                    if (sub && sub->subsurface && !effectively_synchronized(child) && !apply_cached(child))
+                        return false;
+                }
+                uint32_t target = root(object->parent);
+                return (!target || present_tree(target)) && update_constraints();
+            }
+            return malformed();
+        }
         case Compositor:
         {
             uint32_t child = reader.word();
@@ -1223,6 +2156,13 @@ struct Session
                 state->scale = state->pending_scale = 1;
                 strcpy(state->title, "Linux application");
                 created->data = state;
+                if (!insert_child(state->pending_layout, child) || !copy_layout(state->layout, state->pending_layout))
+                    return false;
+            }
+            else
+            {
+                created->data = calloc(1, sizeof(InputRegion));
+                if (!created->data) return reject(id, 2, "region allocation failed");
             }
             return true;
         }
@@ -1292,11 +2232,21 @@ struct Session
             }
             return malformed();
         case Region:
-            if (!opcode && reader.done()) return deleted(id);
+            if (!opcode && reader.done())
+            {
+                free(object->data);
+                return deleted(id);
+            }
             if (opcode == 1 || opcode == 2)
             {
-                reader.word(); reader.word(); reader.word(); reader.word();
-                if (reader.done()) return true; // Full-copy renderer does not use damage/opacity hints.
+                auto   *region = static_cast<InputRegion *>(object->data);
+                int32_t x = int32_t(reader.word()), y = int32_t(reader.word());
+                int32_t width = int32_t(reader.word()), height = int32_t(reader.word());
+                if (!reader.done() || width < 0 || height < 0) return malformed();
+                if (!width || !height) return true;
+                if (region->count == 64) return reject(id, 2, "input region complexity limit");
+                region->rects[region->count++] = {x, y, width, height, opcode == 1};
+                return true;
             }
             return malformed();
         case SurfaceObject:
@@ -1304,15 +2254,33 @@ struct Session
             auto *state = static_cast<Surface *>(object->data);
             if (!opcode && reader.done())
             {
-                if (state->xdg) return reject(id, 0, "surface still has an xdg_surface");
+                if (state->xdg || state->subsurface) return reject(id, 0, "surface still has a role object");
                 if (!clear_focus(id)) return false;
                 if (!retire_constraints(id)) return false;
                 backend.hide(backend.context, id);
                 release(state->pending); release(state->current);
                 state->pending = state->current = nullptr;
                 clear_pixels(state);
-                for (unsigned index = 0; index < state->callback_count; ++index)
-                    if (!deleted(state->callbacks[index])) return false;
+                if (!discard_callbacks(state)) return false;
+                discard_cache(state);
+                for (uint32_t child = 2; child < object_limit; ++child)
+                {
+                    Surface *sub = surface(child);
+                    if (!sub) continue;
+                    if (sub->parent == id)
+                    {
+                        if (!clear_focus(child)) return false;
+                        sub->parent  = 0;
+                        sub->entered = false;
+                    }
+                    if (sub->popup_parent == id)
+                    {
+                        if (!dismiss_popup(child)) return false;
+                        sub->popup_parent = 0;
+                    }
+                }
+                free(state->layout.items);
+                free(state->pending_layout.items);
                 free(state);
                 return deleted(id);
             }
@@ -1350,7 +2318,11 @@ struct Session
             {
                 uint32_t region = reader.word();
                 if (!reader.done() || (region && !lookup(region, Region))) return malformed();
-                if (opcode == 5) state->pending_input_limited = region != 0;
+                if (opcode == 5)
+                {
+                    state->pending_input_limited = region != 0;
+                    state->pending_input = region ? *static_cast<InputRegion *>(objects[region]->data) : InputRegion{};
+                }
                 return true;
             }
             if (opcode == 6 && reader.done()) return commit(id, state);
@@ -1374,11 +2346,21 @@ struct Session
                         return reject(id, 1, "shell still owns surfaces");
                 return deleted(id);
             }
+            if (opcode == 1)
+            {
+                uint32_t child = reader.word();
+                if (!reader.done()) return malformed();
+                Object *created = add(child, PositionerObject, object->version);
+                if (!created) return false;
+                created->data = calloc(1, sizeof(Positioner));
+                return created->data || reject(id, 2, "positioner allocation failed");
+            }
             if (opcode == 2)
             {
                 uint32_t child = reader.word(), target = reader.word();
                 Surface *state = surface(target);
-                if (!reader.done() || !state || state->xdg || state->current || state->cursor || state->x11)
+                if (!reader.done() || !state || state->xdg || state->current || state->cursor || state->x11 ||
+                    state->sub_role)
                     return reject(id, 0, "surface already has a role or buffer");
                 Object *created = add(child, XdgSurface, 1, target);
                 if (!created) return false;
@@ -1388,6 +2370,52 @@ struct Session
             }
             if (opcode == 3) { reader.word(); return reader.done() || malformed(); }
             return malformed();
+        }
+        case PositionerObject: {
+            auto *positioner = static_cast<Positioner *>(object->data);
+            if (!opcode && reader.done())
+            {
+                free(positioner);
+                return deleted(id);
+            }
+            if (opcode == 1)
+            {
+                int32_t width = int32_t(reader.word()), height = int32_t(reader.word());
+                if (!reader.done() || width <= 0 || height <= 0) return reject(id, 0, "invalid positioner size");
+                positioner->width  = width;
+                positioner->height = height;
+                return true;
+            }
+            if (opcode == 2)
+            {
+                int32_t x = int32_t(reader.word()), y = int32_t(reader.word());
+                int32_t width = int32_t(reader.word()), height = int32_t(reader.word());
+                if (!reader.done() || width <= 0 || height <= 0) return reject(id, 0, "invalid anchor rectangle");
+                positioner->x             = x;
+                positioner->y             = y;
+                positioner->anchor_width  = width;
+                positioner->anchor_height = height;
+                return true;
+            }
+            if (opcode >= 3 && opcode <= 5)
+            {
+                uint32_t value = reader.word();
+                if (!reader.done() || (opcode == 5 ? (value & ~63U) != 0 : value > 8))
+                    return reject(id, 0, "invalid positioner enum");
+                if (opcode == 3) positioner->anchor = value;
+                if (opcode == 4) positioner->gravity = value;
+                if (opcode == 5) positioner->adjustment = value;
+                return true;
+            }
+            if (opcode == 6)
+            {
+                int32_t x = int32_t(reader.word()), y = int32_t(reader.word());
+                if (!reader.done()) return malformed();
+                positioner->offset_x = x;
+                positioner->offset_y = y;
+                return true;
+            }
+            return malformed(); // Only v1 is advertised; v3 reactive/reposition is not accepted.
         }
         case XdgSurface:
         {
@@ -1402,9 +2430,39 @@ struct Session
             if (opcode == 1)
             {
                 uint32_t child = reader.word();
-                if (!reader.done() || state->role) return malformed();
+                if (!reader.done() || state->role || state->popup_role) return malformed();
                 if (!add(child, Toplevel, 1, object->parent)) return false;
                 state->role = child;
+                state->toplevel_role = true;
+                return true;
+            }
+            if (opcode == 2)
+            {
+                uint32_t child = reader.word(), parent_id = reader.word(), positioner_id = reader.word();
+                Object  *parent_object = lookup(parent_id, XdgSurface),
+                       *positioner     = lookup(positioner_id, PositionerObject);
+                Surface *parent        = parent_object ? surface(parent_object->parent) : nullptr;
+                if (!reader.done() || state->role || state->toplevel_role || !parent || !parent->role ||
+                    parent == state || !positioner)
+                    return reject(object->factory, 3, "invalid popup parent or positioner");
+                uint32_t ancestor = parent_object->parent;
+                unsigned depth    = 0;
+                for (; ancestor && depth < tree_depth_limit; ++depth)
+                {
+                    if (ancestor == object->parent) return reject(object->factory, 3, "popup parent cycle");
+                    Surface *candidate = surface(ancestor);
+                    ancestor           = candidate ? candidate->popup_parent : 0;
+                }
+                if (depth + branch_height(object->parent) > tree_depth_limit)
+                    return reject(object->factory, 3, "popup depth limit");
+                if (!position_popup(object->factory, state, *static_cast<Positioner *>(positioner->data), parent))
+                    return false;
+                if (!add(child, Popup, object->version, object->parent)) return false;
+                state->popup_role   = true;
+                state->popup_parent = parent_object->parent;
+                state->popup_order  = ++popup_order;
+                state->role         = child;
+                state->dismissed    = false;
                 return true;
             }
             if (opcode == 3)
@@ -1437,7 +2495,11 @@ struct Session
             if (!state) return malformed();
             if (!opcode && reader.done())
             {
-                if (state->decoration) return reject(state->decoration, 2, "decoration still owns the toplevel");
+                for (uint32_t child = 2; child < object_limit; ++child)
+                {
+                    Surface *popup = surface(child);
+                    if (popup && popup->popup_parent == object->parent && !dismiss_popup(child)) return false;
+                }
                 if (!clear_focus(object->parent)) return false;
                 backend.hide(backend.context, object->parent);
                 state->role = 0;
@@ -1483,8 +2545,9 @@ struct Session
                     return reject(id, 0, "invalid resize edge");
                 // Accept only a live left-button press delivered to this surface.
                 // Native code rechecks gesture ownership after this round trip.
-                if (!serial || pointer_press_surface != object->parent || serial != pointer_press_serial ||
-                    !state->current || state->maximized || (opcode == 6 && !edges)) return true;
+                if (!serial || root(pointer_press_surface) != object->parent || serial != pointer_press_serial ||
+                    !state->current || state->maximized || (opcode == 6 && !edges))
+                    return true;
                 pointer_press_surface = pointer_press_serial = 0;
                 WindowState actual = {};
                 if (!backend.window_action || !backend.window_action(backend.context, object->parent,
@@ -1516,6 +2579,50 @@ struct Session
             // Fullscreen can still be declined; report actual unchanged state.
             if (opcode == 11) { uint32_t output_id = reader.word(); if (output_id && !lookup(output_id, Output)) return malformed(); }
             if ((opcode == 11 || opcode == 12) && reader.done()) return configure(object->parent, state);
+            return malformed();
+        }
+        case Popup: {
+            Surface *state = surface(object->parent);
+            if (!state) return malformed();
+            if (!opcode && reader.done())
+            {
+                uint32_t target = root(object->parent);
+                for (uint32_t child = 2; child < object_limit; ++child)
+                {
+                    Surface *popup = surface(child);
+                    if (target && popup && popup->popup_role && popup->role && root(child) == target &&
+                        popup->popup_order > state->popup_order)
+                        return reject(objects[state->xdg]->factory, 2, "popup is not topmost");
+                }
+                bool focused = keyboard_surface == object->parent;
+                if (!clear_focus(object->parent)) return false;
+                state->role         = 0;
+                state->dismissed    = true;
+                state->grabbed      = false;
+                state->popup_parent = 0;
+                if (!deleted(id) || (target && !present_tree(target))) return false;
+                uint32_t previous = top_grab(target);
+                return !focused || keyboard_focus(previous ? previous : target);
+            }
+            if (opcode == 1)
+            {
+                uint32_t seat = reader.word(), serial = reader.word();
+                Surface *parent = surface(state->popup_parent);
+                if (!reader.done() || !lookup(seat, Seat)) return malformed();
+                if (state->current || state->grabbed) return reject(id, 0, "popup grab after mapping or repeated grab");
+                if (parent && parent->popup_role && !parent->grabbed && !parent->dismissed)
+                    return reject(objects[state->xdg]->factory, 3, "popup parent has no grab");
+                if (!parent || parent->dismissed || !serial ||
+                    (serial != pointer_press_serial && serial != keyboard_press_serial) ||
+                    (serial == pointer_press_serial && root(pointer_press_surface) != root(object->parent)) ||
+                    (serial == keyboard_press_serial && root(keyboard_surface) != root(object->parent)))
+                    return dismiss_popup(object->parent);
+                uint32_t previous = top_grab(root(object->parent));
+                if (previous && previous != state->popup_parent)
+                    return reject(objects[state->xdg]->factory, 2, "grabbing popup parent is not topmost");
+                state->grabbed = true;
+                return true;
+            }
             return malformed();
         }
         case Seat:
@@ -1558,7 +2665,8 @@ struct Session
                 if (!pointer_surface || !serial || serial != object->pointer_enter_serial) return true;
                 if (cursor)
                 {
-                    if (cursor->xdg || cursor->role || cursor->x11) return reject(id, 0, "cursor surface already has another role");
+                    if (cursor->xdg || cursor->role || cursor->x11 || cursor->sub_role || cursor->popup_role)
+                        return reject(id, 0, "cursor surface already has another role");
                     cursor->cursor = true;
                 }
                 return true;
@@ -1675,6 +2783,9 @@ void destroy(Session *session)
         session->backend.hide(session->backend.context, id);
         session->release(state->pending); session->release(state->current);
         session->clear_pixels(state);
+        session->discard_cache(state);
+        free(state->layout.items);
+        free(state->pending_layout.items);
         free(state);
         object->data = nullptr;
     }
@@ -1689,8 +2800,8 @@ void destroy(Session *session)
         if (object && object->kind == DmabufParams) session->release_parameters(static_cast<Parameters *>(object->data));
         if (object && object->kind == PoolObject) session->release(static_cast<Pool *>(object->data));
         if (object && object->kind == DataSourceObject) session->release(static_cast<DataSource *>(object->data));
-        if (object && (object->kind == LockedPointer || object->kind == ConfinedPointer ||
-                       object->kind == TextInputObject)) free(object->data);
+        if (object && (object->kind == LockedPointer || object->kind == ConfinedPointer)) free(object->data);
+        if (object && (object->kind == PositionerObject || object->kind == Region)) free(object->data);
         free(object);
     }
     for (auto *offer : session->offers)
@@ -1782,7 +2893,8 @@ bool request_close(Session *session, uint32_t surface)
 bool x11_window(Session *session, uint32_t surface, const char *title, bool mapped, bool decorated)
 {
     Surface *state = session && !session->failed ? session->surface(surface) : nullptr;
-    if (!state || state->xdg || state->role || state->cursor || !title || strlen(title) >= sizeof(state->title))
+    if (!state || state->xdg || state->role || state->cursor || state->sub_role || state->popup_role || !title ||
+        strlen(title) >= sizeof(state->title))
         return false;
     bool changed = !state->x11 || state->x11_mapped != mapped || state->x11_decorated != decorated ||
                    strcmp(state->title, title);
@@ -1801,23 +2913,37 @@ bool x11_window(Session *session, uint32_t surface, const char *title, bool mapp
     }
     // X11 and Wayland arrive independently. Present a committed snapshot even
     // when the XWM association arrived after the first wl_surface.commit.
-    return !state->current || state->attached || session->commit(surface, state);
+    return !state->current || state->attached || session->present_tree(surface);
 }
 
 bool keyboard_focus(Session *session, uint32_t surface)
 {
-    return session && !session->failed && session->seat_available() && session->keyboard_focus(surface);
+    if (!session || session->failed || !session->seat_available()) return false;
+    Surface *state = session->surface(surface);
+    if (state && state->sub_role) return false;
+    uint32_t grab = session->top_grab(0);
+    if (grab && (!surface || session->root(grab) != surface))
+    {
+        uint32_t target = session->root(grab);
+        while ((grab = session->top_grab(target)))
+            if (!session->dismiss_popup(grab)) return false;
+        if (target && !session->present_tree(target)) return false;
+    }
+    grab = surface ? session->top_grab(surface) : 0;
+    return session->keyboard_focus(grab ? grab : surface);
 }
 
 bool keyboard_key(Session *session, uint32_t surface, uint32_t key, bool pressed, uint32_t time)
 {
     if (!session || session->failed || !session->seat_available() || !session->surface(surface) || !key || key > 767)
         return false;
-    if (session->keyboard_surface != surface) return false;
+    if (!session->keyboard_surface || session->root(session->keyboard_surface) != surface) return false;
+    uint32_t serial                = session->next_serial();
+    session->keyboard_press_serial = pressed ? serial : 0;
     for (uint32_t id = 2; id < object_limit; ++id)
         if (session->lookup(id, KeyboardObject) &&
-            !Event(id, 3).word(session->next_serial()).word(time).word(key).word(pressed ? 1 : 0)
-                .send(session->backend)) return false;
+            !Event(id, 3).word(serial).word(time).word(key).word(pressed ? 1 : 0).send(session->backend))
+            return false;
     return true;
 }
 
@@ -1825,7 +2951,8 @@ bool keyboard_modifiers(Session *session, uint32_t surface, uint32_t depressed, 
                         uint32_t locked, uint32_t group)
 {
     if (!session || session->failed || !session->seat_available() || !session->surface(surface) ||
-        session->keyboard_surface != surface) return false;
+        !session->keyboard_surface || session->root(session->keyboard_surface) != surface)
+        return false;
     session->modifiers_depressed = depressed;
     session->modifiers_latched = latched;
     session->modifiers_locked = locked;
@@ -1839,14 +2966,40 @@ bool keyboard_modifiers(Session *session, uint32_t surface, uint32_t depressed, 
 
 bool pointer_motion(Session *session, uint32_t surface, int32_t x, int32_t y, uint32_t time)
 {
-    return session && !session->failed && session->seat_available() && session->pointer_focus(surface, x, y, time);
+    if (!session || session->failed || !session->seat_available()) return false;
+    int64_t  local_x = x, local_y = y;
+    uint32_t target = surface ? session->hit_test(surface, local_x, local_y) : 0;
+    if (surface && session->pointer_buttons && session->pointer_grab_surface)
+    {
+        int64_t offset_x = 0, offset_y = 0;
+        if (session->surface_offset(session->pointer_grab_surface, surface, offset_x, offset_y))
+        {
+            target  = session->pointer_grab_surface;
+            local_x = int64_t(x) - offset_x * 256;
+            local_y = int64_t(y) - offset_y * 256;
+        }
+    }
+    if (!surface)
+    {
+        uint32_t grab = 0, owner = 0;
+        while ((grab = session->top_grab(0)))
+        {
+            owner = session->root(grab);
+            if (!session->dismiss_popup(grab)) return false;
+        }
+        if (owner && (!session->present_tree(owner) || !session->keyboard_focus(owner))) return false;
+    }
+    if (local_x < -2147483647LL - 1 || local_x > 2147483647LL || local_y < -2147483647LL - 1 || local_y > 2147483647LL)
+        return false;
+    return session->pointer_focus(target, int32_t(local_x), int32_t(local_y), time);
 }
 
 bool pointer_relative_motion(Session *session, uint32_t surface, uint64_t time_us,
                              int32_t dx, int32_t dy, int32_t dx_unaccelerated, int32_t dy_unaccelerated)
 {
-    if (!session || session->failed || !session->relative_pointer_enabled || !session->seat_available() ||
-        !surface || session->pointer_surface != surface) return false;
+    if (!session || session->failed || !session->relative_pointer_enabled || !session->seat_available() || !surface)
+        return false;
+    if (!session->pointer_surface || session->root(session->pointer_surface) != surface) return true;
     bool emitted = false;
     for (uint32_t id = 2; id < object_limit; ++id)
     {
@@ -1869,12 +3022,31 @@ bool pointer_relative_motion(Session *session, uint32_t surface, uint64_t time_u
 
 bool pointer_button(Session *session, uint32_t surface, uint32_t button, bool pressed, uint32_t time)
 {
-    if (!session || session->failed || !session->seat_available() || session->pointer_surface != surface ||
-        button < 0x110 || button > 0x11f) return false;
+    if (!session || session->failed || !session->seat_available() || !surface || button < 0x110 || button > 0x11f)
+        return false;
+    if (!session->pointer_surface || session->root(session->pointer_surface) != surface) return true;
     uint32_t serial = session->next_serial();
+    uint32_t grab   = session->top_grab(surface);
+    if (pressed && grab && !session->descendant(session->pointer_surface, grab))
+    {
+        while ((grab = session->top_grab(surface)))
+            if (!session->dismiss_popup(grab)) return false;
+        return session->present_tree(surface) && session->keyboard_focus(surface);
+    }
+    uint32_t mask = 1U << (button - 0x110);
+    if (pressed)
+    {
+        if (!session->pointer_buttons) session->pointer_grab_surface = session->pointer_surface;
+        session->pointer_buttons |= mask;
+    }
+    else
+    {
+        session->pointer_buttons &= ~mask;
+        if (!session->pointer_buttons) session->pointer_grab_surface = 0;
+    }
     if (button == 0x110)
     {
-        session->pointer_press_surface = pressed ? surface : 0;
+        session->pointer_press_surface = pressed ? session->pointer_surface : 0;
         session->pointer_press_serial = pressed ? serial : 0;
     }
     for (uint32_t id = 2; id < object_limit; ++id)
@@ -1890,8 +3062,8 @@ bool pointer_button(Session *session, uint32_t surface, uint32_t button, bool pr
 
 bool pointer_axis(Session *session, uint32_t surface, uint32_t axis, int32_t value, uint32_t time)
 {
-    if (!session || session->failed || !session->seat_available() || session->pointer_surface != surface || axis > 1)
-        return false;
+    if (!session || session->failed || !session->seat_available() || !surface || axis > 1) return false;
+    if (!session->pointer_surface || session->root(session->pointer_surface) != surface) return true;
     for (uint32_t id = 2; id < object_limit; ++id)
     {
         Object *pointer = session->lookup(id, PointerObject);

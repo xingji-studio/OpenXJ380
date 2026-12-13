@@ -34,8 +34,34 @@ FD transfer have explicit ownership and real data delivery. Selection delivery
 follows keyboard focus. Cross-connection selection sharing and integration with
 the product's native clipboard remain pending; drag requests report unsupported.
 
-It does not yet implement popup/subsurface composition, cross-application clipboard, IME,
-DMA-BUF or Xwayland. Client cursor requests currently retain the native cursor;
+`wl_subcompositor` v1 now provides synchronized/desynchronized surface trees.
+Parent commits capture child content updates, including nested dependencies,
+positions and stacking. Pending requests after a child commit do not leak into
+its cached update. Released SHM buffers and immutable GPU captures are never
+reread through a producer mapping. Compound frames use premultiplied-alpha
+composition, logical buffer scales, bounded extents and child-local hit testing.
+Destroying a role removes its cached dependencies and preserves the permanent
+surface role; parent destruction or numeric ID reuse cannot revive an orphan.
+
+The advertised xdg-shell v1 also implements positioners and popups: copied
+placement rules, anchor/gravity/offset, flip/slide/resize constraints, initial
+configure/ack, mapped-parent checks, stacking and topmost destruction. Popup
+grabs validate an input serial, deliver keyboard input to the grabbing popup,
+and dismiss on an outside press or native focus/pointer withdrawal. Pointer
+button sequences retain their implicit surface grab across child boundaries.
+Positioner constraints use the embedding window as the work area, because the
+portable backend does not expose its desktop position. V3 reactive positioning
+and reposition requests are not advertised or implemented.
+
+`Frame.origin_x/origin_y` describe the visible canvas in root-surface coordinates;
+`Frame.x/y` remain pixel snapshot crop offsets. A backend must preserve that
+distinction when translating input, and must read a GPU capture through the
+optional immutable-capture callback when composing layers. The product's native
+window adapter still clips publication to its actual window size: out-of-window
+popup placement/automatic canvas growth needs a native geometry/overlay path and
+is not claimed as desktop acceptance by the portable tests.
+
+Cross-application clipboard and IME remain unimplemented. Client cursor requests currently retain the native cursor;
 cursor-surface composition and complete implicit pointer grabs remain work in
 progress. These limitations must remain visible in desktop acceptance.
 The native adapter opts in to `zxdg_decoration_manager_v1`. Negotiated

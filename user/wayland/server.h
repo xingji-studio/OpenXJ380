@@ -30,6 +30,9 @@ struct Frame
     // Optional platform-owned immutable GPU snapshot; borrowed for present.
     // pixels is null when this is set. The backend opted in through capture.
     void *capture;
+    // Surface-local origin of the visible canvas. Unlike x/y these are not
+    // pixel-buffer offsets; a compound surface may extend left of its root.
+    int32_t origin_x, origin_y;
 };
 
 struct Dmabuf
@@ -49,6 +52,8 @@ struct DmabufBackend
     // the returned snapshot survives import destruction and later commits.
     void *(*capture)(void *, void *image);
     void (*release_capture)(void *, void *capture);
+    // Read the immutable capture, not its already released producer image.
+    bool (*read_capture)(void *, void *capture, uint8_t *pixels);
 };
 
 struct Backend
