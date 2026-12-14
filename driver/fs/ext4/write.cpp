@@ -717,9 +717,11 @@ int WriteSession::validate_afterstate()
         uint8_t image_bytes[4096];
         if (!tx_image_read(update, image_bytes)) return -EIO;
         const uint8_t *image = image_bytes;
-        if (!read_home(physical * size, old, size)) return -EIO;
+        // Only the superblock and inode tables compare against the old image.
+        // Data ownership and allocation are checked against the complete overlay.
         if (physical == 1024 / size)
         {
+            if (!read_home(physical * size, old, size)) return -EIO;
             for (uint32_t i = 0; i < size; ++i)
                 if ((i < 1024 % size || i >= 1024 % size + 1024) && image[i] != old[i]) return -EUCLEAN;
             continue;
@@ -737,6 +739,7 @@ int WriteSession::validate_afterstate()
             if (physical < groups_[group].inode_table || physical - groups_[group].inode_table >= table_count)
                 continue;
             metadata = true;
+            if (!read_home(physical * size, old, size)) return -EIO;
             uint64_t first_number = uint64_t(group) * volume_.inodes_per_group_ +
                                     (physical - groups_[group].inode_table) * (size / volume_.inode_size_) + 1;
             for (uint32_t offset = 0; offset < size; offset += volume_.inode_size_)
@@ -970,7 +973,7 @@ int WriteSession::open(const WriteDevice &device, WriteWorkspace &workspace,
     if (!device.read || !device.write || !device.flush) return -EINVAL;
     if (maximum_updates != Journal::kMaximumUpdates && maximum_updates != Journal::kExtendedUpdates)
         return -EINVAL;
-    tx_capacity_ = maximum_updates;
+    tx_capacity_ = write_capacity_ = maximum_updates;
     device_ = device;
     workspace_ = &workspace;
     workspace_->read_cache.reset();
@@ -1099,11 +1102,17 @@ bool WriteSession::overlay_read(void *context, uint64_t offset, void *output, Si
     return true;
 }
 
-int WriteSession::tx_begin()
+void WriteSession::enable_large_writes()
+{
+    if (active_ && !failed_ && !tx_active_) write_capacity_ = journal_.enable_extended_updates();
+}
+
+int WriteSession::tx_begin(bool file_write)
 {
     if (!active_) return -EINVAL;
     if (failed_ || journal_.failed()) return stop(-EIO);
     if (tx_active_) return -EBUSY;
+    tx_limit_ = file_write ? write_capacity_ : tx_capacity_;
     tx_count_ = 0;
     for (uint32_t i = 0; i < volume_.groups_; ++i) tx_dirty_[i] = 0;
     tx_active_ = true;
@@ -1137,7 +1146,7 @@ int WriteSession::tx_edit(uint64_t block, uint8_t *&data, bool zero)
     if (index == tx_count_)
     {
         for (index = 0; index < tx_count_ && tx_blocks_[index] != ~uint64_t(0); ++index) {}
-        if (index == tx_capacity_) return -E2BIG;
+        if (index >= tx_limit_) return -E2BIG;
         data = workspace_->blocks[index];
         if (!zero && !read_home(block * volume_.block_size_, data, volume_.block_size_))
             return stop(-EIO);
@@ -1311,7 +1320,11 @@ int WriteSession::tx_allocate_block(uint64_t &block)
         uint64_t first = volume_.first_data_block_ + uint64_t(group) * volume_.blocks_per_group_;
         uint64_t count = volume_.blocks_ - first;
         if (count > volume_.blocks_per_group_) count = volume_.blocks_per_group_;
-        for (uint32_t index = 0; index < count; ++index)
+        // Skip only fully allocated words. The first mixed word and any short
+        // final group still use the same bounded, low-bit-first search.
+        uint32_t index = 0;
+        while (index + 32 <= count && le32(bitmap + index / 8) == 0xffffffffU) index += 32;
+        for (; index < count; ++index)
         {
             if (bitmap[index / 8] & (1U << (index % 8))) continue;
             block = first + index;
@@ -1591,14 +1604,14 @@ int WriteSession::pwrite(uint32_t number, uint64_t offset, const void *data, Siz
         Size amount = length - completed;
         uint64_t count = (position % size + amount - 1) / size + 1;
         bool old_overwrite = position <= inode.size && amount <= inode.size - position;
-        if (!old_overwrite || count >= tx_capacity_)
+        if (!old_overwrite || count >= write_capacity_)
         {
-            Size maximum = Size(tx_capacity_ / 2) * size - position % size;
+            Size maximum = Size(write_capacity_ / 2) * size - position % size;
             if (amount > maximum) amount = maximum;
         }
         for (;;)
         {
-            error = tx_begin();
+            error = tx_begin(true);
             uint8_t *raw = nullptr;
             if (!error) error = tx_inode(number, raw);
             if (!error && position + amount > inode.size) error = tx_resize(number, raw, position + amount);
@@ -1618,6 +1631,14 @@ int WriteSession::pwrite(uint32_t number, uint64_t offset, const void *data, Siz
             if (!error) error = tx_finish_inode(number, raw, seconds);
             if (!error) error = tx_commit();
             else tx_cancel();
+            // A larger append may exceed the remaining free space. Retry
+            // with the ordinary bound before reporting a short write.
+            Size ordinary = Size(tx_capacity_ / 2) * size - position % size;
+            if (error == -ENOSPC && write_capacity_ > tx_capacity_ && amount > ordinary)
+            {
+                amount = ordinary;
+                continue;
+            }
             if (error == -E2BIG && amount > size - position % size)
             {
                 amount = size - position % size;

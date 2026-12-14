@@ -595,7 +595,17 @@ static int64_t write_from_user_buffer(fd_file_handle *handle, const uint8_t *buf
 
     pcb_t process = get_current_task()->parent_group;
     size_t bounce_bytes = MIN(size, USER_IO_BOUNCE_BYTES);
+    // A growing ext4 file can commit 32 contiguous 4 KiB data blocks at
+    // once. Keep packet, pipe and device request sizes unchanged.
+    if (!socket_mode && size > USER_IO_BOUNCE_BYTES && (handle->node->type & file_none) &&
+        ext4fs_owns_node(handle->node))
+        bounce_bytes = MIN(size, 2 * USER_IO_BOUNCE_BYTES);
     uint8_t *bounce = (uint8_t *)malloc(bounce_bytes);
+    if (!bounce && bounce_bytes > USER_IO_BOUNCE_BYTES)
+    {
+        bounce_bytes = USER_IO_BOUNCE_BYTES;
+        bounce = (uint8_t *)malloc(bounce_bytes);
+    }
     if (bounce == NULL) return -ENOMEM;
 
     size_t total = 0;

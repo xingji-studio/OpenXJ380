@@ -340,6 +340,16 @@ int Journal::open(const JournalDevice &device)
     return 0;
 }
 
+unsigned Journal::enable_extended_updates()
+{
+    // Leave room for the descriptor, commit and one terminating slot.
+    // Recovery rejects a scan that consumes the whole ring without a stop.
+    if (!usable()) return 0;
+    if (device_.workspace && device_.block_size == 4096 && maximum_ - first_ >= kExtendedUpdates + 3)
+        device_.maximum_updates = kExtendedUpdates;
+    return device_.maximum_updates;
+}
+
 int Journal::clear(bool defer)
 {
     put32(super_ + 0x1c, 0);

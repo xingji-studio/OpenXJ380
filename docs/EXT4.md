@@ -43,8 +43,11 @@ See [the package contract](INSTALLER_PACKAGES.md).
 - Journal log-data, checkpoint and replay writes combine physically consecutive
   blocks into requests of at most 16 blocks / 64 KiB, using an explicit backend
   opt-in and a caller-owned gather buffer. Fragmented mappings split requests.
-  All six commit flush barriers, checksum/escape handling and pre-write recovery
-  validation are retained. No delayed dirty-cache writeback is introduced.
+  Direct journal commits use six flush barriers by default. A WriteSession
+  flushes the home checkpoint at the fifth barrier and can keep the replayable
+  log until sync or close. A subsequent commit publishes its new sequence
+  before reusing the log. Checksum, escape and pre-write recovery checks apply
+  to both modes.
   A synthetic 16-image contiguous commit drops from 37 write requests to seven;
   that is a request-count result, not a hardware throughput measurement.
 - Tested filesystem blocks: 1/2/4 KiB. The fixed 128-block-group writer limit is
@@ -68,11 +71,16 @@ See [the package contract](INSTALLER_PACKAGES.md).
   superblock flags select signedness. Unknown selectors or conflicting flags
   are refused before writes.
   Symlink text is limited to one filesystem block minus its terminating NUL.
-- Ordinary complete journal transactions contain at most 16 block after-images,
+- The default journal transaction contains at most 16 block after-images,
   including data, inode tables, bitmaps, group descriptors and the superblock.
-  Large writes may return a committed prefix; they are not atomic as a whole.
+  On writable VFS mounts, regular file writes can use up to 64 after-images
+  when 4 KiB blocks and at least 67 usable journal slots are available. A
+  growing file can then commit up to 128 KiB of aligned data at once. The
+  journal still transfers at most 64 KiB per device request. If space runs
+  low, growth retries with the default bound. Large writes may return a
+  committed prefix.
   Namespace operations commit once or fail before device writes when metadata
-  exceeds that budget. Truncate first tries one transaction, then uses a durable
+  exceeds the 16-image budget. Truncate first tries one transaction, then uses a durable
   final-size intent and traditional orphan chain for bounded tail reclamation.
   Last-link unlink and rename replacement atomically remove/replace the name and
   add the victim to that chain, then reclaim data, mapping blocks, xattrs and the
@@ -82,9 +90,10 @@ See [the package contract](INSTALLER_PACKAGES.md).
   mount refuses pending orphans. Malformed chains and still-named zero-link
   victims are refused before recovery writes.
   The fresh 4 KiB installer explicitly opts into 64 after-images and 128 KiB
-  data chunks using caller-owned heap workspace. Ordinary mutation admission
-  remains at 16 images; native recovery accepts the larger supported records.
-  Both profiles retain the same six commit flush barriers. Linux and native
+  data chunks using caller-owned heap workspace. This also enables offline
+  batches. Native recovery accepts the larger supported records even when
+  the current session uses the default limit. Commit barriers and checkpoint
+  ordering are independent of the transaction size. Linux and native
   recovery tests cover 17-, 33- and 64-image commits, including escaped data.
 - Growth may create sparse holes. Partial-block shrink/extension clears stale
   tail bytes; newly allocated blocks are initialized before publication.

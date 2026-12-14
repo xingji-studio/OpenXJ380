@@ -655,6 +655,7 @@ static int mount_volume(const char *source, vfs_node_t node, bool writable,
         if (!error) error = mount->writer->open(io, *mount->workspace,
                                      system_root ? validate_bound_root : nullptr, &validation, &mount->storage);
         mount->writer_open = error == 0;
+        if (mount->writer_open) mount->writer->enable_large_writes();
     }
     else error = mount->volume.mount(read_device, mount, device->size);
     xjext4::Inode root;

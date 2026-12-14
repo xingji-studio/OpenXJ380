@@ -98,6 +98,9 @@ public:
     // Caller storage permits 32768 journal blocks; the allocator-free fallback
     // supports 4096 mapping blocks and sixteen recovery after-images.
     int open(const JournalDevice &device);
+    // Opt in only after open has checked the actual usable ring. Small
+    // journals and lower block sizes retain their original commit limit.
+    unsigned enable_extended_updates();
     int commit(const BlockUpdate *updates, unsigned count);
     int sync();
     // A guarded mount also validates an empty/stale recovery view before clear.
