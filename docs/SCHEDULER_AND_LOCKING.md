@@ -124,6 +124,22 @@ before it can replace the return frame. Hardware interrupts require one LAPIC
 EOI even on early returns. A software yield has no in-service LAPIC entry
 and must never acknowledge one.
 
+On a KVM vCPU with [PV EOI](https://docs.kernel.org/virt/kvm/x86/msr.html)
+support, the kernel registers a separate aligned word in persistent guest RAM.
+The feature is independent of pvclock. With IRQs masked and a trusted local
+CPU identity, a single atomic test-and-clear of bit zero can acknowledge an
+interrupt. A missing hint, uncertain identity, or unregistered CPU always
+uses the LAPIC write. The fast lookup never relies on a user GS base.
+
+The scheduler can reuse an ordered array of up to 128 task pointers per CPU.
+Only read these pointers under the owning queue lock after matching the queue,
+its size, and its next insertion index. Scheduler queues live for the life of
+their CPUs. Every insertion advances the nonwrapping index and every removal
+reduces the size. A change that reorders members or reuses indices must also
+invalidate the array. Larger queues use the linked list. Both scans recheck
+task state and scheduling eligibility on every selection. The array grants
+no references and cannot protect a task after unlocking.
+
 Wake placement caps old sleeper lag with `max(old_vruntime, queue_base - credit)`;
 it must never erase consumed CPU time. A remote wake uses the target queue's
 non-idle runnable current task, or its minimum runnable vruntime, rather than the

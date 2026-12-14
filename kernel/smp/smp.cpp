@@ -159,7 +159,7 @@ extern "C" void apu_entry(uint64_t cpu_id, uint64_t tr)
     init_lApic();
 
     init_syscall();
-    prepare_kvm_clock_cpu(size_t(info - xsi->pcr_inf));
+    prepare_kvm_cpu(size_t(info - xsi->pcr_inf));
 
     while (true)
     {
@@ -269,6 +269,14 @@ bool start_ap(uint32_t cs_number, uint32_t lapic_id, PROCESSOR_INFO *cpuinf)
     }
 
     return false;
+}
+
+size_t try_local_cpu_index()
+{
+    if (!xsi) return MAX_CPU_NUM;
+    PROCESSOR_INFO *cpu = __atomic_load_n(&single_cpu_identity, __ATOMIC_ACQUIRE);
+    if (!cpu) cpu = current_cpu_from_aux();
+    return cpu ? size_t(cpu - xsi->pcr_inf) : MAX_CPU_NUM;
 }
 
 PROCESSOR_INFO *get_current_cpu()

@@ -59,11 +59,13 @@ struct SharedFile
     SharedFile *next;
 };
 
+static constexpr unsigned kHandleBuckets = 256;
+
 struct Mount
 {
     xjext4::Volume volume;
     vfs_node_t device;
-    Node *handles;
+    Node *handles[kHandleBuckets];
     bool io_failed;
     bool writable;
     bool writer_open;
@@ -104,11 +106,26 @@ static int refresh(Mount *mount, uint32_t first, uint32_t second = 0,
                    uint32_t third = 0, uint32_t fourth = 0);
 static int mutation_result(Mount *mount, int error);
 
+// Guard serializes this table. An attached handle keeps its inode number
+// through rename and unlink, including the lifetime of an open orphan.
+static Node *&handle_bucket(Mount *mount, uint32_t number)
+{
+    return mount->handles[number % kHandleBuckets];
+}
+
+static void link_handle(Mount *mount, Node *handle)
+{
+    Node *&head = handle_bucket(mount, handle->inode.number);
+    handle->mount = mount;
+    handle->next = head;
+    head = handle;
+}
+
 static bool inode_is_open(Mount *mount, uint32_t number, vfs_node_t current = NULL, unsigned caller_refs = 0)
 {
     bool live = false;
     vfs_child_lock();
-    for (Node *entry = mount->handles; entry; entry = entry->next)
+    for (Node *entry = handle_bucket(mount, number); entry; entry = entry->next)
     {
         if (entry->inode.number != number || !entry->node || entry->deleted) continue;
         unsigned owned = entry->unlinked ? 0 : 1; // Named vnodes own one directory-tree reference.
@@ -407,19 +424,17 @@ static Node *attach(Mount *mount, const xjext4::Inode &inode)
 {
     Node *handle = (Node *)malloc(sizeof(Node));
     if (!handle) return NULL;
-    handle->mount = mount;
     handle->inode = inode;
-    handle->next = mount->handles;
     handle->node = NULL;
     handle->deleted = false;
     handle->unlinked = false;
-    mount->handles = handle;
+    link_handle(mount, handle);
     return handle;
 }
 
 static void release(Node *handle)
 {
-    Node **entry = &handle->mount->handles;
+    Node **entry = &handle_bucket(handle->mount, handle->inode.number);
     while (*entry && *entry != handle) entry = &(*entry)->next;
     if (*entry) *entry = handle->next;
     free(handle);
@@ -449,7 +464,8 @@ static void destroy(Mount *mount)
     }
     // Legacy VFS keeps directory handles cached even while freeing a subtree.
     // Own every handle here so these allocations have one final cleanup path.
-    while (mount->handles) release(mount->handles);
+    for (Node *&head : mount->handles)
+        while (head) release(head);
     vfs_close(mount->device);
     if (mount->lease) block_access_release(mount->lease);
     free(mount->storage.data);
@@ -749,8 +765,12 @@ static int prepare_unmount(void *context)
     if (operation_has_failed() || mount->io_failed) return failure(-EIO);
     vfs_child_lock();
     bool busy = false;
-    for (Node *entry = mount->handles; entry; entry = entry->next)
-        if (entry->unlinked && entry->node && entry->node->refcount) { busy = true; break; }
+    for (Node *head : mount->handles)
+    {
+        for (Node *entry = head; entry; entry = entry->next)
+            if (entry->unlinked && entry->node && entry->node->refcount) { busy = true; break; }
+        if (busy) break;
+    }
     vfs_child_unlock();
     if (busy) return failure(-EBUSY);
     int error = mount->writer->close();
@@ -880,7 +900,7 @@ static int refresh(Mount *mount, uint32_t first, uint32_t second, uint32_t third
             if (changed[previous] == number) duplicate = true;
         if (duplicate) continue;
         bool cached = false;
-        for (Node *entry = mount->handles; entry; entry = entry->next)
+        for (Node *entry = handle_bucket(mount, number); entry; entry = entry->next)
             if (!entry->deleted && entry->inode.number == number) { cached = true; break; }
         if (!cached) continue;
 
@@ -888,7 +908,7 @@ static int refresh(Mount *mount, uint32_t first, uint32_t second, uint32_t third
         // Avoid rereading unrelated inode tables/bitmaps on each small write.
         xjext4::Inode fresh;
         int error = view(mount).read_inode(number, fresh);
-        for (Node *entry = mount->handles; entry; entry = entry->next)
+        for (Node *entry = handle_bucket(mount, number); entry; entry = entry->next)
         {
             if (entry->deleted || entry->inode.number != number) continue;
             if (error == -ENOENT && entry->unlinked) { entry->deleted = true; continue; }
@@ -1026,9 +1046,7 @@ static int make_node(void *context, const char *name, vfs_node_t node, bool dire
     error = mount->writer->create(parent->inode.number, name, mode, uid, gid, seconds_now(), handle->inode);
     if (!error)
     {
-        handle->mount = mount;
-        handle->next = mount->handles;
-        mount->handles = handle;
+        link_handle(mount, handle);
         node->handle = handle;
         node->fsid = mount->fsid;
         node->root = parent->node->root;
@@ -1060,10 +1078,8 @@ static int create_link_node(void *context, vfs_node_t source, vfs_node_t node)
     if (!error) error = mount->writer->link(parent->inode.number, node->name, target->inode.number, seconds_now());
     if (!error)
     {
-        handle->mount = mount;
         handle->inode = target->inode;
-        handle->next = mount->handles;
-        mount->handles = handle;
+        link_handle(mount, handle);
         node->handle = handle;
         node->fsid = mount->fsid;
         node->root = parent->node->root;
@@ -1094,9 +1110,7 @@ static int create_symlink(void *context, const char *target, vfs_node_t node)
                                                seconds_now(), handle->inode);
     if (!error)
     {
-        handle->mount = mount;
-        handle->next = mount->handles;
-        mount->handles = handle;
+        link_handle(mount, handle);
         node->handle = handle;
         node->fsid = mount->fsid;
         node->root = parent->node->root;
@@ -2093,7 +2107,7 @@ int ext4fs_pwrite_existing(vfs_node_t node, uint64_t offset, const void *bytes, 
         {
             // The mount mutex serializes all reads and keeps cached aliases
             // coherent after a journalled overwrite of a hard-linked inode.
-            for (Node *entry = mount->handles; entry; entry = entry->next)
+            for (Node *entry = handle_bucket(mount, fresh.number); entry; entry = entry->next)
                 if (entry->inode.number == fresh.number) entry->inode = fresh;
             *completed = done;
         }

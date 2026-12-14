@@ -114,6 +114,7 @@ static_assert(__builtin_offsetof(KvmClockPage, flags) == 29);
 
 constexpr uint32_t kSystemTime = 0x4b564d01;
 constexpr uint32_t kStableClock = (1U << 3) | (1U << 24);
+constexpr uint32_t kPvEoi = 1U << 6;
 constexpr uint8_t  kCrossCpuMonotonic = 1;
 constexpr uint64_t kMaxTime = ~uint64_t(0);
 
@@ -180,17 +181,22 @@ bool read_kvm_clock(size_t index, uint64_t &ns)
 }
 } // namespace
 
-bool kvm_clock_supported()
+static uint32_t kvm_features()
 {
-    if (!(clock_cpuid(1).ecx & (1U << 31))) return false;
+    if (!(clock_cpuid(1).ecx & (1U << 31))) return 0;
     constexpr uint32_t hypervisor_leaves[] = {0x40000000U, 0x40000100U};
     for (uint32_t leaf : hypervisor_leaves)
     {
         const auto id = clock_cpuid(leaf);
         if (id.ebx == 0x4b4d564b && id.ecx == 0x564b4d56 && id.edx == 0x4d && id.eax >= leaf + 1)
-            return (clock_cpuid(leaf + 1).eax & kStableClock) == kStableClock;
+            return clock_cpuid(leaf + 1).eax;
     }
-    return false;
+    return 0;
+}
+
+bool kvm_clock_supported()
+{
+    return (kvm_features() & kStableClock) == kStableClock;
 }
 
 static uint64_t hpet_read_counter()
@@ -271,9 +277,12 @@ uint64_t nanoTime()
 }
 EXPORT_SYMBOL(nanoTime);
 
-void prepare_kvm_clock_cpu(size_t index)
+void prepare_kvm_cpu(size_t index)
 {
-    if (index >= MAX_CPU_NUM || !kvm_clock_supported()) return;
+    if (index >= MAX_CPU_NUM) return;
+    const uint32_t features = kvm_features();
+    if (features & kPvEoi) prepare_kvm_eoi_cpu(index);
+    if ((features & kStableClock) != kStableClock) return;
     const uint64_t physical = page_virt_to_phys(reinterpret_cast<uint64_t>(&kvm_pages[index]));
     if (!physical || (physical & (alignof(KvmClockPage) - 1))) return;
     wrmsr(kSystemTime, physical | 1);
@@ -287,7 +296,7 @@ void start_kvm_clock()
     if (!bsp || !cpu_count || cpu_count > MAX_CPU_NUM) return;
     const size_t index = size_t(bsp - xsi->pcr_inf);
     if (index >= cpu_count) return;
-    prepare_kvm_clock_cpu(index);
+    prepare_kvm_cpu(index);
     for (size_t cpu = 0; cpu < cpu_count; ++cpu)
     {
         // The bootstrap caller has already acquired every AP's ready state.

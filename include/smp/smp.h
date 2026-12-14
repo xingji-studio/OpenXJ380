@@ -70,6 +70,8 @@ struct XSK_SMP_INFO
 void _setcs_helper();
 
 uint64_t        get_cpu_num();
+// With IRQs masked, return MAX_CPU_NUM if identification would need CPUID or APIC access.
+size_t          try_local_cpu_index();
 PROCESSOR_INFO *get_cpu(uint64_t id);
 uint64_t        get_bsp();
 

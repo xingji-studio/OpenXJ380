@@ -163,6 +163,10 @@ makes fsync/unmount report an error; failed cleanup must not claim a clean disk.
 The VFS preserves callback errors, hides pending creations, rolls back failed
 cache entries, and retains managed mount references through lookup/unmount.
 Cached aliases receive updated inode metadata after successful mutations.
+Each mount groups its cached handles into 256 buckets by inode number. Metadata
+refresh and open-reference checks compare the full inode number within a bucket.
+Open orphans stay in their original bucket until release. Unmount and teardown
+visit every bucket under the existing operation guard.
 
 If a terminated task abandons the ext4 operation guard, lock recovery waits
 until the scheduler retains no current, selected or retired reference to that

@@ -508,16 +508,65 @@ static void account_current_eevdf_runtime(PROCESSOR_INFO *cpu, tcb_t current, ui
     spin_unlock(&cpu->scheduler_queue->lock);
 }
 
-static uint64_t queue_average_vruntime(lock_queue *queue, tcb_t current, uint64_t now, tcb_t *fallback, tcb_t *idle)
+// Scheduler queues live for the lifetime of the CPU. Their only inserts use
+// queue_enqueue_ref/preallocated (append and increment next_index without
+// wrapping), and queue_remove_data decreases size. Together these counters
+// detect even a remove followed by an insert at the same queue length.
+// This does not hold for general lock_queue users that can reuse indices.
+static constexpr size_t SCHEDULER_INDEX_CAPACITY = 128;
+struct SchedulerQueueIndex
+{
+    lock_queue *owner;
+    size_t size;
+    size_t next_index;
+    tcb_t members[SCHEDULER_INDEX_CAPACITY];
+};
+
+static SchedulerQueueIndex scheduler_indices[MAX_CPU_NUM];
+
+// Cached addresses do not pin tasks. Check membership under the owning
+// queue lock before reading any of them, and keep it held through both scans.
+static const tcb_t *queue_members_locked(lock_queue *queue, SchedulerReferences *references)
+{
+    SchedulerQueueIndex &index = scheduler_indices[references - scheduler_references];
+    if (index.owner == queue && index.size == queue->size && index.next_index == queue->next_index)
+        return index.members;
+
+    index.owner = NULL;
+    if (queue->size > SCHEDULER_INDEX_CAPACITY) return NULL;
+    size_t count = 0;
+    for (lock_node *node = queue->head; node != NULL; node = node->next)
+    {
+        if (count == queue->size) return NULL;
+        index.members[count++] = (tcb_t)node->data;
+    }
+    if (count != queue->size) return NULL;
+    index.size       = count;
+    index.next_index = queue->next_index;
+    index.owner      = queue;
+    return index.members;
+}
+
+template <typename Visit>
+static inline void visit_queue_locked(lock_queue *queue, const tcb_t *members, Visit visit)
+{
+    if (members != NULL)
+    {
+        for (size_t i = 0; i < queue->size; ++i) visit(members[i]);
+        return;
+    }
+    for (lock_node *node = queue->head; node != NULL; node = node->next) visit((tcb_t)node->data);
+}
+
+static uint64_t queue_average_vruntime(lock_queue *queue, tcb_t current, uint64_t now, tcb_t *fallback, tcb_t *idle,
+                                       const tcb_t *members = NULL)
 {
     uint64_t sum = 0;
     uint64_t count = 0;
     if (fallback != NULL) *fallback = NULL;
     if (idle != NULL) *idle = NULL;
 
-    lock_node *node = queue->head;
-    while (node != NULL) {
-        tcb_t candidate = (tcb_t)node->data;
+    visit_queue_locked(queue, members, [&](tcb_t candidate) {
         uint64_t wake_base = current != NULL ? current->eevdf_vruntime : candidate->eevdf_vruntime;
         wake_sleeping_task(candidate, now, wake_base);
         if (candidate != current && candidate != NULL && candidate->task_level == TASK_IDLE_LEVEL && idle != NULL &&
@@ -536,8 +585,7 @@ static uint64_t queue_average_vruntime(lock_queue *queue, tcb_t current, uint64_
                 *fallback = candidate;
             }
         }
-        node = node->next;
-    }
+    });
 
     return count == 0 ? 0 : sum / count;
 }
@@ -604,7 +652,8 @@ static tcb_t select_next_task_safe_at(PROCESSOR_INFO *cpu, uint64_t now)
 
     tcb_t fallback = NULL;
     tcb_t idle = NULL;
-    const uint64_t avg_vruntime = queue_average_vruntime(queue, current, now, &fallback, &idle);
+    const tcb_t *members = queue_members_locked(queue, references);
+    const uint64_t avg_vruntime = queue_average_vruntime(queue, current, now, &fallback, &idle, members);
     tcb_t best = NULL;
 
     if (fallback != NULL && fallback->eevdf_vruntime <= avg_vruntime) {
@@ -612,15 +661,12 @@ static tcb_t select_next_task_safe_at(PROCESSOR_INFO *cpu, uint64_t now)
     }
 
     if (best == NULL && fallback != NULL) {
-        lock_node *node = queue->head;
-        while (node != NULL) {
-            tcb_t candidate = (tcb_t)node->data;
+        visit_queue_locked(queue, members, [&](tcb_t candidate) {
             if (is_task_schedulable(candidate, current) && candidate->eevdf_vruntime <= avg_vruntime &&
                 deadline_before(candidate, best)) {
-                    best = candidate;
+                best = candidate;
             }
-            node = node->next;
-        }
+        });
     }
 
     if (best == NULL) best = fallback;

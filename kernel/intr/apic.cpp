@@ -4,8 +4,10 @@
 #include <apic/madt.h>
 #include <cpu/lock.h>
 #include <cpu/msr.h>
+#include <cpu/regio.h>
 #include <pctable/idt.h>
 #include <proto.hpp>
+#include <smp/smp.h>
 
 APIC_INFO ApicInfo;
 static spin_t ioapic_lock = SPIN_INIT;
@@ -475,7 +477,43 @@ void init_apic(uint64_t MADT0)
     write_serial_string("APIC Initialize Success.\n");
 }
 
+// KVM MSR_KVM_EOI_EN points to a persistent, aligned word per vCPU.
+// Keep concurrently updated words on separate cache lines.
+struct alignas(64) KvmEoiSlot
+{
+    uint32_t word;
+    bool     registered;
+};
+
+static KvmEoiSlot kvm_eoi[MAX_CPU_NUM];
+static bool kvm_eoi_enabled;
+
+void prepare_kvm_eoi_cpu(size_t index)
+{
+    if (index >= MAX_CPU_NUM) return;
+    KvmEoiSlot &slot = kvm_eoi[index];
+    const uint64_t physical = page_virt_to_phys(reinterpret_cast<uint64_t>(&slot.word));
+    if (!physical || (physical & 3)) return;
+    __atomic_store_n(&slot.word, 0U, __ATOMIC_RELAXED);
+    __atomic_signal_fence(__ATOMIC_RELEASE);
+    wrmsr(0x4b564d04, physical | 1);
+    __atomic_store_n(&slot.registered, true, __ATOMIC_RELEASE);
+    __atomic_store_n(&kvm_eoi_enabled, true, __ATOMIC_RELEASE);
+}
+
 void send_eoi()
 {
+    // Never use another CPU's hint, including during AP startup or if a
+    // caller has enabled interrupts and can migrate. A normal EOI is legal
+    // even when KVM offers the optimization.
+    if (__atomic_load_n(&kvm_eoi_enabled, __ATOMIC_ACQUIRE) && !(get_rflags() & (1U << 9)))
+    {
+        const size_t index = try_local_cpu_index();
+        if (index < MAX_CPU_NUM && __atomic_load_n(&kvm_eoi[index].registered, __ATOMIC_ACQUIRE))
+        {
+            // KVM can revoke the hint at any time. Test and clear in one RMW.
+            if (__atomic_fetch_and(&kvm_eoi[index].word, ~1U, __ATOMIC_ACQ_REL) & 1U) return;
+        }
+    }
     lapic_write(0xb0, 0);
 }

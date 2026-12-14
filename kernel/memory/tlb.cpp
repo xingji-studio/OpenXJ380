@@ -71,7 +71,7 @@ extern "C" void tlb_shootdown_handler()
     size_t count = get_cpu_num();
     if (cpu != NULL && count <= MAX_CPU_NUM)
         tlb_service_requests(size_t(cpu - get_cpu(0)), count);
-    lapic_write(LAPIC_REG_EOI, 0);
+    send_eoi();
 }
 
 void tlb_invalidate_user_page(uint64_t address)
