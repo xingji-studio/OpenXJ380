@@ -52,6 +52,11 @@ bool feed(Manager *, const void *, size_t);
 bool synchronize(Manager *);
 bool ready(const Manager *);
 bool resize(Manager *, uint32_t surface, uint32_t width, uint32_t height);
+// Resolve a non-activating popup relative to the focused surface. Both
+// positions are X root coordinates, independent of native window frames.
+bool popup_offset(Manager *, uint32_t surface, uint32_t parent, int32_t &x, int32_t &y);
+// Called only when the disappearing surface still owns the native keyboard.
+bool restore_transient_parent(Manager *, uint32_t surface);
 bool focus(Manager *, uint32_t surface);
 bool close(Manager *, uint32_t surface);
 const char *error(const Manager *);

@@ -63,6 +63,7 @@ struct sockaddr_un {
 
 enum unix_sock_state {
     UNIX_FREE = 0,
+    UNIX_BINDING,
     UNIX_BOUND,
     UNIX_LISTENING,
     UNIX_CONNECTING,
@@ -74,6 +75,7 @@ struct unix_sock {
     int                  type;
     int                  protocol;
     LinuxNetScope        net_scope; // Immutable, even when a descriptor is passed to another scope.
+    uint64_t             path_inode; // Runtime tmpfs identity. Zero for abstract and native names.
     struct sockaddr_un   local_addr;
     struct sockaddr_un   peer_addr;
 

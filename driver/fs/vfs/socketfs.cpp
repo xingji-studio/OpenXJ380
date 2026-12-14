@@ -429,12 +429,13 @@ int socket_open(int domain, int type, int protocol)
 
 int socket_bind(int fd, const struct sockaddr *addr, socklen_t addrlen)
 {
-    fd_file_handle *fd_handle = NULL;
-    if (!socketfs_is_socket_fd(fd, &fd_handle) || addr == NULL) {
-        return -EBADF;
-    }
-
-    socketfs_handle_t *handle = socketfs_get_handle(fd_handle->node);
+    // Pathname publication can block in VFS. Keep this description alive
+    // even if another thread closes and reuses its descriptor number.
+    FdOperation descriptor;
+    int error = descriptor.acquire(fd);
+    if (error) return error;
+    if (!addr) return -EINVAL;
+    socketfs_handle_t *handle = socketfs_get_handle(descriptor.get()->node);
     if (handle == NULL || handle->provider.bind == NULL) {
         return -EBADF;
     }
@@ -445,12 +446,11 @@ int socket_bind(int fd, const struct sockaddr *addr, socklen_t addrlen)
 
 int socket_connect(int fd, const struct sockaddr *addr, socklen_t addrlen)
 {
-    fd_file_handle *fd_handle = NULL;
-    if (!socketfs_is_socket_fd(fd, &fd_handle) || addr == NULL) {
-        return -EBADF;
-    }
-
-    socketfs_handle_t *handle = socketfs_get_handle(fd_handle->node);
+    FdOperation descriptor;
+    int error = descriptor.acquire(fd);
+    if (error) return error;
+    if (!addr) return -EINVAL;
+    socketfs_handle_t *handle = socketfs_get_handle(descriptor.get()->node);
     if (handle == NULL || handle->provider.connect == NULL) {
         return -EBADF;
     }

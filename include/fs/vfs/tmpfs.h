@@ -6,6 +6,12 @@
 // Runtime /tmp regular files share the frame-backed Linux mmap constraints.
 struct vfs_node;
 bool tmpfs_is_memory_file(vfs_node *node);
+bool tmpfs_is_runtime_node(vfs_node *node);
+
+// Create one directory entry on runtime tmpfs. Return its stable inode, never
+// a borrowed vnode pointer that can go stale on a concurrent unlink.
+int vfs_create_tmpfs_socket(vfs_node *parent, const char *name, uint16_t mode, uint32_t uid, uint32_t gid,
+                            uint64_t &inode);
 
 // Exclusive boot-thread staging followed by explicit managed publication.
 // These objects never enter legacy tmpfs_entries or ordinary tmpfs callbacks.

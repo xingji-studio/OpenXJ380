@@ -1079,6 +1079,11 @@ static uint64_t install_open_node(vfs_node_t node, const char *path, uint64_t fl
         if (error) return SYSCALL_FAULT_(-error);
         node = opened;
     }
+    if ((node->type & file_socket) && !(flags & O_PATH))
+    {
+        vfs_close(node);
+        return SYSCALL_FAULT_(ENXIO);
+    }
     if (!(node->type & (file_dir | file_symlink)) && node->handle == NULL)
     {
         vfs_close(node);
@@ -3215,7 +3220,10 @@ uint64_t sys_brk(uint64_t brk) {
 sys_(mmap, uint64_t addr, size_t length, uint64_t prot, uint64_t flags, int fd,
          uint64_t offset) {
 
-    if ((flags & MAP_FIXED) && (addr & (PAGE_SIZE - 1))) return SYSCALL_FAULT_(EINVAL);
+    constexpr uint64_t linux_map_fixed_noreplace = 0x100000;
+    const bool no_replace = flags & linux_map_fixed_noreplace;
+    const bool fixed = no_replace || (flags & MAP_FIXED);
+    if (fixed && (addr & (PAGE_SIZE - 1))) return SYSCALL_FAULT_(EINVAL);
     addr = addr & (~(PAGE_SIZE - 1));
 
     uint64_t aligned_len = 0;
@@ -3228,11 +3236,14 @@ sys_(mmap, uint64_t addr, size_t length, uint64_t prot, uint64_t flags, int fd,
     vma_manager_t *mgr        = &process->vma_manager;
     uint64_t       start_addr = 0;
     uint64_t       end_addr   = 0;
-    if (flags & MAP_FIXED) {
+    if (fixed) {
         if (!addr) return SYSCALL_FAULT_(EINVAL);
 
+        // Four-level x86-64 Linux leaves the last page below the canonical
+        // boundary unmapped. Exact addresses may be above the mmap search window.
+        constexpr uint64_t user_limit = (1ULL << 47) - PAGE_SIZE;
+        if (addr >= user_limit || aligned_len > user_limit - addr) return SYSCALL_FAULT_(ENOMEM);
         start_addr = addr;
-        if (check_user_overflow(start_addr, aligned_len)) return SYSCALL_FAULT_(EINVAL);
         end_addr = start_addr + aligned_len;
     } else if (addr) {
         // A non-fixed address is a placement hint, not a mandatory range.
@@ -3263,7 +3274,19 @@ sys_(mmap, uint64_t addr, size_t length, uint64_t prot, uint64_t flags, int fd,
 
     // Choosing an address reads the mutable VMA list and mmap cursor. Keep
     // selection and publication in one preemptible memory-operation scope.
-    if (!(flags & MAP_FIXED)) {
+    if (no_replace)
+    {
+        // Check both lazy reservations and loader pages without VMAs. Hold
+        // the same mutex through insertion so exactly one concurrent caller wins.
+        if (!user_range_available(process, start_addr, aligned_len))
+        {
+            mm_op_lock_release();
+            return SYSCALL_FAULT_(EEXIST);
+        }
+        // NOREPLACE takes precedence even when MAP_FIXED was also supplied.
+        flags &= ~(linux_map_fixed_noreplace | MAP_FIXED);
+    }
+    else if (!fixed) {
         if (process->mmap_start < USER_MMAP_START || process->mmap_start >= USER_BRK_START)
             process->mmap_start = USER_MMAP_START;
         uint64_t search_start = addr ? addr : process->mmap_start;
@@ -3349,7 +3372,7 @@ sys_(mmap, uint64_t addr, size_t length, uint64_t prot, uint64_t flags, int fd,
         return SYSCALL_FAULT_(ENOMEM);
     }
 
-    if (!(flags & MAP_FIXED) && process->mmap_start < end_addr) process->mmap_start = end_addr;
+    if (!fixed && process->mmap_start < end_addr) process->mmap_start = end_addr;
 
     if (!(flags & MAP_ANONYMOUS)) {
         uint64_t ret = (uint64_t)vfs_map(file_handle->node, start_addr, aligned_len, prot, flags, offset);

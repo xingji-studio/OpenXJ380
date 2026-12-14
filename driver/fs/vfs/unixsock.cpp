@@ -2,8 +2,12 @@
 #include <net/unixsock.h>
 #include <net/socket.h>
 #include <errno.h>
+#include <fs/vfs/tmpfs.h>
+#include <input_method.h>
 #include <krlibc.h>
 #include <mm/heap.h>
+#include <mutex.h>
+#include <task/fs_context.h>
 #include <task/linux_task_identity.h>
 #include <task/pcb.h>
 #include <task/poll.h>
@@ -121,6 +125,7 @@ static void unix_sock_init(struct unix_sock *sk, int type, int protocol)
     sk->type     = type;
     sk->protocol = protocol;
     sk->net_scope = linux_net_scope_current();
+    sk->path_inode = 0;
     sk->peer     = NULL;
     sk->namespace_next = sk->pending_head = sk->pending_tail = sk->pending_next = NULL;
     sk->pending_count = sk->backlog = 0;
@@ -263,12 +268,80 @@ static bool unix_address_equal(const sockaddr_un &left, socklen_t left_length,
     return a == b && !memcmp(left.sun_path, right.sun_path, a);
 }
 
-static unix_sock *unix_ns_find_locked(LinuxNetScope scope, const sockaddr_un &address, socklen_t length)
+static unix_sock *unix_ns_find_locked(LinuxNetScope scope, const sockaddr_un &address, socklen_t length,
+                                      uint64_t inode = 0)
 {
     for (unix_sock *entry = g_unix_namespace; entry; entry = entry->namespace_next)
-        if (entry->net_scope == scope && unix_address_equal(entry->local_addr, entry->local_length, address, length))
+        if (entry->net_scope == scope && entry->path_inode == inode &&
+            (inode || unix_address_equal(entry->local_addr, entry->local_length, address, length)))
             return entry;
     return NULL;
+}
+
+// File access policy checks the caller's XJ380 grants. Also honor the Unix
+// permission bits on the parent used for bind and on the socket for connect.
+static bool unix_mode_allows(vfs_node_t node, const socket_peercred &caller, unsigned requested)
+{
+    if (caller.uid == 0) return true;
+    unsigned shift = caller.uid == node->owner ? 6 : caller.gid == node->group ? 3 : 0;
+    return ((node->mode >> shift) & requested) == requested;
+}
+
+// Runtime tmpfs allocates monotonically increasing inode numbers across both
+// mounts. A socket keeps the number, never the vnode or its pathname. Unlink
+// can therefore retire the name while this listener and its peers remain live.
+// The original sockaddr is still returned verbatim by getsockname.
+enum class UnixPathOperation { Create, CheckLegacyBind, Connect };
+
+static int unix_path_inode(const sockaddr_un &address, UnixPathOperation operation, uint64_t &inode)
+{
+    char path[UNIX_PATH_MAX + 1] = {};
+    memcpy(path, address.sun_path, UNIX_PATH_MAX);
+    tcb_t task = get_current_task();
+    FsPathSnapshot paths;
+    int error = paths.acquire(task);
+    if (error) return error;
+    if (operation == UnixPathOperation::Create)
+    {
+        // As for open(O_CREAT), scoped-root creation needs a separate
+        // transaction to guard against renames outside the caller's root.
+        if (paths.restricted()) return -EOPNOTSUPP;
+        char *slash = strrchr(path, '/');
+        const char *name = slash ? slash + 1 : path;
+        if (!*name || !strcmp(name, ".") || !strcmp(name, "..")) return -EADDRINUSE;
+        if (slash) *slash = 0;
+        const char *directory = !slash ? "." : slash == path ? "/" : path;
+        vfs_node_t parent = vfs_open_scoped(paths.root(), paths.cwd(), directory, true);
+        if (!parent) return -vfs_last_error();
+        if (!(parent->type & file_dir)) error = -ENOTDIR;
+        else if (tmpfs_is_runtime_node(parent))
+        {
+            const auto owner = unix_current_credentials(true).initial;
+            if (!unix_mode_allows(parent, owner, 3)) error = -EACCES;
+            else
+                error = vfs_create_tmpfs_socket(parent, name, 0777 & ~task_fs_umask(task), owner.uid, owner.gid, inode);
+            if (error == -EEXIST) error = -EADDRINUSE;
+        }
+        // Keep the original in-memory transport on non-tmpfs filesystems.
+        vfs_close(parent);
+    }
+    else
+    {
+        vfs_node_t node = vfs_open_scoped(paths.root(), paths.cwd(), path, true);
+        if (!node)
+        {
+            error = -vfs_last_error();
+            return operation == UnixPathOperation::CheckLegacyBind && error == -ENOENT ? 0 : error;
+        }
+        const bool socket = tmpfs_is_runtime_node(node) && (node->type & file_socket);
+        if (operation == UnixPathOperation::CheckLegacyBind) error = socket ? -EADDRINUSE : 0;
+        else if (!socket) error = -ECONNREFUSED;
+        else if (!vfs_check_access(node, NULL, IME_FILE_WRITE)) error = -vfs_last_error();
+        else if (!unix_mode_allows(node, unix_current_credentials(true).initial, 2)) error = -EACCES;
+        else inode = node->inode;
+        vfs_close(node);
+    }
+    return error;
 }
 
 static void unix_ns_remove_locked(unix_sock *sk)
@@ -613,6 +686,55 @@ int unix_create(int domain, int type, int protocol, void **out_impl)
     return 0;
 }
 
+static int unix_bind_name(unix_sock *sk, const sockaddr_un &address, socklen_t length)
+{
+    int result = 0;
+    uint64_t inode = 0;
+    const auto *task = get_current_task();
+    // Native listeners (including X11/Wayland) own names until last close.
+    // Linux stream listeners on tmpfs have persistent directory entries.
+    const bool pathname = address.sun_path[0] && sk->type != SOCK_DGRAM &&
+                          task && task->parent_group && task->parent_group->linux_abi;
+    if (pathname)
+    {
+        spin_lock(&g_unix_ns_lock);
+        spin_lock(&sk->lock);
+        if (sk->state != UNIX_FREE || sk->closed) result = -EINVAL;
+        else if (unix_ns_find_locked(sk->net_scope, address, length)) result = -EADDRINUSE;
+        else sk->state = UNIX_BINDING;
+        spin_unlock(&sk->lock);
+        spin_unlock(&g_unix_ns_lock);
+        if (result) return result;
+        result = unix_path_inode(address, UnixPathOperation::Create, inode);
+    }
+    else if (address.sun_path[0])
+    {
+        // Old listeners can outlive unlink. Only the visible directory
+        // entry owns the pathname, never an endpoint's saved sockaddr.
+        result = unix_path_inode(address, UnixPathOperation::CheckLegacyBind, inode);
+    }
+    spin_lock(&g_unix_ns_lock);
+    spin_lock(&sk->lock);
+    if (sk->state != (pathname ? UNIX_BINDING : UNIX_FREE) || sk->closed) result = -EINVAL;
+    else if (!result && unix_ns_find_locked(sk->net_scope, address, length, inode)) result = -EADDRINUSE;
+    if (result)
+    {
+        if (pathname && sk->state == UNIX_BINDING) sk->state = UNIX_FREE;
+    }
+    else
+    {
+        sk->path_inode = inode;
+        sk->local_addr = address;
+        sk->local_length = length;
+        sk->state = UNIX_BOUND;
+        sk->namespace_next = g_unix_namespace;
+        g_unix_namespace = sk;
+    }
+    spin_unlock(&sk->lock);
+    spin_unlock(&g_unix_ns_lock);
+    return result;
+}
+
 int unix_bind(void *impl, const struct sockaddr *addr, socklen_t addrlen)
 {
     auto *sk = static_cast<unix_sock *>(impl);
@@ -622,21 +744,23 @@ int unix_bind(void *impl, const struct sockaddr *addr, socklen_t addrlen)
     sockaddr_un address;
     socklen_t length;
     if (!unix_address(addr, addrlen, &address, &length)) return -EINVAL;
-    int result = 0;
-    spin_lock(&g_unix_ns_lock);
-    spin_lock(&sk->lock);
-    if (sk->state != UNIX_FREE || sk->closed) result = -EINVAL;
-    else if (unix_ns_find_locked(sk->net_scope, address, length)) result = -EADDRINUSE;
-    else
+    if (!address.sun_path[0]) return unix_bind_name(sk, address, length);
+
+    // Serialize the VFS check/create and namespace publication for competing
+    // pathname binds. Hash the basename so relative and absolute spellings
+    // share a gate. Collisions only serialize, never decide name equality.
+    static mutex_t gates[32] = {};
+    unsigned hash = 0;
+    for (unsigned char c : address.sun_path)
     {
-        sk->local_addr = address;
-        sk->local_length = length;
-        sk->state = UNIX_BOUND;
-        sk->namespace_next = g_unix_namespace;
-        g_unix_namespace = sk;
+        if (!c) break;
+        hash = c == '/' ? 0 : hash * 33 + c;
     }
-    spin_unlock(&sk->lock);
-    spin_unlock(&g_unix_ns_lock);
+    mutex_t *gate = &gates[hash % 32];
+    int error = mutex_lock(gate);
+    if (error) return error;
+    int result = unix_bind_name(sk, address, length);
+    mutex_unlock(gate);
     return result;
 }
 
@@ -658,6 +782,17 @@ int unix_connect(void *impl, const struct sockaddr *addr, socklen_t addrlen)
         return result;
     }
 
+    uint64_t inode = 0;
+    int path_error = 0;
+    if (address.sun_path[0])
+    {
+        path_error = unix_path_inode(address, UnixPathOperation::Connect, inode);
+        // Native endpoints have no VFS entry. Only an absent name permits
+        // a legacy lookup; never bypass a filesystem permission failure.
+        if (path_error && (path_error != -ENOENT || task_fs_is_restricted(get_current_task())))
+            return path_error;
+    }
+
     // Prepare all storage and credentials before taking any publication lock.
     void *prepared = NULL;
     int result = unix_create(AF_UNIX, sk->type, 0, &prepared);
@@ -674,12 +809,12 @@ int unix_connect(void *impl, const struct sockaddr *addr, socklen_t addrlen)
         uint32_t observed = poll_readiness_snapshot();
         result = 0;
         spin_lock(&g_unix_ns_lock);
-        unix_sock *listener = unix_ns_find_locked(sk->net_scope, address, length);
+        unix_sock *listener = unix_ns_find_locked(sk->net_scope, address, length, inode);
         sockaddr_un local = {};
         socklen_t local_length = sizeof(sa_family_t);
         UnixCredentialPin listening;
         bool pass_credentials = false;
-        if (!listener) result = -ECONNREFUSED;
+        if (!listener) result = path_error ? path_error : -ECONNREFUSED;
         else
         {
             spin_lock(&listener->lock);

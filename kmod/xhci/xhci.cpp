@@ -519,12 +519,20 @@ static uint8_t xhci_keyboard_translate_usage(uint8_t usage, bool shift,
     }
 }
 
-static void xhci_keyboard_update_modifier(bool pressed, uint8_t value) {
-    if (value == 0) {
-        return;
+static void xhci_keyboard_update_modifiers(uint8_t previous, uint8_t current)
+{
+    // The boot report's eight modifier bits are HID usages E0 through E7.
+    // Keep the native key value separate so physical clients see both sides.
+    static const uint8_t values[] = {KEY_CTRL, KEY_SHIFT, KEY_ALT, 0xe3, KEY_CTRL, KEY_SHIFT, KEY_ALT, 0xe7};
+    const uint8_t changed = previous ^ current;
+    // On a left/right swap, press the new side before releasing the old one.
+    // This keeps the aggregate native modifier down throughout the transition.
+    for (unsigned pass = 0; pass < 2; ++pass)
+    {
+        const uint8_t edges = changed & (pass ? previous : current);
+        for (unsigned bit = 0; bit < 8; ++bit)
+            if (edges & (1U << bit)) keyboard_usb_key_event(0xe0 + bit, values[bit], pass == 0);
     }
-
-    keyboard_usb_key_event(value, value, pressed ? 1U : 0U);
 }
 
 static void xhci_keyboard_release_report(xhci_slot_state *slot) {
@@ -533,25 +541,7 @@ static void xhci_keyboard_release_report(xhci_slot_state *slot) {
     }
 
     xhci_hid_state *hid = &slot->hid;
-    const struct
-    {
-        uint8_t mask;
-        uint8_t value;
-    } modifier_map[] = {
-        {0x11U, KEY_CTRL},
-        {0x22U, KEY_SHIFT},
-        {0x44U, KEY_ALT},
-        {0x08U, 0xE3U},
-        {0x80U, 0xE7U},
-    };
-
-    for (size_t i = 0; i < sizeof(modifier_map) / sizeof(modifier_map[0]); ++i)
-    {
-        if ((hid->prev_report[0] & modifier_map[i].mask) != 0)
-        {
-            xhci_keyboard_update_modifier(false, modifier_map[i].value);
-        }
-    }
+    xhci_keyboard_update_modifiers(hid->prev_report[0], 0);
 
     for (size_t i = 2; i < sizeof(hid->prev_report); ++i)
     {
@@ -582,40 +572,12 @@ static void xhci_handle_keyboard_report(xhci_slot_state *slot,
                                         const uint8_t *report,
                                         uint32_t report_len) {
     xhci_hid_state *hid = &slot->hid;
+    // A truncated boot report is not evidence that the omitted keys went up.
+    if (report_len < sizeof(hid->prev_report)) return;
     uint8_t current[8];
-    memset(current, 0, sizeof(current));
-    if (report_len != 0) {
-        uint32_t copy_len = report_len;
-        if (copy_len > sizeof(current)) {
-            copy_len = sizeof(current);
-        }
-        memcpy(current, report, copy_len);
-    }
+    memcpy(current, report, sizeof(current));
 
-    uint8_t modifier_changes = (uint8_t)(current[0] ^ hid->prev_report[0]);
-    if (modifier_changes != 0)
-    {
-        const struct
-        {
-            uint8_t mask;
-            uint8_t value;
-        } modifier_map[] = {
-            {0x11U, KEY_CTRL},
-            {0x22U, KEY_SHIFT},
-            {0x44U, KEY_ALT},
-            {0x08U, 0xE3U},
-            {0x80U, 0xE7U},
-        };
-
-        for (size_t i = 0; i < sizeof(modifier_map) / sizeof(modifier_map[0]); ++i)
-        {
-            if ((modifier_changes & modifier_map[i].mask) == 0) {
-                continue;
-            }
-            bool pressed = (current[0] & modifier_map[i].mask) != 0;
-            xhci_keyboard_update_modifier(pressed, modifier_map[i].value);
-        }
-    }
+    xhci_keyboard_update_modifiers(hid->prev_report[0], current[0]);
 
     if (xhci_keyboard_report_has_rollover(current))
     {
@@ -793,7 +755,8 @@ static void xhci_ring_write_trb(xhci_ring *ring, uint32_t index, uint64_t ptr,
                                 uint32_t status, uint32_t control,
                                 bool inline_data, const void *data) {
     xhci_trb *dst = &ring->trbs[index];
-    memset(dst, 0, sizeof(*dst));
+    // Leave the old cycle bit in place until the whole descriptor is ready.
+    // A running endpoint can reach this entry while the producer is filling it.
 
     if (inline_data && data) {
         memcpy(&dst->ptr_low, data, sizeof(uint64_t));
@@ -942,6 +905,49 @@ static void xhci_event_ring_commit(xhci_controller *xhci) {
     xhci_write32(&xhci->ir0->erdp_high, (uint32_t)(erdp >> 32));
 }
 
+static unsigned xhci_hid_depth(const xhci_hid_state *hid)
+{
+    // Bootstrap HID buffers already occupy one aligned DMA page. Keep several
+    // keyboard snapshots live so a delayed service worker cannot turn a short
+    // press and release into a single level. Mouse polling remains unchanged.
+    if (hid->kind != XHCI_HID_KEYBOARD || !hid->report_buffer_len) return 1;
+    const unsigned slots = PAGE_SIZE / hid->report_buffer_len;
+    return slots >= 8 ? 8 : (slots ? slots : 1);
+}
+
+// The event lock serializes this consumer with refill and disconnect. An
+// interrupt endpoint completes in order, skipping the ring's final Link TRB.
+static void xhci_complete_hid(xhci_slot_state *slot, const xhci_trb *evt)
+{
+    xhci_hid_state *hid = &slot->hid;
+    if (!hid->ready || !hid->pending) return;
+    const uint32_t next = hid->ring.completion_idx;
+    const uint32_t index = next == hid->ring.count - 1 ? 0 : next;
+    if (xhci_trb_ptr(evt) != hid->ring.phys + index * sizeof(xhci_trb)) return;
+
+    xhci_ring_complete(&hid->ring, index, evt);
+    const uint32_t cc = xhci_trb_completion_code(evt->status);
+    if (cc == XHCI_CC_SUCCESS || cc == XHCI_CC_SHORT_PACKET)
+    {
+        XHCI_DIAG_OK(XHCI_DIAG_HID_REPORT);
+        const uint32_t residue = evt->status & 0x00ffffffU;
+        if (residue <= hid->report_buffer_len)
+        {
+            const auto *buffer = static_cast<const uint8_t *>(hid->report_buffer);
+            xhci_handle_hid_report(slot, buffer + hid->report_head * hid->report_buffer_len,
+                                   hid->report_buffer_len - residue);
+        }
+    }
+    else
+    {
+        XHCI_DIAG_FAIL(XHCI_DIAG_HID_REPORT);
+        pr_info("xhci: hid transfer failed slot=%u kind=%s cc=%u status=0x%x control=0x%x\n",
+                slot->slot_id, xhci_hid_kind_name(hid->kind), cc, evt->status, evt->control);
+    }
+    hid->report_head = (hid->report_head + 1) % xhci_hid_depth(hid);
+    --hid->pending;
+}
+
 static void xhci_process_events(xhci_controller *xhci) {
     if (!xhci) {
         return;
@@ -975,34 +981,7 @@ static void xhci_process_events(xhci_controller *xhci) {
                     }
                 } else if (slot->hid.ready &&
                            epid == slot->hid.endpoint_epid) {
-                    uint32_t index = xhci_ring_index_from_phys(
-                        &slot->hid.ring, xhci_trb_ptr(evt));
-                    if (index != XHCI_INVALID_INDEX) {
-                        xhci_ring_complete(&slot->hid.ring, index, evt);
-                        slot->hid.pending = false;
-
-                        uint32_t cc = xhci_trb_completion_code(evt->status);
-                        if (cc == XHCI_CC_SUCCESS ||
-                            cc == XHCI_CC_SHORT_PACKET) {
-                            XHCI_DIAG_OK(XHCI_DIAG_HID_REPORT);
-                            uint32_t residue =
-                                evt->status & 0x00FFFFFFU;
-                            uint32_t actual =
-                                (slot->hid.report_buffer_len >= residue)
-                                    ? (uint32_t)(slot->hid.report_buffer_len -
-                                                 residue)
-                                    : 0;
-                            xhci_handle_hid_report(
-                                slot, (const uint8_t *)slot->hid.report_buffer,
-                                actual);
-                        } else {
-                            XHCI_DIAG_FAIL(XHCI_DIAG_HID_REPORT);
-                            pr_info("xhci: hid transfer failed slot=%u kind=%s cc=%u status=0x%x control=0x%x\n",
-                                   slot->slot_id,
-                                   xhci_hid_kind_name(slot->hid.kind), cc,
-                                   evt->status, evt->control);
-                        }
-                    }
+                    xhci_complete_hid(slot, evt);
                 } else if (slot->msc.ready &&
                            epid == slot->msc.bulk_in_epid) {
                     uint32_t index = xhci_ring_index_from_phys(
@@ -1675,7 +1654,7 @@ static void xhci_release_hid(xhci_slot_state *slot) {
     }
     if (slot->hid.report_buffer) {
         xhci_dma_free(slot->hid.report_buffer, slot->hid.report_buffer_phys,
-                      slot->hid.report_buffer_len);
+                      slot->hid.report_buffer_len * xhci_hid_depth(&slot->hid));
     }
     xhci_ring_free(&slot->hid.ring);
     memset(&slot->hid, 0, sizeof(slot->hid));
@@ -1711,7 +1690,7 @@ static int xhci_configure_hid_endpoint(xhci_controller *xhci,
         return rc;
     }
 
-    rc = xhci_dma_alloc(hid->report_buffer_len, &hid->report_buffer,
+    rc = xhci_dma_alloc(hid->report_buffer_len * xhci_hid_depth(hid), &hid->report_buffer,
                         &hid->report_buffer_phys);
     if (rc != 0) {
         xhci_ring_free(&hid->ring);
@@ -1748,9 +1727,11 @@ static int xhci_configure_hid_endpoint(xhci_controller *xhci,
         return rc;
     }
 
-    hid->ready = true;
-    hid->pending = false;
+    hid->pending = hid->report_head = 0;
     memset(hid->prev_report, 0, sizeof(hid->prev_report));
+    xhci_lock_u32(&xhci->event_lock);
+    __atomic_store_n(&hid->ready, true, __ATOMIC_RELEASE);
+    xhci_unlock_u32(&xhci->event_lock);
     return 0;
 }
 
@@ -1823,18 +1804,26 @@ int xhci_configure_msc_endpoints(xhci_controller *xhci,
 
 static int xhci_submit_hid_transfer(xhci_controller *xhci,
                                     xhci_slot_state *slot) {
+    // Control and storage waiters can also drain completions. A DMA buffer
+    // cannot be given back to the device until its callback has consumed it.
+    xhci_lock_u32(&xhci->event_lock);
     xhci_hid_state *hid = &slot->hid;
-    if (!hid->ready || hid->pending || !hid->report_buffer) {
-        return 0;
+    if (hid->ready && hid->report_buffer && hid->pending < xhci_hid_depth(hid))
+    {
+        const unsigned depth = xhci_hid_depth(hid);
+        while (hid->pending < depth)
+        {
+            // The DMA FIFO wraps independently of the 255 usable TRBs.
+            const unsigned tail = (hid->report_head + hid->pending) % depth;
+            xhci_ring_enqueue_ptr(
+                &hid->ring, hid->report_buffer_phys + tail * hid->report_buffer_len,
+                xhci_trb_status_field(hid->report_buffer_len, 0),
+                (XHCI_TRB_TYPE_NORMAL << XHCI_TRB_TYPE_SHIFT) | XHCI_TRB_IOC);
+            ++hid->pending;
+        }
+        xhci_doorbell(xhci, slot->slot_id, hid->endpoint_epid);
     }
-
-    memset(hid->report_buffer, 0, hid->report_buffer_len);
-    xhci_ring_enqueue_ptr(
-        &hid->ring, hid->report_buffer_phys,
-        xhci_trb_status_field(hid->report_buffer_len, 0),
-        (XHCI_TRB_TYPE_NORMAL << XHCI_TRB_TYPE_SHIFT) | XHCI_TRB_IOC);
-    hid->pending = true;
-    xhci_doorbell(xhci, slot->slot_id, hid->endpoint_epid);
+    xhci_unlock_u32(&xhci->event_lock);
     return 0;
 }
 
@@ -2197,7 +2186,7 @@ static void xhci_hid_worker(void *arg) {
 
         for (uint32_t i = 1; i <= xhci->num_slots; ++i) {
             xhci_slot_state *slot = &xhci->slots[i];
-            if (!slot->used || !slot->hid.ready) {
+            if (!__atomic_load_n(&slot->hid.ready, __ATOMIC_ACQUIRE)) {
                 continue;
             }
             (void)xhci_submit_hid_transfer(xhci, slot);
@@ -2476,6 +2465,22 @@ static void xhci_release_slot(xhci_controller *xhci, xhci_slot_state *slot) {
         return;
     }
 
+    // Stop refill and join any in-progress report callback before disabling
+    // this slot. The command waits for events, so never issue it under the lock.
+    xhci_lock_u32(&xhci->event_lock);
+    __atomic_store_n(&slot->hid.ready, false, __ATOMIC_RELEASE);
+    const bool has_hid_ring = slot->hid.ring.trbs != NULL;
+    xhci_unlock_u32(&xhci->event_lock);
+    // Stop native repeat immediately, even if Disable Slot subsequently times out.
+    xhci_keyboard_release_report(slot);
+    if (has_hid_ring && slot->slot_id && xhci_cmd_disable_slot(xhci, slot->slot_id) != 0 &&
+        !(xhci_read32(&xhci->op->usb_sts) & XHCI_STS_HCH))
+    {
+        // Outstanding transfers may still own this memory after a timeout.
+        slot->usbdev = NULL;
+        pr_info("xhci: retaining live HID DMA after disable failed slot=%u\n", slot->slot_id);
+        return;
+    }
     xhci_release_hid(slot);
     xhci_release_msc(slot);
 
@@ -2485,7 +2490,7 @@ static void xhci_release_slot(xhci_controller *xhci, xhci_slot_state *slot) {
     }
 
     if (slot->slot_id != 0) {
-        xhci_cmd_disable_slot(xhci, slot->slot_id);
+        if (!has_hid_ring) xhci_cmd_disable_slot(xhci, slot->slot_id);
         xhci->dcbaa[slot->slot_id].ptr_low = 0;
         xhci->dcbaa[slot->slot_id].ptr_high = 0;
     }
@@ -2947,7 +2952,7 @@ static void xhci_service_worker(void *arg) {
 
         for (uint32_t i = 1; i <= xhci->num_slots; ++i) {
             xhci_slot_state *slot = &xhci->slots[i];
-            if (!slot->used || !slot->hid.ready) {
+            if (!__atomic_load_n(&slot->hid.ready, __ATOMIC_ACQUIRE)) {
                 continue;
             }
             (void)xhci_submit_hid_transfer(xhci, slot);

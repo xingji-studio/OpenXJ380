@@ -3,6 +3,7 @@
 #include <cpu/lock.h>
 #include <errno.h>
 #include <fs/vfs/memfile.h>
+#include <fs/vfs/tmpfs.h>
 #include <fs/vfs/vfs.h>
 #include <mm/lazyalloc.h>
 #include <proto.hpp>
@@ -65,7 +66,8 @@ static tmpfs_entry_t *tmpfs_alloc_entry(vfs_node_t node, tmpfs_entry_t *parent, 
         return NULL;
     }
     entry->is_dir = is_dir;
-    if (!is_dir)
+    const bool socket = (node->type & file_socket) != 0;
+    if (!is_dir && !socket)
     {
         entry->backing = memfile_create_backing(node);
         if (!entry->backing)
@@ -79,12 +81,13 @@ static tmpfs_entry_t *tmpfs_alloc_entry(vfs_node_t node, tmpfs_entry_t *parent, 
     entry->next   = tmpfs_entries;
     tmpfs_entries = entry;
     node->fsid  = tmpfs_id;
-    node->type  = (node->type & (file_delete | file_unlinked)) | (is_dir ? file_dir : file_none);
+    node->type  = (node->type & (file_delete | file_unlinked)) | (is_dir ? file_dir : socket ? file_socket : file_none);
     node->size  = 0;
     node->inode = entry->inode;
     node->blksz = PAGE_SIZE;
     node->dev   = node->root != NULL ? node->root->dev : 0;
     node->mode  = node->mode == 0 ? (is_dir ? 0777 : 0666) : node->mode;
+    if (socket) node->mode = 0140000 | (node->mode & 0777);
     return entry;
 }
 
@@ -119,7 +122,7 @@ static void tmpfs_apply_stat(tmpfs_entry_t *entry, vfs_node_t node)
 {
     // Generic VFS owns delete/unlink publication. A later fstat on an open,
     // unlinked name must not turn it back into a visible ordinary file.
-    if (!entry->is_dir) memfile_backing_callbacks()->stat(entry->backing, node);
+    if (entry->backing) memfile_backing_callbacks()->stat(entry->backing, node);
 }
 
 static errno_t tmpfs_mount(const char *src, vfs_node_t node)
@@ -199,7 +202,7 @@ static size_t tmpfs_read(void *file, void *addr, size_t offset, size_t size)
     if (file == NULL || addr == NULL) return VFS_STATUS_FAILED;
     TmpfsScope scope;
     tmpfs_entry_t *entry = (tmpfs_entry_t *)file;
-    if (entry->is_dir) return VFS_STATUS_FAILED;
+    if (!entry->backing) return VFS_STATUS_FAILED;
     return memfile_backing_callbacks()->read(entry->backing, addr, offset, size);
 }
 
@@ -208,7 +211,7 @@ static size_t tmpfs_write(void *file, const void *addr, size_t offset, size_t si
     if (file == NULL || addr == NULL) return VFS_STATUS_FAILED;
     TmpfsScope scope;
     tmpfs_entry_t *entry = (tmpfs_entry_t *)file;
-    if (entry->is_dir) return VFS_STATUS_FAILED;
+    if (!entry->backing) return VFS_STATUS_FAILED;
     return memfile_backing_callbacks()->write(entry->backing, addr, offset, size);
 }
 
@@ -216,14 +219,14 @@ static void tmpfs_resize(void *file, uint64_t size)
 {
     TmpfsScope scope;
     tmpfs_entry_t *entry = (tmpfs_entry_t *)file;
-    if (entry != NULL && !entry->is_dir) memfile_backing_callbacks()->resize(entry->backing, size);
+    if (entry && entry->backing) memfile_backing_callbacks()->resize(entry->backing, size);
 }
 
 static void *tmpfs_map(void *file, void *addr, size_t offset, size_t size, size_t prot, size_t flags)
 {
     TmpfsScope scope;
     auto *entry = static_cast<tmpfs_entry_t *>(file);
-    if (!entry || entry->is_dir) return reinterpret_cast<void *>(int64_t(-ENODEV));
+    if (!entry || !entry->backing) return reinterpret_cast<void *>(int64_t(-ENODEV));
     return memfile_backing_callbacks()->map(entry->backing, addr, offset, size, prot, flags);
 }
 
@@ -295,9 +298,14 @@ static void tmpfs_close(void *current)
     free(entry);
 }
 
+bool tmpfs_is_runtime_node(vfs_node_t node)
+{
+    return tmpfs_id && node && node->fsid == tmpfs_id;
+}
+
 bool tmpfs_is_memory_file(vfs_node_t node)
 {
-    return tmpfs_id && node && node->fsid == tmpfs_id && !(node->type & file_dir);
+    return tmpfs_is_runtime_node(node) && (node->type & file_none);
 }
 
 static errno_t tmpfs_poll(void *file, size_t events)

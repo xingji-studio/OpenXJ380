@@ -8,6 +8,7 @@
 #define ALL_IMPLEMENTATION
 
 #include <fs/ext4/ext4.h>
+#include <fs/vfs/tmpfs.h>
 #include "fs/vfs/vfs.h"
 #include "errno.h"
 // #include "iso9660.h"
@@ -918,7 +919,8 @@ public:
 };
 
 static int create_child(vfs_node_t parent, const char *name, uint16_t type, vfs_mk_t callback,
-                        bool explicit_mode, uint16_t mode, uint32_t uid, uint32_t gid, vfs_node_t *created)
+                        bool explicit_mode, uint16_t mode, uint32_t uid, uint32_t gid, vfs_node_t *created,
+                        uint64_t *created_inode = NULL)
 {
     VfsCreationGuard creation(parent, name);
     if (creation.error())
@@ -931,6 +933,9 @@ static int create_child(vfs_node_t parent, const char *name, uint16_t type, vfs_
     permissions_clear_file_error();
     // The unmounted VFS root deliberately implements cache-only directories.
     int status = (void *)callback == (void *)empty_func ? 0 : callback(parent->handle, name, node);
+    // A concurrent unlink can retire the tree reference as soon as the
+    // reservation is made visible. Snapshot socket identity before that.
+    if (!status && created_inode) *created_inode = node->inode;
     status = finish_creation(node, status);
     if (!status && created) *created = node;
     return status;
@@ -997,6 +1002,19 @@ static char *vfs_alias_target_dup(const char *path)
     }
     spin_unlock(&vfs_alias_lock);
     return target;
+}
+
+int vfs_create_tmpfs_socket(vfs_node_t parent, const char *name, uint16_t mode, uint32_t uid, uint32_t gid,
+                            uint64_t &inode)
+{
+    permissions_clear_file_error();
+    ReadonlyTraversalGuard traversal;
+    if (!traversal.ready()) return -EBUSY;
+    if (!parent || !(parent->type & file_dir)) return -ENOTDIR;
+    if (!tmpfs_is_runtime_node(parent)) return -EOPNOTSUPP;
+    if (!name || !*name || strchr(name, '/') || streq(name, ".") || streq(name, "..")) return -EINVAL;
+    if (!check_child_creation(parent, name)) return -vfs_last_error();
+    return create_child(parent, name, file_socket, callbackof(parent, mkfile), true, mode, uid, gid, NULL, &inode);
 }
 
 static errno_t mkdir_with_metadata(const char *name, bool explicit_mode, uint16_t mode, uint32_t uid, uint32_t gid)
@@ -2370,7 +2388,9 @@ errno_t vfs_close(vfs_node_t node) {
         return VFS_STATUS_SUCCESS;
     }
 
-    if (node->type & file_socket)
+    // Anonymous socketfs descriptors own an endpoint. An unlinked tmpfs
+    // socket pathname instead owns a detached vnode and a former-parent pin.
+    if ((node->type & file_socket) && !(node->type & file_unlinked))
     {
         if (node->refcount > 0) return VFS_STATUS_SUCCESS;
         if (node->type & file_delete)

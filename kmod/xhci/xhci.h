@@ -465,7 +465,7 @@ enum xhci_hid_kind {
 struct xhci_hid_state {
     bool supported;
     bool ready;
-    bool pending;
+    uint8_t pending;
     uint8_t kind;
     uint8_t interface_number;
     uint8_t endpoint_address;
@@ -480,7 +480,8 @@ struct xhci_hid_state {
     uint64_t report_buffer_phys;
     uint8_t prev_report[8];
     bool caps_lock;
-    uint8_t reserved0[6];
+    uint8_t report_head;
+    uint8_t reserved0[5];
 };
 
 struct xhci_slot_state;
