@@ -12,6 +12,7 @@ IDTR_TYPE     idt_ptr;
 extern void save_registers();
 extern "C" void tlb_shootdown_interrupt();
 extern "C" void scheduler_reschedule_interrupt();
+extern "C" void scheduler_yield_interrupt();
 
 void init_idt_desc(uint8_t number, uint8_t gate_type, int_func function, uint8_t privilege, void *data);
 
@@ -59,6 +60,7 @@ void init_idt()
     init_idt_desc(34, X86_64_INTR_GATE, mouse_handler, RING0, NULL);
     init_idt_desc(TLB_SHOOTDOWN_VECTOR, X86_64_INTR_GATE, tlb_shootdown_interrupt, RING0, NULL);
     init_idt_desc(SCHEDULER_RESCHEDULE_VECTOR, X86_64_INTR_GATE, scheduler_reschedule_interrupt, RING0, NULL);
+    init_idt_desc(SCHEDULER_YIELD_VECTOR, X86_64_INTR_GATE, scheduler_yield_interrupt, RING0, NULL);
 
     __asm__ volatile("lidt %0" : : "m"(idt_ptr));
 

@@ -157,14 +157,20 @@ NVME_COMPLETION_QUEUE_ENTRY NVMEWaitingCMD(NVME_SUBMISSION_QUEUE *sq, NVME_SUBMI
 
     NVME_COMPLETION_QUEUE *cq = sq->ICQ;
     uint64_t start = nanoTime();
+    // The phase lives in DMA-coherent memory. Poll it directly between
+    // controller-status reads, which otherwise serialize every spin on MMIO.
+    // Always check fatal status both before submission and after completion.
+    unsigned spins = 0;
     while ((__atomic_load_n(&cq->CQE[cq->COM.HAD].STS, __ATOMIC_ACQUIRE) & 1U) != cq->COM.PHA)
     {
+        cpu_relax();
+        if (++spins < 64) continue;
+        spins = 0;
         if ((ctrl->CAP->CST & NVME_CSTS_FATAL) || nanoTime() - start >= kCommandTimeoutNs)
         {
             write_serial_string("NVME: command failed or timed out; controller taken offline\n");
             return nvme_transport_error(ctrl);
         }
-        cpu_relax();
     }
     if (ctrl->CAP->CST & NVME_CSTS_FATAL) return nvme_transport_error(ctrl);
     // Snapshot before releasing the CQ slot to the controller. It may reuse

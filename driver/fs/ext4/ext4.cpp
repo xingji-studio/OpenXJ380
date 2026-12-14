@@ -70,6 +70,7 @@ struct Mount
     int fsid;
     xjext4::WriteSession *writer;
     xjext4::WriteWorkspace *workspace;
+    xjext4::MountReadCache *read_cache;
     xjext4::WriteStorage storage;
     CompatibilityWriter *compatibility;
     BlockExtent extent;
@@ -362,13 +363,20 @@ static void resize_shared_file(Mount *mount, uint32_t inode, uint64_t old_size, 
     }
 }
 
+static bool read_uncached(void *context, uint64_t offset, void *buffer, xjext4::Size size)
+{
+    auto *mount = static_cast<Mount *>(context);
+    return vfs_read(mount->device, buffer, offset, size) == size;
+}
+
 static bool read_device(void *context, uint64_t offset, void *buffer, xjext4::Size size)
 {
     Mount *mount = (Mount *)context;
     if (operation_has_failed()) { mark_io_failed(mount); return false; }
     if (offset > mount->device->size || size > mount->device->size - offset) return false;
     if (mount->io_failed) return false;
-    if (vfs_read(mount->device, buffer, offset, size) == size) return true;
+    if (mount->read_cache ? mount->read_cache->read(read_uncached, mount, offset, buffer, size) :
+                            read_uncached(mount, offset, buffer, size)) return true;
     mark_io_failed(mount);
     return false;
 }
@@ -378,6 +386,8 @@ static bool write_device(void *context, uint64_t offset, const void *buffer, xje
     Mount *mount = (Mount *)context;
     if (operation_has_failed()) { mark_io_failed(mount); return false; }
     if (mount->io_failed || offset > mount->device->size || size > mount->device->size - offset) return false;
+    // A failed command may have changed a prefix of the target range.
+    if (mount->read_cache) mount->read_cache->invalidate(offset, size);
     if (vfs_write(mount->device, (void *)buffer, offset, size) == size) return true;
     mark_io_failed(mount);
     return false;
@@ -445,6 +455,7 @@ static void destroy(Mount *mount)
     free(mount->storage.data);
     free(mount->writer);
     free(mount->workspace);
+    free(mount->read_cache);
     free(mount);
 }
 
@@ -656,6 +667,13 @@ static int mount_volume(const char *source, vfs_node_t node, bool writable,
                                      system_root ? validate_bound_root : nullptr, &validation, &mount->storage);
         mount->writer_open = error == 0;
         if (mount->writer_open) mount->writer->enable_large_writes();
+        // Allocate at most once, after recovery and boot binding validation.
+        // Low-memory boots and other volumes keep the normal transaction cache.
+        if (mount->writer_open && system_root)
+        {
+            mount->read_cache = static_cast<xjext4::MountReadCache *>(malloc(sizeof(xjext4::MountReadCache)));
+            if (mount->read_cache) mount->read_cache->reset();
+        }
     }
     else error = mount->volume.mount(read_device, mount, device->size);
     xjext4::Inode root;

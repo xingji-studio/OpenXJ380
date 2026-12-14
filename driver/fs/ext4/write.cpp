@@ -29,6 +29,28 @@ uint32_t crc(uint32_t seed, const uint8_t *bytes, Size length)
     return detail::crc32c_update(seed, bytes, length);
 }
 
+bool bitmap_count_matches(const uint8_t *bitmap, uint32_t size, uint32_t bits, uint32_t expected)
+{
+    if (bits > size * 8) return false;
+    const uint32_t bytes = (bits + 7) / 8;
+    // Padding is allocated, including the high bits of a partial last byte.
+    // Check it separately so a bad tail cannot cancel a wrong free count.
+    if (bits % 8)
+    {
+        uint8_t padding = uint8_t(0xffU << (bits % 8));
+        if ((bitmap[bytes - 1] & padding) != padding) return false;
+    }
+    for (uint32_t i = bytes; i < size; ++i)
+        if (bitmap[i] != 0xff) return false;
+
+    // Count zero bits without requiring POPCNT or a compiler runtime helper.
+    constexpr uint8_t free_bits[16] = {4, 3, 3, 2, 3, 2, 2, 1, 3, 2, 2, 1, 2, 1, 1, 0};
+    uint32_t available = 0;
+    for (uint32_t i = 0; i < bytes; ++i)
+        available += free_bits[bitmap[i] & 15] + free_bits[bitmap[i] >> 4];
+    return available == expected;
+}
+
 bool is_power(uint32_t value, uint32_t base)
 {
     if (!value) return false;
@@ -663,14 +685,9 @@ int WriteSession::validate_afterstate()
             uint64_t actual_bits = inode ? uint64_t(volume_.inodes_) - uint64_t(group) * bits :
                                    volume_.blocks_ - volume_.first_data_block_ - uint64_t(group) * bits;
             if (actual_bits > bits) actual_bits = bits;
-            uint32_t available = 0;
-            for (uint32_t bit = 0; bit < size * 8; ++bit)
-            {
-                bool set = (bitmap[bit / 8] & (1U << (bit % 8))) != 0;
-                if (bit < actual_bits) available += !set;
-                else if (!set) return -EUCLEAN;
-            }
-            if (available != (inode ? group_free_inodes : group_free_blocks)) return -EUCLEAN;
+            uint32_t expected_free = inode ? group_free_inodes : group_free_blocks;
+            if (!bitmap_count_matches(bitmap, size, uint32_t(actual_bits), expected_free))
+                return -EUCLEAN;
             if (volume_.readonly_ & 0x400U)
             {
                 uint32_t expected = le16(descriptor + (inode ? 0x1a : 0x18));
@@ -1093,8 +1110,15 @@ bool WriteSession::overlay_read(void *context, uint64_t offset, void *output, Si
                 if (session->tx_image_block(index) == physical) { found = true; break; }
         if (found)
         {
-            if (!session->tx_image_read(index, image)) return false;
-            copy(destination, image + offset % size, part);
+            // An active transaction owns these complete, unescaped images.
+            // Read just the requested field instead of copying a whole block
+            // per group descriptor. Recovery has no active transaction and
+            // must still use its reader to verify and unescape each image.
+            const uint8_t *source = image;
+            if (session->tx_active_ && index < session->tx_count_ && session->tx_blocks_[index] == physical)
+                source = session->workspace_->blocks[index];
+            else if (!session->tx_image_read(index, image)) return false;
+            copy(destination, source + offset % size, part);
         }
         else if (!session->read_home(offset, destination, part)) return false;
         destination += part; offset += part; bytes -= part;

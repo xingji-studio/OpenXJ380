@@ -324,7 +324,7 @@ ENTRY(hda_interrupt)
 
 .irp slot,0,1,2,3,4,5,6,7
 .Llevel_irq_\slot:
-    // The scheduler frame reserves zero for timer and software yield.
+    // The scheduler frame reserves zero for the LAPIC timer.
     pushq $0
     pushq $(\slot + 1)
     jmp scheduler_irq_entry
@@ -342,6 +342,11 @@ level_irq_entries:
 ENTRY(scheduler_reschedule_interrupt)
     pushq $0
     pushq $SCHEDULER_RESCHEDULE_VECTOR
+    jmp scheduler_irq_entry
+
+ENTRY(scheduler_yield_interrupt)
+    pushq $0
+    pushq $SCHEDULER_YIELD_VECTOR
     jmp scheduler_irq_entry
 
 ENTRY(sb16_interr)

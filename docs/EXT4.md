@@ -40,16 +40,38 @@ See [the package contract](INSTALLER_PACKAGES.md).
   affected cache blocks first. A cold read failure also blocks subsequent warm
   cache reads and mutations. Large/cross-block reads retain direct backend I/O;
   explicit read-only mounts retain their existing uncached parser behavior.
+- After recovery and boot binding validation the writable system root may also
+  allocate 1,024 direct-mapped slots for aligned 4 KiB reads (4 MiB plus 8 KiB
+  of tags). This keeps frequently read metadata across large streaming writes.
+  Allocation failure leaves the transaction cache in service. The mount guard
+  serializes fills and invalidations. Every filesystem write invalidates all
+  overlapping pages before submission, even on a short write. Never issue raw
+  writes to a mounted volume. The mount lease prevents overlapping mounts but
+  cannot make out-of-band device writes coherent with filesystem caches.
 - Journal log-data, checkpoint and replay writes combine physically consecutive
   blocks into requests of at most 16 blocks / 64 KiB, using an explicit backend
   opt-in and a caller-owned gather buffer. Fragmented mappings split requests.
+  A sealed descriptor may share the first request with adjacent log images.
+  Only the images are escaped and counted as payload. The descriptor and all
+  images still precede the pre-commit flush.
+  After a durable commit, the writer sorts up to 64 home block indices to
+  gather adjacent targets, leaving the descriptor and image order intact.
+  A synthetic 16-image contiguous commit drops from 37 write requests to seven.
   Direct journal commits use six flush barriers by default. A WriteSession
-  flushes the home checkpoint at the fifth barrier and can keep the replayable
-  log until sync or close. A subsequent commit publishes its new sequence
-  before reusing the log. Checksum, escape and pre-write recovery checks apply
-  to both modes.
-  A synthetic 16-image contiguous commit drops from 37 write requests to seven;
-  that is a request-count result, not a hardware throughput measurement.
+  can retain the replayable log after flushing the home checkpoint, saving
+  the final clear until sync, close or the next commit. Normally this takes
+  five barriers. When the next transaction has the same number of images,
+  the prior durable commit occupies the same slot with the preceding sequence
+  number. It already marks an incomplete tail, even across sequence wrap.
+  This case takes four barriers, for the new anchor, log, commit and home
+  checkpoint. Open, recovery, sync and length changes require a fresh slot
+  invalidation. Before writing the anchor, the writer requires room for a
+  stop record after the commit so recovery never has to consume the entire
+  ring. A request that would fill the ring returns `-E2BIG` without any I/O.
+  A failed device command still blocks further commits.
+  During normal validation, reads of fields in the active transaction copy
+  only the requested range. Recovery uses the verified replay reader. Free
+  counts exclude bitmap padding, which must still be marked allocated.
 - Tested filesystem blocks: 1/2/4 KiB. The fixed 128-block-group writer limit is
   removed: larger geometries use explicit caller-owned `WriteStorage`, sized
   from block, inode and group counts. Checked arena admission has a 256 MiB

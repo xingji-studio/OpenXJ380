@@ -17,7 +17,7 @@
     },
     {
       "path": "crc32c.h",
-      "sha256": "8ba6e63b078d023e64fc7c2572412c0924baa24b1f5a8ede1e3d46049d2a59b7",
+      "sha256": "937e21061100cdb4f4d990d17088d07865a267eca19a1d07bcab89de28282519",
       "spdx": "Apache-2.0"
     },
     {
@@ -37,7 +37,7 @@
     },
     {
       "path": "ext4.cpp",
-      "sha256": "8aa69e4fc559e90fb6d9a593723a2b4a84d8ba46ab6f6dc7b542da0022c6f7d4",
+      "sha256": "73da60c4a518ade9485201499745d2ccd9b45ce837d2677bc2213e15ed7b8a16",
       "spdx": "Apache-2.0"
     },
     {
@@ -52,17 +52,17 @@
     },
     {
       "path": "io_cache.h",
-      "sha256": "4c3f66090bc0adaac60b9d3be6e979bf12910735ab7592de7a012041245f0b9e",
+      "sha256": "8213a100c31735ee3aca6ccfd444fd9e38c0dab4a628abcd9f61c6cccc6b26e1",
       "spdx": "Apache-2.0"
     },
     {
       "path": "journal.cpp",
-      "sha256": "30bea156be59c126f857f587064d6dcba21ade14e622f6c0af6a5ced8d7a557b",
+      "sha256": "54ab55b8a08c1f883c3d91f5a14d09350e172e25c7f8906c8f353a78228b6f2a",
       "spdx": "Apache-2.0"
     },
     {
       "path": "journal.h",
-      "sha256": "95471c4e9350fde7b485f678e0e66c93e8bbe43a34a4ad7eff8702d3c3420cf0",
+      "sha256": "9bf15f1ffe07382ca7e7d493a1652e26990867a35ecf1b726151696181ad5414",
       "spdx": "Apache-2.0"
     },
     {
@@ -77,7 +77,7 @@
     },
     {
       "path": "native.cpp",
-      "sha256": "a5624ca26eead168717a3a8efb3babbc80d6d29a0cf847aa185b7af1a2df189d",
+      "sha256": "1d4e7c9fbf98fdd7a84596cbde7578542442fe69374500bf3758b45fac849f0e",
       "spdx": "Apache-2.0"
     },
     {
@@ -97,7 +97,7 @@
     },
     {
       "path": "write.cpp",
-      "sha256": "0ec59b2e9bda90044075920180011ba59731dc45b872a7ffb49036c8bbd1955b",
+      "sha256": "c8ef3ac2b3cbf2dfba1bc921c3eab6969d0aa3e81e1036dfa70effad4a277e40",
       "spdx": "Apache-2.0"
     },
     {

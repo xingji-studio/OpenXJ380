@@ -20,6 +20,12 @@ requires both SC and SCT to be zero. A prior failed write or flush remains an
 error until controller reinitialization; the driver does not hide it with a
 later successful no-op.
 
+The command wait polls the DMA completion phase on each spin and checks
+controller status and the monotonic deadline every 64 spins. This bounds
+MMIO reads on the busy path. The pre-submit and post-completion fatal
+status checks, queue identity checks and 30-second timeout remain in force.
+The separate emergency polling path is unchanged.
+
 Timeout and fatal/protocol failures take the controller offline and attempt
 CC.EN=0, then wait for CSTS.RDY=0 using CAP.TO. I/O uses driver-owned bounded
 bounce buffers. If the controller does not acknowledge disable, outstanding

@@ -223,7 +223,7 @@ extern "C" registers_t *timer_handle_fpu(registers_t *reg, fpu_context_t *entry_
 
 extern "C" registers_t *scheduler_irq_handle_fpu(registers_t *reg, fpu_context_t *entry_fpu)
 {
-    if (reg->vector == 0) return timer_handle_fpu(reg, entry_fpu);
+    if (reg->vector == 0 || reg->vector == SCHEDULER_YIELD_VECTOR) return timer_handle_fpu(reg, entry_fpu);
     if (reg->vector == SCHEDULER_RESCHEDULE_VECTOR || apic_handle_device_irq(reg->vector - 1))
         return schedule_frame_fpu(reg, entry_fpu, true);
     send_eoi();
@@ -235,7 +235,7 @@ __attribute__((naked)) void save_registers()
     __asm__ volatile(".intel_syntax noprefix\n\t"
                      "cli\n\t"
                      "push 0\n\t" // Error code
-                     "push 0\n\t" // Timer and yield use vector field zero.
+                     "push 0\n\t" // Timer entry.
                      ".globl scheduler_irq_entry\n\t"
                      "scheduler_irq_entry:\n\t"
                      "cld\n\t"
@@ -656,9 +656,8 @@ tcb_t select_next_task()
 }
 
 extern pcb_t kernel_group;
-static registers_t *schedule_interrupt(registers_t *reg, bool irq_wake)
+static void schedule_tasks(registers_t *reg, bool irq_wake)
 {
-    // send_eoi();
     PROCESSOR_INFO *cpu = get_current_cpu();
     scheduler_interrupt_enter(cpu);
     const bool boot_ready = __atomic_load_n(&scheduler_boot_ready, __ATOMIC_ACQUIRE);
@@ -689,14 +688,12 @@ static registers_t *schedule_interrupt(registers_t *reg, bool irq_wake)
                                  cpu->current_task != NULL ? (unsigned long long)cpu->current_task->tid : 0ULL);
             }
         }
-        send_eoi();
-        return reg; 
+        return;
     }
 
     tcb_t current = cpu->current_task;
     if (current == NULL) {
-        send_eoi();
-        return reg;
+        return;
     }
 
     uint64_t now = nanoTime();
@@ -713,8 +710,7 @@ static registers_t *schedule_interrupt(registers_t *reg, bool irq_wake)
             const uint64_t dispatched = current->eevdf_last_start;
             const bool slice_expired = now >= dispatched && now - dispatched >= task_sched_slice(current);
             if (cpu->scheduler_ticks < TIME_SLICE && !slice_expired) {
-                send_eoi();
-                return reg;
+                return;
             }
         }
     }
@@ -757,16 +753,14 @@ static registers_t *schedule_interrupt(registers_t *reg, bool irq_wake)
     if (best == NULL || best == current) {
         if (cpu->scheduler_queue != NULL) scheduler_publish_task(cpu, current, current);
         if (!irq_wake) cpu->scheduler_ticks = 0;
-        send_eoi();
-        return reg;
+        return;
     }
 
     if (!is_current_task_runnable(best))
     {
         scheduler_publish_task(cpu, current, current);
         if (!irq_wake) cpu->scheduler_ticks = 0;
-        send_eoi();
-        return reg;
+        return;
     }
 
     // 记录当前线程运行时最新的 FSBASE，避免调度后丢失用户态 TLS 环境。
@@ -810,7 +804,15 @@ static registers_t *schedule_interrupt(registers_t *reg, bool irq_wake)
             scheduler_publish_task(cpu, current, current);
         }
     }
-    send_eoi();
+}
+
+static registers_t *schedule_interrupt(registers_t *reg, bool irq_wake)
+{
+    // A software INT has no in-service LAPIC entry. Capture its origin before
+    // replacing the return frame, then acknowledge each real IRQ exactly once.
+    const bool hardware_irq = reg->vector != SCHEDULER_YIELD_VECTOR;
+    schedule_tasks(reg, irq_wake);
+    if (hardware_irq) send_eoi();
     return reg;
 }
 
@@ -857,7 +859,7 @@ void scheduler_yield()
     PROCESSOR_INFO *cpu = get_current_cpu();
     if (cpu == NULL) return;
     cpu->scheduler_ticks = TIME_SLICE;
-    __asm__ volatile("int %0" ::"i"(32));
+    __asm__ volatile("int %0" : : "i"(SCHEDULER_YIELD_VECTOR) : "memory");
 }
 EXPORT_SYMBOL(scheduler_yield);
 

@@ -66,6 +66,9 @@ struct FdWatchTarget
 {
     size_t references;
     FdDescription *description;
+    // Protected by registry_lock. The pinned description can outlive any
+    // particular handle, so only retain the bucket number as a hint.
+    unsigned bucket_hint;
 };
 
 namespace {
@@ -508,7 +511,7 @@ int fd_watch_create(FdOperationRecord *record, FdWatchTarget **target)
     else
     {
         ++binding->description->references;
-        *prepared = {1, binding->description};
+        *prepared = {1, binding->description, bucket(binding->handle)};
         *target = prepared;
     }
     spin_unlock(&registry_lock);
@@ -544,8 +547,8 @@ FdOperationRecord *fd_watch_acquire(FdWatchTarget *target, int &error)
     if (!prepared) { error = -ENOMEM; return NULL; }
     *prepared = {};
     spin_lock(&registry_lock);
-    bool found = false;
-    for (unsigned index = 0; index < kBuckets && !found; ++index)
+    auto acquire_in_bucket = [&](unsigned index)
+    {
         for (FdBinding *binding = bindings[index]; binding; binding = binding->next)
         {
             if (binding->retired || binding->description != target->description) continue;
@@ -555,10 +558,21 @@ FdOperationRecord *fd_watch_acquire(FdWatchTarget *target, int &error)
             prepared->owner = get_current_task();
             prepared->next = operations[index];
             operations[index] = prepared;
-            found = true;
             error = 0;
-            break;
+            return true;
         }
+        return false;
+    };
+    const unsigned preferred = target->bucket_hint;
+    bool found = acquire_in_bucket(preferred);
+    // A duplicate may outlive the original descriptor. Keep the ordinary
+    // scan as a fallback and remember the surviving alias for the next poll.
+    for (unsigned index = 0; !found && index < kBuckets; ++index)
+    {
+        if (index == preferred || !acquire_in_bucket(index)) continue;
+        target->bucket_hint = index;
+        found = true;
+    }
     spin_unlock(&registry_lock);
     if (!found) { free(prepared); return NULL; }
     return prepared;

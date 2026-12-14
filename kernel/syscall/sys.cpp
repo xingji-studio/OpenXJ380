@@ -583,6 +583,23 @@ static int resolve_user_path_at(int dirfd, char *pathname, char **resolved)
     return 0;
 }
 
+static uint8_t *allocate_user_io_bounce(fd_file_handle *handle, size_t size, bool socket_mode, size_t &bounce_bytes)
+{
+    bounce_bytes = MIN(size, USER_IO_BOUNCE_BYTES);
+    // ext4 can batch contiguous reads and commit 32 new 4 KiB blocks per
+    // write. Keep packet, pipe and device request sizes unchanged.
+    if (!socket_mode && size > USER_IO_BOUNCE_BYTES && (handle->node->type & file_none) &&
+        ext4fs_owns_node(handle->node))
+        bounce_bytes = MIN(size, 2 * USER_IO_BOUNCE_BYTES);
+    uint8_t *bounce = (uint8_t *)malloc(bounce_bytes);
+    if (!bounce && bounce_bytes > USER_IO_BOUNCE_BYTES)
+    {
+        bounce_bytes = USER_IO_BOUNCE_BYTES;
+        bounce = (uint8_t *)malloc(bounce_bytes);
+    }
+    return bounce;
+}
+
 static int64_t write_from_user_buffer(fd_file_handle *handle, const uint8_t *buffer, size_t size, bool socket_mode,
                                       size_t explicit_offset = 0, bool positioned = false)
 {
@@ -594,18 +611,8 @@ static int64_t write_from_user_buffer(fd_file_handle *handle, const uint8_t *buf
     if (buffer == NULL) return -EFAULT;
 
     pcb_t process = get_current_task()->parent_group;
-    size_t bounce_bytes = MIN(size, USER_IO_BOUNCE_BYTES);
-    // A growing ext4 file can commit 32 contiguous 4 KiB data blocks at
-    // once. Keep packet, pipe and device request sizes unchanged.
-    if (!socket_mode && size > USER_IO_BOUNCE_BYTES && (handle->node->type & file_none) &&
-        ext4fs_owns_node(handle->node))
-        bounce_bytes = MIN(size, 2 * USER_IO_BOUNCE_BYTES);
-    uint8_t *bounce = (uint8_t *)malloc(bounce_bytes);
-    if (!bounce && bounce_bytes > USER_IO_BOUNCE_BYTES)
-    {
-        bounce_bytes = USER_IO_BOUNCE_BYTES;
-        bounce = (uint8_t *)malloc(bounce_bytes);
-    }
+    size_t bounce_bytes;
+    uint8_t *bounce = allocate_user_io_bounce(handle, size, socket_mode, bounce_bytes);
     if (bounce == NULL) return -ENOMEM;
 
     size_t total = 0;
@@ -793,8 +800,8 @@ static int64_t read_to_user_buffer(fd_file_handle *handle, uint8_t *buffer, size
     if (size == 0) return 0;
 
     page_directory_t *pagedir = current_user_pagedir();
-    size_t bounce_bytes = MIN(size, USER_IO_BOUNCE_BYTES);
-    uint8_t *bounce = (uint8_t *)malloc(bounce_bytes);
+    size_t bounce_bytes;
+    uint8_t *bounce = allocate_user_io_bounce(handle, size, socket_mode, bounce_bytes);
     if (bounce == NULL) return -ENOMEM;
 
     size_t total = 0;
@@ -826,14 +833,21 @@ static int64_t read_to_user_buffer(fd_file_handle *handle, uint8_t *buffer, size
         }
 
         if (read_now == 0) break;
-        if (!copy_to_user_pagedir(pagedir, buffer + total, bounce, (size_t)read_now))
+        // Preserve 64 KiB progress if a later user range faults, even when
+        // the filesystem supplied both halves in one read.
+        size_t copied = 0;
+        while (copied < (size_t)read_now)
         {
-            free(bounce);
-            return total > 0 ? (int64_t)total : -EFAULT;
+            size_t part = MIN((size_t)read_now - copied, USER_IO_BOUNCE_BYTES);
+            if (!copy_to_user_pagedir(pagedir, buffer + total, bounce + copied, part))
+            {
+                free(bounce);
+                return total > 0 ? (int64_t)total : -EFAULT;
+            }
+            if (update_offset && handle->node->size != (uint64_t)-1) handle->offset += part;
+            total += part;
+            copied += part;
         }
-
-        if (update_offset && handle->node->size != (uint64_t)-1) handle->offset += (size_t)read_now;
-        total += (size_t)read_now;
         if ((size_t)read_now < chunk) break;
     }
 

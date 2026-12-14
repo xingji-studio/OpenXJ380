@@ -359,21 +359,27 @@ PROCESSOR_INFO *get_cpu(uint64_t id)
 void set_kernel_stack(uint64_t rsp)
 {
     if (xsi == NULL) return;
-    const uint64_t current_lapic_id = lapic_id();
+    // Only use identities published after topology setup. During AP startup
+    // the CPU count can still be one and the BSP's TSS is already active.
+    PROCESSOR_INFO *info = __atomic_load_n(&single_cpu_identity, __ATOMIC_ACQUIRE);
+    if (info == NULL) info = current_cpu_from_aux();
+    const uint64_t current_lapic_id = info ? info->lapic_id : lapic_id();
     if (current_lapic_id == xsi->bsp_lapic_id)
     {
         extern tss_t tss0;
         tss0.rsp[0] = rsp;
         return;
     }
-    PROCESSOR_INFO *info = NULL;
-    for (size_t i = 0; i < MAX_CPU_NUM; i++)
+    if (info == NULL)
     {
-        PROCESSOR_INFO *inter_info = &xsi->pcr_inf[i];
-        if (inter_info->scheduler_queue != NULL && inter_info->lapic_id == current_lapic_id)
+        for (size_t i = 0; i < MAX_CPU_NUM; i++)
         {
-            info = inter_info;
-            break;
+            PROCESSOR_INFO *inter_info = &xsi->pcr_inf[i];
+            if (inter_info->scheduler_queue != NULL && inter_info->lapic_id == current_lapic_id)
+            {
+                info = inter_info;
+                break;
+            }
         }
     }
     if (info == NULL)

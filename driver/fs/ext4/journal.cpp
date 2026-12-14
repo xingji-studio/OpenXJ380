@@ -149,21 +149,49 @@ int Journal::write_updates(const BlockUpdate *updates, unsigned count, bool log,
     PerformanceScope measured(device_.performance, log ? &Performance::log_write : &Performance::checkpoint_write);
     const unsigned limit = transfer_limit();
     uint8_t *buffer = limit > 1 ? device_.workspace->transfer : single;
-    for (unsigned first = 0; first < count;)
+    // Once the commit is durable, all home blocks can be written in any
+    // order before the checkpoint flush. Group adjacent targets without
+    // changing descriptor order, transaction validation or caller storage.
+    uint8_t order[kExtendedUpdates];
+    const bool sort_home = !log && limit > 1;
+    if (sort_home)
+    {
+        for (unsigned i = 0; i < count; ++i)
+        {
+            unsigned pos = i;
+            while (pos && updates[order[pos - 1]].block > updates[i].block)
+            {
+                order[pos] = order[pos - 1];
+                --pos;
+            }
+            order[pos] = uint8_t(i);
+        }
+    }
+    auto update = [&](unsigned index) -> const BlockUpdate &
+    {
+        return updates[sort_home ? order[index] : index];
+    };
+    // The descriptor and its log images share one durability barrier. Include
+    // the sealed descriptor in the first run, but never escape it as payload.
+    const unsigned prefix = log ? 1 : 0;
+    const unsigned total = count + prefix;
+    for (unsigned first = 0; first < total;)
     {
         auto target = [&](unsigned index) -> uint64_t
         {
-            return log ? mapping_[advance(first_, index + 1)] : updates[index].block;
+            return log ? mapping_[advance(first_, index)] : update(index).block;
         };
         uint64_t physical = target(first);
         unsigned run = 1;
         // Logical journal adjacency is insufficient: mappings may be fragmented
         // or wrap around the ring. Never combine across a physical discontinuity.
-        while (run < limit && run < count - first && target(first + run) == physical + run) ++run;
-        for (unsigned i = 0; i < run; ++i)
+        while (run < limit && run < total - first && target(first + run) == physical + run) ++run;
+        const unsigned descriptor = first == 0 ? prefix : 0;
+        if (descriptor && buffer != single) copy(buffer, single, device_.block_size);
+        for (unsigned i = descriptor; i < run; ++i)
         {
             uint8_t *image = buffer + i * device_.block_size;
-            copy(image, updates[first + i].bytes, device_.block_size);
+            copy(image, update(first + i - prefix).bytes, device_.block_size);
             if (log && big32(image) == kMagic) zero(image, 4);
         }
         int error = store_run(physical, buffer, run);
@@ -172,7 +200,7 @@ int Journal::write_updates(const BlockUpdate *updates, unsigned count, bool log,
         {
             uint64_t &bytes = log ? device_.performance->log_data_bytes_succeeded :
                                     device_.performance->checkpoint_data_bytes_succeeded;
-            bytes += uint64_t(run) * device_.block_size;
+            bytes += uint64_t(run - descriptor) * device_.block_size;
         }
         first += run;
     }
@@ -271,7 +299,7 @@ bool Journal::find_recovery_image(void *context, uint64_t block, unsigned &index
 int Journal::open(const JournalDevice &device)
 {
     ready_ = failed_ = false;
-    checkpoint_clear_pending_ = false;
+    checkpointed_updates_ = 0;
     start_ = sequence_ = first_ = maximum_ = 0;
     checksum_version_ = 0;
     wide_ = false;
@@ -350,7 +378,7 @@ unsigned Journal::enable_extended_updates()
     return device_.maximum_updates;
 }
 
-int Journal::clear(bool defer)
+int Journal::clear(unsigned retained_updates)
 {
     put32(super_ + 0x1c, 0);
     put32(super_ + 0x18, sequence_ + 1U);
@@ -359,13 +387,13 @@ int Journal::clear(bool defer)
     // old on-disk anchor still names a complete transaction, so replay after a
     // crash is idempotent. sync() publishes this cached empty superblock;
     // another commit publishes its new sequence before reusing any log blocks.
-    int result = defer ? 0 : store(mapping_[0], super_);
-    if (!result && !defer) result = barrier();
+    int result = retained_updates ? 0 : store(mapping_[0], super_);
+    if (!result && !retained_updates) result = barrier();
     if (!result)
     {
         start_ = 0;
         ++sequence_;
-        checkpoint_clear_pending_ = defer;
+        checkpointed_updates_ = retained_updates;
     }
     return result;
 }
@@ -375,9 +403,9 @@ int Journal::sync()
     if (!ready_) return -EINVAL;
     if (failed_) return -EIO;
     if (start_) return -EBUSY;
-    int result = checkpoint_clear_pending_ ? store(mapping_[0], super_) : 0;
+    int result = checkpointed_updates_ ? store(mapping_[0], super_) : 0;
     if (!result) result = barrier();
-    if (!result) checkpoint_clear_pending_ = false;
+    if (!result) checkpointed_updates_ = 0;
     return result;
 }
 
@@ -388,6 +416,10 @@ int Journal::commit(const BlockUpdate *updates, unsigned count)
     if (start_) return -EBUSY;
     PerformanceScope measured(device_.performance, &Performance::commit);
     if (!updates || !count || count > device_.maximum_updates) return -EINVAL;
+    // scan() also needs a stop record after the descriptor, images and
+    // commit. Do not publish an unrecoverable full-ring transaction when a
+    // small journal has enough space for the records alone.
+    if (maximum_ - first_ < count + 3) return -E2BIG;
     for (unsigned index = 0; index < count; ++index)
     {
         if (!updates[index].bytes || !valid_target(updates[index].block) ||
@@ -413,18 +445,21 @@ int Journal::commit(const BlockUpdate *updates, unsigned count)
     start_ = first_;
     put32(super_ + 0x1c, start_);
     seal_super();
-    checkpoint_clear_pending_ = false;
+    const bool same_commit_slot = checkpointed_updates_ == count;
+    checkpointed_updates_ = 0;
     int result = store(mapping_[0], super_);
     if (!result) result = barrier();
-    // Invalidate the future commit slot before publishing a new descriptor.
-    // Otherwise a shorter transaction could mistake old data or an old commit
-    // for this transaction's completion after a crash.
-    if (!result)
+    // Equal-length consecutive transactions start at first_ and have one
+    // descriptor each. The previous durable commit is then exactly where
+    // scan() expects this commit, but carries sequence_ - 1 (also on wrap).
+    // It already terminates an incomplete tail. For any other slot, persist
+    // a zero block first since the old contents could be arbitrary data.
+    if (!result && !same_commit_slot)
     {
         zero(block, device_.block_size);
         result = store(mapping_[advance(first_, count + 1)], block);
+        if (!result) result = barrier();
     }
-    if (!result) result = barrier();
     zero(block, device_.block_size);
     header(block, kDescriptor, sequence_);
     uint32_t position = 12;
@@ -473,7 +508,6 @@ int Journal::commit(const BlockUpdate *updates, unsigned count)
         }
     }
     if (checksum_version_) seal_block(block, device_.block_size - 4);
-    if (!result) result = store(mapping_[first_], block);
     if (!result) result = write_updates(updates, count, true, block);
     if (!result) result = barrier();
     if (!result)
@@ -486,7 +520,7 @@ int Journal::commit(const BlockUpdate *updates, unsigned count)
     if (!result) result = barrier();
     if (!result) result = write_updates(updates, count, false, block);
     if (!result) result = barrier();
-    if (!result) result = clear(device_.defer_checkpoint_clear);
+    if (!result) result = clear(device_.defer_checkpoint_clear ? count : 0);
     if (!result && device_.performance)
     {
         auto &performance = *device_.performance;

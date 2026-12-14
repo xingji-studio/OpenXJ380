@@ -55,8 +55,12 @@ count and require an initialized scheduler queue. Preserve user GS state and
 the fixed entry ABI; the register stores CPU identity independently of the
 selected clock source. The contract follows the [Intel RDPID instruction reference](https://www.intel.com/content/dam/www/public/us/en/documents/manuals/64-ia-32-architectures-software-developer-vol-2b-manual.pdf).
 `tests/test_cpu_identity_aux.py` covers publication ordering, mixed feature
-support, readback failures, sparse APIC IDs and invalid-token fallback; the
+support, readback failures, sparse APIC IDs and invalid-token fallback. The
 legacy identity fixture continues to exercise the CPUID/LAPIC paths.
+`set_kernel_stack()` also uses the published single-CPU identity or a
+validated AUX token to select the BSP or AP TSS. Until publication, or on
+an invalid token, it reads the local APIC ID. A temporary CPU count of one
+during AP startup cannot establish that the caller is the BSP.
 
 Each AP must restore the BSP's MTRR/PAT snapshot and clear CR0.CD/NW before
 LAPIC calibration or runnable task publication. INIT leaves the AP's caches
@@ -103,7 +107,7 @@ and terminal publication at sleep, expiry and the final resume CAS.
 
 EEVDF runtime is measured from actual elapsed nanoseconds on each CPU, including
 voluntary blocking before the next hardware tick. A task publishes `WAIT` before
-entering the software timer interrupt, so status alone cannot decide whether its
+entering the software yield interrupt, so status alone cannot decide whether its
 last CPU burst needs accounting. The timer charges its pinned current task even
 after `WAIT`, `DEATH` or `OUT` publication. A private per-CPU anchor advances once
 per accounted interval; actual handoff charges residual scheduler work before
@@ -112,6 +116,13 @@ sleep. Same-task publication and stale clock samples must not reset or rewind
 the anchor. Read the clock before acquiring a scheduler queue lock; charge TCB
 vruntime under that lock to serialize remote wake placement. No TCB or
 `PROCESSOR_INFO` field or assembly offset is added for this accounting.
+
+Voluntary yields use a dedicated ring-zero interrupt gate (`0xe2`). Reserve
+this vector for software. The timer, yield and reschedule IPI (`0xe1`) share
+the register and FPU entry path. The scheduler records the interrupt source
+before it can replace the return frame. Hardware interrupts require one LAPIC
+EOI even on early returns. A software yield has no in-service LAPIC entry
+and must never acknowledge one.
 
 Wake placement caps old sleeper lag with `max(old_vruntime, queue_base - credit)`;
 it must never erase consumed CPU time. A remote wake uses the target queue's
@@ -724,6 +735,12 @@ An increment before registration returns EAGAIN; an increment after comparison
 finds the published waiter. EAGAIN and EWOULDBLOCK share a value, so check
 scheduling availability separately and never turn a raced EAGAIN into polling.
 Spurious wakes rescan against the original absolute deadline.
+
+An epoll watch pins the open file description. Under the FD registry lock,
+check the last successful binding bucket first and verify the live description
+before acquiring an operation. On a miss, scan the remaining buckets for a
+surviving alias and update the hint. A bucket number conveys no ownership of
+a handle, binding or descriptor number.
 
 Only proven notifying providers may use an indefinite readiness wait: Unix
 stream/seqpacket sockets, eventfd, inotify, pipes and recursively supported

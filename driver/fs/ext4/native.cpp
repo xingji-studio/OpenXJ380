@@ -231,11 +231,13 @@ int Volume::read_raw_inode(uint32_t number, uint8_t *raw, uint64_t *location) co
     uint64_t table_blocks = (uint64_t(inodes_per_group_) * inode_size_ + block_size_ - 1) / block_size_;
     if (!bitmap || bitmap >= blocks_ || !table || table >= blocks_ || table_blocks > blocks_ - table)
         return -EUCLEAN;
-    result = fetch(bitmap * block_size_, scratch, block_size_);
+    // Only the initialized inode bits participate in lookup and checksum.
+    const uint32_t bitmap_bytes = inodes_per_group_ / 8;
+    result = fetch(bitmap * block_size_, scratch, bitmap_bytes);
     if (result) return result;
     if (readonly_ & kMetadataChecksum)
     {
-        uint32_t calculated = crc32c(checksum_seed_, scratch, inodes_per_group_ / 8);
+        uint32_t calculated = crc32c(checksum_seed_, scratch, bitmap_bytes);
         if (descriptor_size_ == 32) calculated &= 0xffffU;
         if (!bootstrap_ && calculated != bitmap_checksum) return -EUCLEAN;
     }

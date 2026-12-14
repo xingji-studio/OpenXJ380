@@ -41,6 +41,7 @@ struct ReadCache
 
     void touch(unsigned slot)
     {
+        if (rank[slot] == 1) return;
         unsigned old = rank[slot] ? rank[slot] : kEntries + 1;
         for (unsigned i = 0; i < kEntries; ++i)
             if (rank[i] && rank[i] < old) ++rank[i];
@@ -128,6 +129,57 @@ struct ReadCache
         auto *destination = static_cast<uint8_t *>(output);
         for (Size i = 0; i < length; ++i) destination[i] = data[slot][offset % size + i];
         return true;
+    }
+};
+
+// Streaming file copies and journal writes evict frequently read directories
+// and inode blocks from the transaction cache. Keep a separate copy of exact
+// page reads on the system volume. The mount guard serializes use and the
+// mount lease excludes overlapping mounts. As with the transaction cache,
+// raw writes outside this filesystem must not target the mounted volume.
+struct MountReadCache
+{
+    static constexpr unsigned kBytes = 4096;
+    static constexpr unsigned kSlots = 1024;
+    uint64_t tags[kSlots];
+    uint8_t data[kSlots][kBytes];
+
+    void reset()
+    {
+        for (uint64_t &tag : tags) tag = 0;
+    }
+
+    static unsigned slot(uint64_t block)
+    {
+        return unsigned((block ^ (block / kSlots)) % kSlots);
+    }
+
+    bool read(Reader backend, void *context, uint64_t offset, void *output, Size length)
+    {
+        if (length != kBytes || offset % kBytes) return backend(context, offset, output, length);
+        uint64_t block = offset / kBytes;
+        unsigned index = slot(block);
+        if (tags[index] == block + 1)
+        {
+            __builtin_memcpy(output, data[index], kBytes);
+            return true;
+        }
+        if (!backend(context, offset, output, length)) return false;
+        __builtin_memcpy(data[index], output, kBytes);
+        tags[index] = block + 1;
+        return true;
+    }
+
+    void invalidate(uint64_t offset, Size length)
+    {
+        if (!length) return;
+        if (length >= sizeof(data) || length - 1 > ~uint64_t(0) - offset) { reset(); return; }
+        uint64_t last = (offset + length - 1) / kBytes;
+        for (uint64_t block = offset / kBytes; block <= last; ++block)
+        {
+            unsigned index = slot(block);
+            if (tags[index] == block + 1) tags[index] = 0;
+        }
     }
 };
 
