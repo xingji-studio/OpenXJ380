@@ -583,15 +583,21 @@ static int resolve_user_path_at(int dirfd, char *pathname, char **resolved)
     return 0;
 }
 
-static uint8_t *allocate_user_io_bounce(fd_file_handle *handle, size_t size, bool socket_mode, size_t &bounce_bytes)
+static uint8_t *allocate_user_io_bounce(fd_file_handle *handle, size_t size, bool socket_mode, size_t &bounce_bytes,
+                                        bool writing = false)
 {
     bounce_bytes = MIN(size, USER_IO_BOUNCE_BYTES);
-    // ext4 can batch contiguous reads and commit 32 new 4 KiB blocks per
-    // write. Keep packet, pipe and device request sizes unchanged.
+    // A 384 KiB write holds two 192 KiB ext4 transactions and three
+    // 128 KiB user copies. Keep packet, pipe and device sizes unchanged.
     if (!socket_mode && size > USER_IO_BOUNCE_BYTES && (handle->node->type & file_none) &&
         ext4fs_owns_node(handle->node))
-        bounce_bytes = MIN(size, 2 * USER_IO_BOUNCE_BYTES);
+        bounce_bytes = MIN(size, (writing ? 6 : 2) * USER_IO_BOUNCE_BYTES);
     uint8_t *bounce = (uint8_t *)malloc(bounce_bytes);
+    if (!bounce && bounce_bytes > 2 * USER_IO_BOUNCE_BYTES)
+    {
+        bounce_bytes = 2 * USER_IO_BOUNCE_BYTES;
+        bounce = (uint8_t *)malloc(bounce_bytes);
+    }
     if (!bounce && bounce_bytes > USER_IO_BOUNCE_BYTES)
     {
         bounce_bytes = USER_IO_BOUNCE_BYTES;
@@ -612,14 +618,22 @@ static int64_t write_from_user_buffer(fd_file_handle *handle, const uint8_t *buf
 
     pcb_t process = get_current_task()->parent_group;
     size_t bounce_bytes;
-    uint8_t *bounce = allocate_user_io_bounce(handle, size, socket_mode, bounce_bytes);
+    uint8_t *bounce = allocate_user_io_bounce(handle, size, socket_mode, bounce_bytes, true);
     if (bounce == NULL) return -ENOMEM;
 
     size_t total = 0;
     while (total < size)
     {
-        size_t chunk = MIN(size - total, bounce_bytes);
-        if (!copy_from_user_pagedir(process->pagedir, bounce, buffer + total, chunk))
+        size_t requested = MIN(size - total, bounce_bytes);
+        size_t chunk = 0;
+        // Preserve the completed prefix at the old user-copy fault boundary.
+        while (chunk < requested)
+        {
+            size_t part = MIN(requested - chunk, 2 * USER_IO_BOUNCE_BYTES);
+            if (!copy_from_user_pagedir(process->pagedir, bounce + chunk, buffer + total + chunk, part)) break;
+            chunk += part;
+        }
+        if (!chunk)
         {
             free(bounce);
             return total > 0 ? (int64_t)total : -EFAULT;
@@ -656,7 +670,7 @@ static int64_t write_from_user_buffer(fd_file_handle *handle, const uint8_t *buf
         if (!positioned && !(handle->node->type & file_pipe) && handle->node->size != (uint64_t)-1)
             handle->offset = write_offset + wrote;
         total += wrote;
-        if (wrote < chunk) break;
+        if (wrote < requested) break;
     }
 
     free(bounce);

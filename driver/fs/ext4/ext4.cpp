@@ -2120,8 +2120,9 @@ int ext4fs_stat(vfs_node_t node, struct stat *result)
 {
     if (!ext4fs_owns_node(node) || !node->handle || !result) return -EINVAL;
     Guard guard;
-    if (operation_has_failed() || ((Node *)node->handle)->mount->io_failed) return failure(-EIO);
-    const xjext4::Inode &inode = ((Node *)node->handle)->inode;
+    const Node *handle = (Node *)node->handle;
+    if (operation_has_failed() || handle->mount->io_failed) return failure(-EIO);
+    const xjext4::Inode &inode = handle->inode;
     memset(result, 0, sizeof(*result));
     result->st_dev = node->dev;
     result->st_ino = inode.number;
@@ -2131,7 +2132,10 @@ int ext4fs_stat(vfs_node_t node, struct stat *result)
     result->st_gid = inode.gid;
     result->st_size = inode.size;
     result->st_blocks = inode.blocks_512;
-    result->st_blksize = node->blksz;
+    // st_blksize is a buffered I/O hint. Two 4 KiB blocks fit in one
+    // journal transaction even on mounts with the ordinary write limit.
+    bool buffered = handle->mount->writable && (inode.mode & 0170000) == 0100000 && node->blksz == 4096;
+    result->st_blksize = buffered ? 8192 : node->blksz;
     result->st_atim.tv_sec = inode.atime;
     result->st_atim.tv_nsec = inode.atime_nsec;
     result->st_mtim.tv_sec = inode.mtime;

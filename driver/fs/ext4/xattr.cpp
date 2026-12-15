@@ -861,7 +861,10 @@ int WriteSession::validate_xattrs_afterstate(const Volume &after)
                 uint64_t pointer = xattr_pointer(raw);
                 error = mark_reference(pointer, 1);
                 if (error) return error;
-                Attributes attributes = {};
+                // parse_region fills each entry before advancing count. Do
+                // not clear all 512 slots for every inode in a table block.
+                Attributes attributes;
+                attributes.count = 0;
                 error = parse_body(raw, volume_.inode_size_, attributes);
                 if (!error && pointer)
                 {

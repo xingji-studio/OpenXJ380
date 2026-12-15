@@ -1687,9 +1687,13 @@ int WriteSession::pwrite(uint32_t number, uint64_t offset, const void *data, Siz
         Size amount = length - completed;
         uint64_t count = (position % size + amount - 1) / size + 1;
         bool old_overwrite = position <= inode.size && amount <= inode.size - position;
+        const bool extended = write_capacity_ > tx_capacity_;
+        const Size half = Size(write_capacity_ / 2) * size - position % size;
         if (!old_overwrite || count >= write_capacity_)
         {
-            Size maximum = Size(write_capacity_ / 2) * size - position % size;
+            // On an opted-in VFS mount reserve a full ordinary transaction
+            // for metadata. Keep the installer's independent bounds intact.
+            Size maximum = extended ? Size(write_capacity_ - tx_capacity_) * size - position % size : half;
             if (amount > maximum) amount = maximum;
         }
         for (;;)
@@ -1714,10 +1718,15 @@ int WriteSession::pwrite(uint32_t number, uint64_t offset, const void *data, Siz
             if (!error) error = tx_finish_inode(number, raw, seconds);
             if (!error) error = tx_commit();
             else tx_cancel();
-            // A larger append may exceed the remaining free space. Retry
-            // with the ordinary bound before reporting a short write.
+            // ENOSPC and E2BIG precede device writes (including the journal
+            // ring capacity check). Retry the former 32-block bound first.
+            if (extended && (error == -E2BIG || error == -ENOSPC) && amount > half)
+            {
+                amount = half;
+                continue;
+            }
             Size ordinary = Size(tx_capacity_ / 2) * size - position % size;
-            if (error == -ENOSPC && write_capacity_ > tx_capacity_ && amount > ordinary)
+            if (error == -ENOSPC && extended && amount > ordinary)
             {
                 amount = ordinary;
                 continue;

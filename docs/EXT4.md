@@ -145,9 +145,19 @@ See [the package contract](INSTALLER_PACKAGES.md).
   including data, inode tables, bitmaps, group descriptors and the superblock.
   On writable VFS mounts, regular file writes can use up to 64 after-images
   when 4 KiB blocks and at least 67 usable journal slots are available. A
-  growing file can then commit up to 128 KiB of aligned data at once. If space runs
-  low, growth retries with the default bound. Large writes may return a
-  committed prefix.
+  growing file can then commit up to 192 KiB of aligned data at once, leaving
+  16 slots for metadata. If the request exceeds the available space or the
+  metadata budget, the writer first retries with at most 32 data blocks.
+  It retains the ordinary eight-block limit for low-space retries and the
+  single-block fallback for oversized transactions. Large writes may return
+  a committed prefix. The syscall buffer holds up to two such transactions
+  and falls back to 128 or 64 KiB under memory pressure. User copies retain
+  their 128 KiB fault boundaries when the larger buffer is available.
+  For regular files on writable 4 KiB volumes, `stat` and `statx` recommend
+  8 KiB buffered I/O so that stdio can write two blocks in a single transaction.
+  This leaves `statfs` geometry, the VFS block size and 512-byte `st_blocks`
+  accounting unchanged. Other file types, read-only mounts and smaller
+  filesystem blocks retain their original preferred I/O size.
   Namespace operations commit once or fail before device writes when metadata
   exceeds the 16-image budget. Truncate first tries one transaction, then uses a durable
   final-size intent and traditional orphan chain for bounded tail reclamation.
@@ -611,6 +621,7 @@ python3 -m unittest discover -s tests -p test_native_ext4_orphan_delete.py -v
 python3 -m unittest discover -s tests -p test_ext4_directory_hash.py -v
 python3 -m unittest discover -s tests -p test_native_ext4_directory_index.py -v
 python3 -m unittest discover -s tests -p test_ext4_cache_refresh.py -v
+python3 -m unittest discover -s tests -p test_ext4_stat.py -v
 python3 -m unittest discover -s tests -p test_fd_lifetime.py -v
 python3 -m unittest discover -s tests -p test_procfs_lifetime.py -v
 python3 -m unittest discover -s tests -p test_process_exit_lifetime.py -v
