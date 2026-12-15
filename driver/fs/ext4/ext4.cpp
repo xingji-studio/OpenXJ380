@@ -175,6 +175,28 @@ static void poison_operations()
     }
 }
 
+static int lock_operation(bool *recovered)
+{
+    // Yield once for a short handoff. A journal commit can span several disk
+    // completions. Repeated yields then rescan the run queue on every waiting
+    // CPU. Sleep only outside the mutex metadata lock, and retry the full
+    // owner/recovery check even after a timed wake.
+    bool yielded = false;
+    for (;;)
+    {
+        int status = mutex_trylock_recoverable(&operation_lock, recovered);
+        if (status != -EBUSY) return status;
+        if (yielded && scheduler_is_enabled() && (get_rflags() & (1ULL << 9)))
+            scheduler_sleep_ns(100000ULL);
+        else
+        {
+            scheduler_yield();
+            cpu_relax();
+            yielded = true;
+        }
+    }
+}
+
 // The scoped storage privilege permits backend block I/O without granting
 // applications raw device access. Check a caller's file permission before entry.
 class Guard
@@ -186,7 +208,7 @@ public:
     Guard()
     {
         bool recovered = false;
-        if (mutex_lock_recoverable(&operation_lock, &recovered))
+        if (lock_operation(&recovered))
         {
             // No protected mount traversal without ownership. Backend and
             // cleanup gates honor this latch immediately; the next successful

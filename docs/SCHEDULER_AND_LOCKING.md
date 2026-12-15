@@ -405,6 +405,14 @@ writer/device buffers. It never clean-closes or checkpoints that session.
 `ext4fs_quiescent_exit()` must run before descriptor cleanup and before a
 terminal owner's TCB is freed, so no mutex retains a dangling owner pointer.
 
+The ext4 operation guard uses `mutex_trylock_recoverable()` to retry the
+same atomic handoff after each wait. The first busy attempt yields. Further
+busy attempts request a 100 microsecond sleep only when scheduling and
+interrupts are enabled. The actual delay depends on timer resolution and
+run queue load. The wait runs outside the mutex spin lock and before the
+storage privilege is entered. Never retain an owner pointer across this
+wait. Other callers of `mutex_lock_recoverable()` keep the yield loop.
+
 Ordinary file syscalls hold kernel-private heap operation tickets while using
 an FD. Close removes the descriptor immediately; its handle and VFS reference
 survive until the final ticket is released. Ticket owners are reclaimed only
@@ -832,6 +840,14 @@ updates its backing buffer and geometry in a manager-locked transaction.
 Unpublished construction is the exception. If a snapshot changes during
 capture, reject it and retry; do not dereference sheet/buffer pointers after
 unlock unless they are copied or otherwise pinned.
+
+For a retained GPU scene, a dirty rectangle fully covered by one opaque,
+nonrecoverable native image can be captured in one sheet-manager critical
+section. Check for an active window transaction under that lock and only
+carry copied geometry and a retained image reference out. The window flag
+alone grants no lifetime pin. Any overlapping content above the image,
+any need for CPU pixels, or an active transaction uses the gated snapshot.
+Do not release image references or wait for the GPU under the spin lock.
 
 The task-dock spin lock protects metadata only. Rendering icons or refreshing
 the compositor while holding it can recursively allocate and acquire unrelated
