@@ -15,6 +15,7 @@
 #include <wsod_storage.h>
 #include <krlibc.h>
 #include <mutex.h>
+#include <mm/buddy.h>
 #include <mm/page.h>
 #include <mm/shared_frame.h>
 #include <rtc.h>
@@ -25,6 +26,100 @@
 #include <user/permissions.h>
 
 namespace {
+
+// Full-size extent reads recur when separate processes map the same files.
+// The mount guard serializes this clean cache, including eviction and writes.
+// Keep addresses in device bytes: a file need not start on a 1 MiB boundary.
+struct LargeReadCache
+{
+    static constexpr xjext4::Size kBytes = xjext4::kMaximumReadBlocks * 4096;
+    static constexpr unsigned kPages = kBytes / PAGE_SIZE;
+    static constexpr unsigned kSlots = 64;
+    static constexpr unsigned kHistory = 128;
+    static constexpr uint64_t kIdleNs = 30ULL * 1000000000;
+    static constexpr uint64_t kReservePages = (512ULL << 20) / PAGE_SIZE;
+    static_assert(kBytes == 1024 * 1024 && kBytes % PAGE_SIZE == 0);
+
+    struct Slot
+    {
+        uint64_t frame, offset, use;
+    };
+    Slot slots[kSlots];
+    uint64_t recent[kHistory]; // Offset + 1, never file data or user addresses.
+    unsigned next, checks;
+    uint64_t serial, last_use;
+
+    void release()
+    {
+        for (Slot &slot : slots)
+            if (slot.frame) free_frames(slot.frame, kPages);
+        *this = {};
+    }
+
+    // Sample memory pressure during ordinary root I/O too. Idle extents do
+    // not need a timer callback or allocator work in interrupt context.
+    void trim()
+    {
+        if (serial && !(++checks % 128) &&
+            (nanoTime() - last_use >= kIdleNs || buddy_free_page_count() < kReservePages))
+            release();
+    }
+
+    void invalidate(uint64_t offset, xjext4::Size length)
+    {
+        if (!serial || !length) return;
+        for (Slot &slot : slots)
+        {
+            if (slot.use && (offset <= slot.offset ? slot.offset - offset < length : offset - slot.offset < kBytes))
+                slot.use = 0;
+        }
+    }
+
+    // Called only for a complete, bounds-checked run on the writable root.
+    bool read(xjext4::Reader backend, void *context, uint64_t offset, void *output)
+    {
+        uint64_t now = nanoTime();
+        uint64_t available = buddy_free_page_count();
+        if (serial && (now - last_use >= kIdleNs || available < kReservePages)) release();
+        if (available < kReservePages) return backend(context, offset, output, kBytes);
+
+        Slot *victim = slots;
+        for (Slot &slot : slots)
+        {
+            if (slot.use && slot.offset == offset)
+            {
+                slot.use = ++serial;
+                last_use = now;
+                memcpy(output, phys_to_virt(slot.frame), kBytes);
+                return true;
+            }
+            if (slot.use < victim->use) victim = &slot;
+        }
+
+        // Bypass one-pass streams. A stale history entry can only admit a
+        // fresh backend read; no bytes are served from the history itself.
+        bool repeated = false;
+        for (uint64_t tag : recent)
+            if (tag == offset + 1) { repeated = true; break; }
+        recent[next++ % kHistory] = offset + 1;
+        if (!repeated) return backend(context, offset, output, kBytes);
+        if (!victim->frame)
+        {
+            if (available >= kReservePages + kPages) victim->frame = alloc_frames(kPages);
+            if (!victim->frame) return backend(context, offset, output, kBytes);
+        }
+        // A user mapping can be writable during the read. Fill a private
+        // frame range and publish it only after all sectors have arrived.
+        victim->use = 0;
+        void *buffer = phys_to_virt(victim->frame);
+        if (!backend(context, offset, buffer, kBytes)) return false;
+        victim->offset = offset;
+        victim->use = ++serial;
+        last_use = now;
+        memcpy(output, buffer, kBytes);
+        return true;
+    }
+};
 
 struct Mount;
 struct Node
@@ -73,6 +168,7 @@ struct Mount
     xjext4::WriteSession *writer;
     xjext4::WriteWorkspace *workspace;
     xjext4::MountReadCache *read_cache;
+    LargeReadCache large_reads;
     xjext4::WriteStorage storage;
     CompatibilityWriter *compatibility;
     BlockExtent extent;
@@ -392,8 +488,20 @@ static bool read_device(void *context, uint64_t offset, void *buffer, xjext4::Si
     if (operation_has_failed()) { mark_io_failed(mount); return false; }
     if (offset > mount->device->size || size > mount->device->size - offset) return false;
     if (mount->io_failed) return false;
-    if (mount->read_cache ? mount->read_cache->read(read_uncached, mount, offset, buffer, size) :
-                            read_uncached(mount, offset, buffer, size)) return true;
+    if (!mount->read_cache)
+    {
+        if (read_uncached(mount, offset, buffer, size)) return true;
+    }
+    else if (size == LargeReadCache::kBytes)
+    {
+        if (mount->large_reads.read(read_uncached, mount, offset, buffer)) return true;
+    }
+    else
+    {
+        mount->large_reads.trim();
+        if (mount->read_cache->read(read_uncached, mount, offset, buffer, size,
+                                    mount->device->size, mount->device->realsize)) return true;
+    }
     mark_io_failed(mount);
     return false;
 }
@@ -404,7 +512,12 @@ static bool write_device(void *context, uint64_t offset, const void *buffer, xje
     if (operation_has_failed()) { mark_io_failed(mount); return false; }
     if (mount->io_failed || offset > mount->device->size || size > mount->device->size - offset) return false;
     // A failed command may have changed a prefix of the target range.
-    if (mount->read_cache) mount->read_cache->invalidate(offset, size);
+    if (mount->read_cache)
+    {
+        mount->large_reads.trim();
+        mount->large_reads.invalidate(offset, size);
+        mount->read_cache->invalidate(offset, size);
+    }
     if (vfs_write(mount->device, (void *)buffer, offset, size) == size) return true;
     mark_io_failed(mount);
     return false;
@@ -471,6 +584,7 @@ static void destroy(Mount *mount)
     free(mount->storage.data);
     free(mount->writer);
     free(mount->workspace);
+    mount->large_reads.release();
     free(mount->read_cache);
     free(mount);
 }

@@ -2206,9 +2206,22 @@ fd_file_handle *fd_dup(fd_file_handle *src) {
     nw->flags      = __atomic_load_n(&src->flags, __ATOMIC_ACQUIRE);
     nw->fd         = src->fd;
     vfs_node_t node = nw->node;
-    if ((node->type & (file_ptmx | file_pts)) && fs_callbacks[node->fsid]->dup != (void *)empty_func) {
+    // The source FD stays pinned until duplication completes. Reserve the
+    // vnode reference before changing either endpoint's private counters.
+    vfs_child_lock();
+    if (node->refcount == uint32_t(-1))
+    {
+        vfs_child_unlock();
+        free(nw);
+        permissions_set_file_error(EOVERFLOW);
+        return NULL;
+    }
+    ++node->refcount;
+    vfs_child_unlock();
+
+    if ((node->type & (file_ptmx | file_pts)) && fs_callbacks[node->fsid]->dup != (void *)empty_func)
+    {
         fs_callbacks[node->fsid]->dup(node);
-        node->refcount++;
         return fd_link_duplicate(src, nw);
     }
     if ((node->type & file_pipe) && node->handle != NULL) {
@@ -2224,22 +2237,6 @@ fd_file_handle *fd_dup(fd_file_handle *src) {
             spin_unlock(&pipe->lock);
         }
     }
-    if (!(node->type & file_pipe))
-    {
-        // Match managed lookups, close, and the busy-unmount snapshot. Mixing
-        // an unlocked increment with locked decrements can lose a live FD ref.
-        vfs_child_lock();
-        if (node->refcount == uint32_t(-1))
-        {
-            vfs_child_unlock();
-            free(nw);
-            permissions_set_file_error(EOVERFLOW);
-            return NULL;
-        }
-        ++node->refcount;
-        vfs_child_unlock();
-    }
-    else node->refcount++;
     return fd_link_duplicate(src, nw);
 }
 
@@ -2313,46 +2310,54 @@ vfs_node_t vfs_node_alloc(vfs_node_t parent, const char *name) {
     return node;
 }
 
-errno_t vfs_close(vfs_node_t node) {
+// The caller owns the child lock and frees the detached entry after unlocking.
+static list_t detach_child_entry_locked(vfs_node_t node)
+{
+    list_t retired = node->parent->child;
+    while (retired && retired->data != node) retired = retired->next;
+    if (retired)
+    {
+        if (retired->prev) retired->prev->next = retired->next;
+        else node->parent->child = retired->next;
+        if (retired->next) retired->next->prev = retired->prev;
+    }
+    node->parent = NULL;
+    return retired;
+}
+
+errno_t vfs_close(vfs_node_t node)
+{
     if (unlikely(node == NULL)) return VFS_STATUS_FAILED;
     if (node == rootdir) return VFS_STATUS_SUCCESS;
 
-    // Match lookup publication and the read-only busy scan's reference lock.
     vfs_child_lock();
-    if (node->refcount > 0) node->refcount--;
-    uint32_t remaining = node->refcount;
-    uint16_t type = node->type;
-    bool endpoint = (type & (file_pipe | file_ptmx | file_pts)) != 0;
+    const bool endpoint = is_descriptor_endpoint(node);
+    if (endpoint && node->handle)
+    {
+        // Endpoints close once per descriptor. Keep this vnode reference until
+        // the callback returns, even if another CPU closes the last sibling.
+        auto close_endpoint = callbackof(node, close);
+        void *handle = node->handle;
+        vfs_child_unlock();
+        close_endpoint(handle);
+        vfs_child_lock();
+    }
+    if (node->refcount > 0) --node->refcount;
+    const uint32_t remaining = node->refcount;
+    const uint16_t type = node->type;
+    list_t retired = NULL;
+    if (!remaining && (type & file_pipe) && node->parent) retired = detach_child_entry_locked(node);
     vfs_child_unlock();
 
-    // Capture the result while owning the reference lock. Another closer may
-    // release the last detached reference as soon as we unlock, so a non-final
-    // ordinary close must not inspect this vnode again.
-    if (!endpoint && remaining > 0) return VFS_STATUS_SUCCESS;
+    // A concurrent final close may free the vnode as soon as we unlock.
+    if (remaining) return VFS_STATUS_SUCCESS;
 
-    if (node->type & (file_ptmx | file_pts)) {
-        if (node->handle != NULL) callbackof(node, close)(node->handle);
-        if (node->refcount > 0) return VFS_STATUS_SUCCESS;
+    if (endpoint)
+    {
+        if (retired) free(retired);
         node->handle = NULL;
-        if (node->parent == NULL) {
-            free(node->name);
-            free(node);
-        }
-        return VFS_STATUS_SUCCESS;
-    }
-
-    if (node->type & file_pipe) {
-        if (node->handle != NULL) {
-            callbackof(node, close)(node->handle);
-        }
-
-        if (node->refcount <= 0) {
-            if (node->parent != NULL) {
-                vfs_child_lock();
-                node->parent->child = list_delete(node->parent->child, node);
-                vfs_child_unlock();
-            }
-            node->handle = NULL;
+        if (!node->parent)
+        {
             free(node->name);
             free(node);
         }
@@ -2428,15 +2433,7 @@ errno_t vfs_close(vfs_node_t node) {
         if (!(node->type & file_unlinked) && node->parent != NULL)
         {
             vfs_child_lock();
-            list_t retired = node->parent->child;
-            while (retired && retired->data != node) retired = retired->next;
-            if (retired)
-            {
-                if (retired->prev) retired->prev->next = retired->next;
-                else node->parent->child = retired->next;
-                if (retired->next) retired->next->prev = retired->prev;
-            }
-            node->parent = NULL;
+            list_t retired = detach_child_entry_locked(node);
             vfs_child_unlock();
             free(retired);
         }

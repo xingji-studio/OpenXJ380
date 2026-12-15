@@ -56,6 +56,7 @@ public:
     }
     ~NVMEOperation() { if (locked) mutex_unlock(&nvme_operate_lock); }
     bool acquired() const { return valid; }
+    bool serialized() const { return locked; }
 };
 
 void NVMEConfigureQ(NVME_CONTROLLER *ctrl, NVME_QUEUE_COMMON *q, uint32_t idx, uint32_t len)
@@ -207,11 +208,16 @@ static inline void free_frames_bytes(void *ptr, uint64_t bytes) {
                 (bytes + PAGE_SIZE - 1) / PAGE_SIZE);
 }
 
+static constexpr uint32_t kReadTransferBytes = 512 * 1024;
+static constexpr uint32_t kWriteTransferBytes = 128 * 1024;
+static_assert((kReadTransferBytes / PAGE_SIZE - 1) * sizeof(uint64_t) <= PAGE_SIZE,
+              "A transfer must fit in one PRP list page");
+
 // Only for the page-aligned, physically contiguous alloc_frames_bytes()
 // bounce buffer. Caller buffers may be unaligned or span unrelated frames.
 static bool build_owned_prp_list(void *bounce, uint64_t size, NVME_PRP_LIST *prpList)
 {
-    if (!bounce || !prpList || !size || size > 128 * 1024) return false;
+    if (!bounce || !prpList || !size || size > kReadTransferBytes) return false;
     const uint64_t physical = (uint64_t)virt_to_phys((uint64_t)bounce);
     if (!physical || (physical & (PAGE_SIZE - 1)) || size > ~(uint64_t)0 - physical) return false;
     memset(prpList, 0, sizeof(*prpList));
@@ -226,6 +232,7 @@ static bool build_owned_prp_list(void *bounce, uint64_t size, NVME_PRP_LIST *prp
     const uint32_t prpEntries = pageCount - 1;
     uint64_t *prpArray = (uint64_t *)alloc_frames_bytes(prpEntries * sizeof(uint64_t));
     if (!prpArray) return false;
+    memset(prpArray, 0, PAGE_SIZE);
     for (uint32_t i = 0; i < prpEntries; i++)
         prpArray[i] = physical + uint64_t(i + 1) * PAGE_SIZE;
 
@@ -245,6 +252,39 @@ void FreePRPList(NVME_PRP_LIST *prpList)
     }
 }
 
+struct NVMETransferBuffer
+{
+    void *data;
+    uint64_t capacity;
+    NVME_PRP_LIST prp;
+};
+
+// One idle buffer for the synchronous path serialized by nvme_operate_lock.
+// Never publish an in-flight buffer here. Boot probes without a current task
+// use private temporary storage, and fatal polling has its own reserved page.
+static NVMETransferBuffer nvme_idle_dma;
+
+static void release_transfer_buffer(NVMETransferBuffer &buffer)
+{
+    FreePRPList(&buffer.prp);
+    if (buffer.data) free_frames_bytes(buffer.data, buffer.capacity);
+    buffer = {};
+}
+
+static bool prepare_transfer_buffer(NVMETransferBuffer &buffer, uint64_t bytes)
+{
+    if (buffer.capacity >= bytes) return true;
+    // Release the idle allocation before growing. Request only the pages the
+    // original one-shot command needs, including on memory-constrained boots.
+    release_transfer_buffer(buffer);
+    buffer.data = alloc_frames_bytes(bytes);
+    if (!buffer.data) return false;
+    buffer.capacity = (bytes + PAGE_SIZE - 1) & ~(uint64_t(PAGE_SIZE) - 1);
+    if (build_owned_prp_list(buffer.data, buffer.capacity, &buffer.prp)) return true;
+    release_transfer_buffer(buffer);
+    return false;
+}
+
 uint32_t NVMETransfer(NVME_NAMESPACE *ns, void *buf, uint64_t lba, uint32_t count, uint32_t write)
 {
     NVMEOperation operation;
@@ -253,27 +293,35 @@ uint32_t NVMETransfer(NVME_NAMESPACE *ns, void *buf, uint64_t lba, uint32_t coun
         (write && ns->CTRL->WRITE_FAILED) || !ns->BSZ ||
         lba > ns->NLBA || count > ns->NLBA - lba) return 0;
 
+    uint32_t limit = (write ? kWriteTransferBytes : kReadTransferBytes) / ns->BSZ;
+    if (limit > ns->MXRS) limit = ns->MXRS;
+    if (!limit) return 0;
     uint32_t transferred = 0;
     while (count)
     {
-        // The existing PRP-list builder supports one list page. A small,
-        // page-aligned owned buffer also prevents late DMA into caller memory
-        // if a controller cannot be stopped after a command timeout.
-        uint32_t chunk = 128 * 1024 / ns->BSZ;
-        if (!chunk) return transferred;
-        if (chunk > count) chunk = count;
-        if (ns->MXRS != (uint32_t)-1 && chunk > ns->MXRS) chunk = ns->MXRS;
-        if (!chunk) return transferred;
+        uint32_t chunk = count < limit ? count : limit;
         uint64_t size = uint64_t(chunk) * ns->BSZ;
-        void *bounce = alloc_frames_bytes(size);
-        if (!bounce) return transferred;
-        if (write) memcpy(bounce, (uint8_t *)buf + uint64_t(transferred) * ns->BSZ, size);
-        NVME_PRP_LIST prp = {};
-        if (!build_owned_prp_list(bounce, size, &prp))
+        NVMETransferBuffer buffer = {};
+        if (operation.serialized())
         {
-            free_frames_bytes(bounce, size);
-            return transferred;
+            buffer = nvme_idle_dma;
+            nvme_idle_dma = {};
         }
+        // A larger read is optional. If either allocation fails, use the
+        // previous transfer size or smaller for the rest of this request.
+        // Only allocation is retried, never a command submitted for DMA.
+        const bool wide_read = size > kWriteTransferBytes;
+        while (!prepare_transfer_buffer(buffer, size))
+        {
+            if (!wide_read || size <= PAGE_SIZE) return transferred;
+            limit = size > kWriteTransferBytes ? kWriteTransferBytes / ns->BSZ : chunk / 2;
+            if (!limit) return transferred;
+            chunk = limit;
+            size = uint64_t(chunk) * ns->BSZ;
+        }
+        auto *caller = (uint8_t *)buf + uint64_t(transferred) * ns->BSZ;
+        if (write) memcpy(buffer.data, caller, size);
+        else memset(buffer.data, 0, size);
         NVME_SUBMISSION_QUEUE_ENTRY command = {};
         command.CDW0 = write ? NVME_SQE_OPC_IO_WRITE : NVME_SQE_OPC_IO_READ;
         command.NSID = ns->NSID;
@@ -282,19 +330,18 @@ uint32_t NVMETransfer(NVME_NAMESPACE *ns, void *buf, uint64_t lba, uint32_t coun
         // NLB is zero-based. Bit 31 would request Limited Retry, not FUA;
         // write durability is requested with the explicit Flush command below.
         command.CDWC = chunk - 1;
-        command.DATA[0] = prp.prp1;
-        command.DATA[1] = prp.prp2;
+        command.DATA[0] = buffer.prp.prp1;
+        // A shorter command can reuse a prefix of the immutable list, but
+        // one/two-page commands require the short forms of PRP2.
+        if (size > 2 * PAGE_SIZE) command.DATA[1] = buffer.prp.prp2;
+        else if (size > PAGE_SIZE) command.DATA[1] = buffer.prp.prp1 + PAGE_SIZE;
         NVME_COMPLETION_QUEUE_ENTRY completed = NVMEWaitingCMD(&ns->CTRL->ISQ, &command);
         bool success = nvme_status_success(completed.STS);
-        if (success && !write)
-            memcpy((uint8_t *)buf + uint64_t(transferred) * ns->BSZ, bounce, size);
-        // A completion ends DMA for this command. On transport failure only
-        // RDY=0 proves that it is safe to release controller-owned memory.
-        if (!ns->CTRL->FAILED || ns->CTRL->DMA_STOPPED)
-        {
-            FreePRPList(&prp);
-            free_frames_bytes(bounce, size);
-        }
+        if (success && !write) memcpy(caller, buffer.data, size);
+        if (success && operation.serialized()) nvme_idle_dma = buffer;
+        // Failed commands never return storage to the idle slot. Without a
+        // verified completion or RDY=0, both DMA allocations remain pinned.
+        else if (!ns->CTRL->FAILED || ns->CTRL->DMA_STOPPED) release_transfer_buffer(buffer);
         if (!success)
         {
             if (write) ns->CTRL->WRITE_FAILED = true;
@@ -629,7 +676,7 @@ NVME_CONTROLLER *nvme_driver_init(uint64_t bar0, uint64_t bar_size)
         return NULL;
     }
 
-    ns->MXRS = 128 * 1024 / ns->BSZ;
+    ns->MXRS = kReadTransferBytes / ns->BSZ;
     if (mdts && mdts < 16)
     {
         uint64_t limit = ((1ULL << mdts) * PAGE_SIZE) / ns->BSZ;

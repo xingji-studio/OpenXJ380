@@ -36,6 +36,10 @@ See [the package contract](INSTALLER_PACKAGES.md).
 
 - Writable sessions share a 128-entry clean read cache for home blocks and
   journal images in caller-owned workspace storage (512 KiB data maximum).
+  A 256-entry hint table speeds repeated lookups. Every hint must match both
+  a live slot and its full block number. Misses search the same 128 slots.
+  An inverse rank table updates only the part of the LRU order affected by
+  each access. The two tables and counters add 392 bytes per x86-64 workspace.
   Overlay after-images take priority; every attempted write invalidates its
   affected cache blocks first. Successful home writes refill the cache.
   Streaming log writes skip refill when the verified unique journal mapping
@@ -46,12 +50,37 @@ See [the package contract](INSTALLER_PACKAGES.md).
   explicit read-only mounts retain their existing uncached parser behavior.
 - After recovery and boot binding validation the writable system root may also
   allocate 1,024 direct-mapped slots for aligned 4 KiB reads (4 MiB plus 8 KiB
-  of tags). This keeps frequently read metadata across large streaming writes.
+  of tags). A separate 4 KiB scratch page receives misses. A short read
+  leaves a colliding slot intact, and no cache fill copies from a potentially
+  writable user mapping. This keeps frequently read metadata across large
+  streaming writes.
+  The same allocation includes one 128 KiB window for extents ending in a
+  partial page. For sector-aligned requests larger than 4 KiB that fit, it
+  reads the final sector with the preceding full sectors into private storage.
+  A valid sector size of 512, 1024, 2048 or 4096 bytes and a rounded end within
+  the device are required. Other misses retain the original backend request.
+  A later multi-page read can reuse a fully covered subrange. Only requested
+  bytes from a successful fill are reusable. Padding and caller memory never
+  populate the window. Any nonempty write attempt drops it before submission.
   Allocation failure leaves the transaction cache in service. The mount guard
   serializes fills and invalidations. Every filesystem write invalidates all
   overlapping pages before submission, even on a short write. Never issue raw
   writes to a mounted volume. The mount lease prevents overlapping mounts but
   cannot make out-of-band device writes coherent with filesystem caches.
+- The same root may cache repeated 1 MiB reads by exact device offset. The
+  first miss bypasses the cache. A repeat among the last 128 misses can
+  fill a private, contiguous frame range. Only a successful read publishes
+  the range. A hit copies the data into the caller's own mapping. The volume
+  still checks file size and extents, and live shared pages still take
+  precedence. Every attempted overlapping write invalidates the range first.
+  A stale admission hint can only trigger a new device read.
+  The limit is 64 ranges (64 MiB), allocated on demand with least-recently-used
+  replacement. Allocation failures fall back to direct reads. Growth requires
+  at least 512 MiB of free frames after the prospective allocation. Each
+  full-size read and every 128 smaller root I/O requests check for less than
+  512 MiB free or 30 seconds without a hit or fill. Either condition frees
+  the buffers. An idle system with no further I/O can retain them until the
+  next check or unmount. A failed mount keeps its existing quarantine rules.
 - Journal log-data, checkpoint and replay writes combine physically consecutive
   blocks using an explicit backend opt-in and a caller-owned gather buffer.
   The standard session caps transfers at 16 blocks, including during replay.
@@ -67,12 +96,16 @@ See [the package contract](INSTALLER_PACKAGES.md).
   Direct journal commits use six flush barriers by default. A WriteSession
   can retain the replayable log after flushing the home checkpoint, saving
   the final clear until sync, close or the next commit. Normally this takes
-  five barriers. When the next transaction has the same number of images,
-  the prior durable commit occupies the same slot with the preceding sequence
-  number. It already marks an incomplete tail, even across sequence wrap.
-  This case takes four barriers, for the new anchor, log, commit and home
-  checkpoint. Open, recovery, sync and length changes require a fresh slot
-  invalidation. Before writing the anchor, the writer requires room for a
+  five barriers. A 64-bit mask tracks durable commit headers at each image
+  count. A shorter transaction leaves higher slots intact. A longer one
+  overwrites lower slots, removing them from the mask. When an older header
+  survives at the required slot, it already marks an incomplete tail. This
+  case takes four barriers, for the new anchor, log, commit and home
+  checkpoint. At each quarter of the sequence space, including wrap, only
+  the immediately preceding header survives in the mask. This keeps all
+  tracked headers within the signed sequence comparison range. Open, recovery
+  and sync discard the mask. Every unknown slot still requires a durable
+  zero before log data. Before writing the anchor, the writer requires room for a
   stop record after the commit so recovery never has to consume the entire
   ring. A request that would fill the ring returns `-E2BIG` without any I/O.
   A failed device command still blocks further commits.

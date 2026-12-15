@@ -32,7 +32,7 @@ class PtyInputTests(unittest.TestCase):
         functions = "\n\n".join(function(source, name) for name in (
             "pty_termios_default", "pts_data_available", "pts_write_inner",
             "pty_cc_matches", "pty_echo_bytes", "pty_echo_control", "pty_echo_char", "pty_flush_input",
-            "pty_input_byte", "ptmx_write", "pts_read", "pty_set_termios", "pts_poll",
+            "pty_input_byte", "ptmx_write", "pts_read_inner", "pts_read", "pty_set_termios", "pts_poll",
         ))
         program = r'''
 #include <cassert>

@@ -139,9 +139,9 @@ private:
     uint32_t checksum_seed_;
     bool ready_;
     bool failed_;
-    // Nonzero only while the last fully checkpointed transaction remains
-    // anchored on disk. Its update count identifies the durable commit slot.
-    unsigned checkpointed_updates_;
+    // Bit n-1 identifies a durable, older commit header left at the slot
+    // for n images. Nonzero only with a deferred, checkpointed anchor.
+    uint64_t checkpointed_slots_;
 
     int fetch(uint64_t block, void *output);
     int store(uint64_t block, const void *input);
@@ -149,7 +149,7 @@ private:
     unsigned transfer_limit() const;
     int write_updates(const BlockUpdate *updates, unsigned count, bool log, uint8_t *single);
     int barrier();
-    int clear(unsigned retained_updates = 0);
+    int clear(uint64_t retained_slots = 0);
     bool valid_target(uint64_t block) const;
     uint32_t advance(uint32_t block, unsigned count) const;
     static bool read_recovery_image(void *context, unsigned index, void *output);
