@@ -214,6 +214,9 @@ bool page_table_next_mapped(page_directory_t *directory, uint64_t start, uint64_
  * @return 是否成功设置
  */
 bool page_table_update_flags(page_directory_t *directory, uint64_t addr, uint64_t new_flags);
+// Update retained mappings in [start, end) under the caller's VM operation
+// lock. Lazy reservations are managed separately by the caller.
+void page_table_update_flags_range(page_directory_t *directory, uint64_t start, uint64_t end, uint64_t new_flags);
 
 /**
  * 获取当前CPU核心的页表

@@ -536,6 +536,33 @@ void page_table_clear(page_table_t *table)
     }
 }
 
+static bool page_leaf_mapped(uint64_t entry)
+{
+    // PROT_NONE can retain an owned or shared frame without PTE_PRESENT.
+    return (entry & PTE_PRESENT) ||
+           ((entry & PTE_ADDR_MASK) && (entry & (PTE_FRAME_ALLOCATED | PTE_SHARED_FRAME)));
+}
+
+static page_table_t *page_leaf_table(page_directory_t *directory, uint64_t addr)
+{
+    if (!directory || !directory->table) return nullptr;
+    page_table_t *table = directory->table;
+    for (int shift = 39; shift >= 21; shift -= 9)
+    {
+        uint64_t entry = table->entries[(addr >> shift) & ENTRY_MASK].value;
+        if (!(entry & PTE_PRESENT) || (entry & PTE_HUGE)) return nullptr;
+        table = static_cast<page_table_t *>(phys_to_virt(entry & PTE_ADDR_MASK));
+        if (!table) return nullptr;
+    }
+    return table;
+}
+
+static void release_page_leaf(uint64_t entry)
+{
+    if (entry & PTE_SHARED_FRAME) shared_frame_release(entry & PTE_ADDR_MASK);
+    else if (entry & PTE_FRAME_ALLOCATED) free_frame(entry & PTE_ADDR_MASK);
+}
+
 bool page_table_next_mapped(page_directory_t *directory, uint64_t start, uint64_t end, uint64_t *out_addr)
 {
     if (!directory || !directory->table || !out_addr || start >= end) return false;
@@ -551,9 +578,7 @@ bool page_table_next_mapped(page_directory_t *directory, uint64_t start, uint64_
             uint64_t entry = table->entries[(addr >> shift) & ENTRY_MASK].value;
             if (shift == 12)
             {
-                // A PROT_NONE owned/shared frame still occupies this address.
-                mapped = (entry & PTE_PRESENT) ||
-                    ((entry & PTE_ADDR_MASK) && (entry & (PTE_FRAME_ALLOCATED | PTE_SHARED_FRAME)));
+                mapped = page_leaf_mapped(entry);
                 break;
             }
             if (!(entry & PTE_PRESENT)) break;
@@ -621,8 +646,7 @@ bool page_table_get_flags(page_directory_t *directory, uint64_t addr, uint64_t *
     uint64_t leaf = pt->entries[l1_index].value;
     // PROT_NONE clears hardware presence without releasing the owned frame.
     // Report that retained leaf too; access checks still require PTE_PRESENT.
-    if (!(leaf & PTE_PRESENT) &&
-        (!(leaf & PTE_ADDR_MASK) || !(leaf & (PTE_FRAME_ALLOCATED | PTE_SHARED_FRAME)))) return false;
+    if (!page_leaf_mapped(leaf)) return false;
 
     *out_flags = leaf & ~PTE_ADDR_MASK;
     return true;
@@ -672,8 +696,7 @@ bool page_table_update_flags(page_directory_t *directory, uint64_t addr, uint64_
     page_table_t *pt = (page_table_t *)phys_to_virt(pd->entries[l2_index].value & PTE_ADDR_MASK);
     if (pt == NULL) return false;
     uint64_t leaf = pt->entries[l1_index].value;
-    if (!(leaf & PTE_PRESENT) &&
-        (!(leaf & PTE_ADDR_MASK) || !(leaf & (PTE_FRAME_ALLOCATED | PTE_SHARED_FRAME)))) return false;
+    if (!page_leaf_mapped(leaf)) return false;
 
     uint64_t phys               = pt->entries[l1_index].value & PTE_ADDR_MASK;
     uint64_t keep               = pt->entries[l1_index].value & (PTE_FRAME_ALLOCATED | PTE_SHARED_FRAME);
@@ -1025,54 +1048,77 @@ void free_page_directory(page_directory_t *dir)
 
 void unmap_page(page_directory_t *directory, uint64_t vaddr)
 {
-    if (directory == NULL || directory->table == NULL) return;
-
-    uint64_t l4_index = (((vaddr >> 39)) & 0x1FF);
-    uint64_t l3_index = (((vaddr >> 30)) & 0x1FF);
-    uint64_t l2_index = (((vaddr >> 21)) & 0x1FF);
-    uint64_t l1_index = (((vaddr >> 12)) & 0x1FF);
-
-    page_table_t *l4_table = directory->table;
-    if (!(l4_table->entries[l4_index].value & PTE_PRESENT)) return;
-    if (l4_table->entries[l4_index].value & PTE_HUGE) return;
-
-    page_table_t *l3_table =
-        (page_table_t *)(phys_to_virt((&(l4_table->entries[l4_index]))->value & PTE_ADDR_MASK));
-    if (l3_table == NULL) return;
-    if (!(l3_table->entries[l3_index].value & PTE_PRESENT)) return;
-    if (l3_table->entries[l3_index].value & PTE_HUGE) return;
-
-    page_table_t *l2_table =
-        (page_table_t *)(phys_to_virt((&(l3_table->entries[l3_index]))->value & PTE_ADDR_MASK));
-    if (l2_table == NULL) return;
-    if (!(l2_table->entries[l2_index].value & PTE_PRESENT)) return;
-    if (l2_table->entries[l2_index].value & PTE_HUGE) return;
-
-    page_table_t *l1_table =
-        (page_table_t *)(phys_to_virt((&(l2_table->entries[l2_index]))->value & PTE_ADDR_MASK));
-    if (l1_table == NULL) return;
-    uint64_t leaf = l1_table->entries[l1_index].value;
-    if (!(leaf & PTE_PRESENT) &&
-        (!(leaf & PTE_ADDR_MASK) || !(leaf & (PTE_FRAME_ALLOCATED | PTE_SHARED_FRAME)))) return;
-
-    uint64_t entry = l1_table->entries[l1_index].value;
-    l1_table->entries[l1_index].value = 0;
+    page_table_t *table = page_leaf_table(directory, vaddr);
+    if (!table) return;
+    uint64_t index = (vaddr >> 12) & ENTRY_MASK;
+    uint64_t entry = table->entries[index].value;
+    if (!page_leaf_mapped(entry)) return;
+    table->entries[index].value = 0;
     invalidate_page_translation(directory, vaddr);
-    if (entry & PTE_SHARED_FRAME) shared_frame_release(entry & PTE_ADDR_MASK);
-    else if (entry & PTE_FRAME_ALLOCATED) free_frame(entry & PTE_ADDR_MASK);
+    release_page_leaf(entry);
+}
+
+// The caller serializes page-table writers. Other CPUs may keep accessing the
+// old translations until the synchronous shootdown completes, so retain every
+// detached frame (including shared references) through the last acknowledgment.
+static void change_page_range(page_directory_t *directory, uint64_t start, uint64_t end, bool unmap, uint64_t new_flags)
+{
+    uint64_t retired[TLB_BATCH_PAGES];
+    uint64_t page = start;
+    while (page_table_next_mapped(directory, page, end, &page))
+    {
+        // Kernel mappings keep local invalidation and huge mappings keep the
+        // single-page helpers' policy. Never batch across a page-table edge.
+        page_table_t *table = nullptr;
+        if (directory != &kernel_page_dir && page < (1ULL << 47))
+            table = page_leaf_table(directory, page);
+        if (!table)
+        {
+            if (unmap) unmap_page(directory, page);
+            else page_table_update_flags(directory, page, new_flags);
+            if (page > uint64_t(-1) - PAGE_SIZE) break;
+            page += PAGE_SIZE;
+            continue;
+        }
+
+        uint64_t index = (page >> 12) & ENTRY_MASK;
+        uint32_t count = 0;
+        while (count < TLB_BATCH_PAGES && index + count <= ENTRY_MASK && page + count * PAGE_SIZE < end)
+        {
+            page_table_entry_t &slot = table->entries[index + count];
+            uint64_t entry = slot.value;
+            if (!page_leaf_mapped(entry)) break;
+            if (unmap)
+            {
+                retired[count] = entry;
+                slot.value = 0;
+            }
+            else
+            {
+                constexpr uint64_t keep = PTE_ADDR_MASK | PTE_FRAME_ALLOCATED | PTE_SHARED_FRAME;
+                slot.value = (entry & keep) | new_flags;
+            }
+            ++count;
+        }
+        if (count)
+        {
+            tlb_invalidate_user_range(page, count);
+            if (unmap)
+                for (uint32_t i = 0; i < count; ++i) release_page_leaf(retired[i]);
+        }
+        page += (count ? count : 1) * PAGE_SIZE;
+    }
 }
 
 void unmap_page_range(page_directory_t *directory, uint64_t vaddr, uint64_t size)
 {
     if (size > uint64_t(-1) - vaddr) return;
-    uint64_t end = vaddr + size;
-    uint64_t va = vaddr;
-    while (page_table_next_mapped(directory, va, end, &va))
-    {
-        unmap_page(directory, va);
-        if (va > uint64_t(-1) - PAGE_SIZE) break;
-        va += PAGE_SIZE;
-    }
+    change_page_range(directory, vaddr, vaddr + size, true, 0);
+}
+
+void page_table_update_flags_range(page_directory_t *directory, uint64_t start, uint64_t end, uint64_t new_flags)
+{
+    change_page_range(directory, start, end, false, new_flags);
 }
 
 bool page_map_new_user_page(page_directory_t *directory, uint64_t addr, uint64_t frame, uint64_t flags)

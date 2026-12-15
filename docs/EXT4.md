@@ -37,7 +37,11 @@ See [the package contract](INSTALLER_PACKAGES.md).
 - Writable sessions share a 128-entry clean read cache for home blocks and
   journal images in caller-owned workspace storage (512 KiB data maximum).
   Overlay after-images take priority; every attempted write invalidates its
-  affected cache blocks first. A cold read failure also blocks subsequent warm
+  affected cache blocks first. Successful home writes refill the cache.
+  Streaming log writes skip refill when the verified unique journal mapping
+  fills its entire physical span and the complete request lies inside that
+  span. A fragmented mapping retains the normal refill path.
+  A cold read failure also blocks subsequent warm
   cache reads and mutations. Large/cross-block reads retain direct backend I/O;
   explicit read-only mounts retain their existing uncached parser behavior.
 - After recovery and boot binding validation the writable system root may also
@@ -49,8 +53,11 @@ See [the package contract](INSTALLER_PACKAGES.md).
   writes to a mounted volume. The mount lease prevents overlapping mounts but
   cannot make out-of-band device writes coherent with filesystem caches.
 - Journal log-data, checkpoint and replay writes combine physically consecutive
-  blocks into requests of at most 16 blocks / 64 KiB, using an explicit backend
-  opt-in and a caller-owned gather buffer. Fragmented mappings split requests.
+  blocks using an explicit backend opt-in and a caller-owned gather buffer.
+  The standard session caps transfers at 16 blocks, including during replay.
+  Extended sessions may gather 32 blocks (128 KiB at 4 KiB per block). The
+  buffer costs 64 KiB more per heap workspace. Lower backend limits and
+  fragmented mappings split requests. Without opt-in, requests use one block.
   A sealed descriptor may share the first request with adjacent log images.
   Only the images are escaped and counted as payload. The descriptor and all
   images still precede the pre-commit flush.
@@ -70,8 +77,16 @@ See [the package contract](INSTALLER_PACKAGES.md).
   ring. A request that would fill the ring returns `-E2BIG` without any I/O.
   A failed device command still blocks further commits.
   During normal validation, reads of fields in the active transaction copy
-  only the requested range. Recovery uses the verified replay reader. Free
-  counts exclude bitmap padding, which must still be marked allocated.
+  only the requested range. The validator reuses its descriptor buffer to
+  hold one verified inode allocation bitmap and remembers the inode table
+  location for that group. This cache lasts for one immutable transaction
+  view. It still checks each allocation bit, inode checksum and directory
+  reference. Recovery uses the verified replay reader without this cache.
+  Free counts exclude bitmap padding, which must still be marked allocated.
+  Journal open rejects duplicate physical blocks. When the pinned block count
+  fills its physical span, the validator checks that span in bitmap ranges
+  split at group boundaries. Fragmented logs retain individual block checks.
+  Journal index blocks are always checked separately.
 - Tested filesystem blocks: 1/2/4 KiB. The fixed 128-block-group writer limit is
   removed: larger geometries use explicit caller-owned `WriteStorage`, sized
   from block, inode and group counts. Checked arena admission has a 256 MiB
@@ -97,8 +112,7 @@ See [the package contract](INSTALLER_PACKAGES.md).
   including data, inode tables, bitmaps, group descriptors and the superblock.
   On writable VFS mounts, regular file writes can use up to 64 after-images
   when 4 KiB blocks and at least 67 usable journal slots are available. A
-  growing file can then commit up to 128 KiB of aligned data at once. The
-  journal still transfers at most 64 KiB per device request. If space runs
+  growing file can then commit up to 128 KiB of aligned data at once. If space runs
   low, growth retries with the default bound. Large writes may return a
   committed prefix.
   Namespace operations commit once or fail before device writes when metadata

@@ -291,6 +291,17 @@ Initialize a new page-table frame before publishing its parent entry.
 The independent Linux mapping probe pins both backing frames and verifies that
 a running thread on another CPU observes a completed MAP_FIXED replacement.
 
+For range unmap and mprotect, a request covers at most 64 consecutive 4 KiB
+user leaves, stopping at a hole or the end of the leaf table. A retained
+PROT_NONE frame counts as a mapping. The sender publishes all PTE changes
+before the request sequence. Every participating CPU executes INVLPG for
+each page before acknowledging that sequence. An unmap keeps the original
+entries on the caller's stack until the synchronous request returns, then
+releases ordinary and shared frames according to their ownership bits.
+Huge mappings and kernel addresses keep their single-page handling.
+The host fixtures in `tests/test_tlb_shootdown.py` and `tests/test_epf_pages.py`
+exercise concurrent requests, delayed IPIs, sparse ranges and retirement order.
+
 ## Termination during protected kernel operations
 
 User-memory operations and AHCI admission enter a shared termination protocol
@@ -718,7 +729,10 @@ Every wait return withdraws its still-linked record under the pipe lock. The
 caller and the published/detached list hold separate private references: an
 unrelated wake can let the caller return before a detached waker finishes.
 Release both references outside metadata locks, and retain numeric task
-identity validation on the waker. Never retain one new wait record per wake.
+identity validation on the waker. Capture the CPU index only on a successful
+WAIT-to-START transition. Drop both task-list locks before requesting remote
+rescheduling and never reuse the unpinned task pointer at that point.
+Never retain one new wait record per wake.
 `tests/test_pipe_wait_cancellation.py` executes production waits under
 ASan/UBSan, including repeated unrelated wakes, native exit cancellation,
 partial writes, allocation fallback, and the detached-waker/return race.
@@ -751,6 +765,17 @@ An increment before registration returns EAGAIN; an increment after comparison
 finds the published waiter. EAGAIN and EWOULDBLOCK share a value, so check
 scheduling availability separately and never turn a raced EAGAIN into polling.
 Spurious wakes rescan against the original absolute deadline.
+
+Pipe data notifications use the same generation and a kernel waiter bitset.
+Poll and epoll subscribe when a pinned descriptor is a pipe or a nested epoll
+that may contain pipes. Other waits can stay asleep across pipe traffic.
+Ordinary notifications, including close, descriptor retirement and watch
+changes, still match all masks. A pipe transition before publication changes
+the generation even if the eventual waiter will filter pipe events.
+Only empty-to-nonempty and full-to-nonfull transitions make new data or space
+visible to pipe polling. Direct blocked readers and writers retain their
+separate wake lists on every successful transfer. In particular, a writer
+may need more than one free byte before a whole packet fits.
 
 An epoll watch pins the open file description. Under the FD registry lock,
 check the last successful binding bucket first and verify the live description

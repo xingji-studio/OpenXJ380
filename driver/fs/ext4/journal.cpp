@@ -123,7 +123,11 @@ int Journal::store(uint64_t block, const void *input)
 unsigned Journal::transfer_limit() const
 {
     if (!device_.workspace || device_.maximum_transfer_blocks < 2) return 1;
-    return device_.maximum_transfer_blocks < kMaximumUpdates ? device_.maximum_transfer_blocks : kMaximumUpdates;
+    // Keep ordinary sessions at their original 16-block I/O ceiling, including
+    // when replaying larger transactions. Only extended writers can gather 32.
+    unsigned limit = device_.maximum_updates < JournalWorkspace::kMaximumTransferBlocks ?
+                     device_.maximum_updates : JournalWorkspace::kMaximumTransferBlocks;
+    return device_.maximum_transfer_blocks < limit ? device_.maximum_transfer_blocks : limit;
 }
 
 int Journal::store_run(uint64_t block, const void *input, unsigned count)

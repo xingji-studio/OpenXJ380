@@ -208,18 +208,12 @@ int Volume::read_group(uint32_t group, uint8_t *descriptor) const
     return 0;
 }
 
-int Volume::read_raw_inode(uint32_t number, uint8_t *raw, uint64_t *location) const
+int Volume::read_inode_group(uint32_t group, uint8_t *scratch, uint64_t &table) const
 {
-    if (!ready_) return -EINVAL;
-    if (!number || number > inodes_) return -ENOENT;
-    uint32_t group = (number - 1) / inodes_per_group_;
-    uint32_t index = (number - 1) % inodes_per_group_;
-    if (group >= groups_) return -EUCLEAN;
-    uint8_t scratch[4096];
     int result = read_group(group, scratch);
     if (result) return result;
     if (little16(scratch + 0x12) & 1) return -ENOENT; // Uninitialized inode table/bitmap.
-    uint64_t table = little32(scratch + 8);
+    table = little32(scratch + 8);
     uint64_t bitmap = little32(scratch + 4);
     uint32_t bitmap_checksum = little16(scratch + 0x1a);
     if (incompat_ & k64Bit)
@@ -241,9 +235,31 @@ int Volume::read_raw_inode(uint32_t number, uint8_t *raw, uint64_t *location) co
         if (descriptor_size_ == 32) calculated &= 0xffffU;
         if (!bootstrap_ && calculated != bitmap_checksum) return -EUCLEAN;
     }
-    if (!(scratch[index / 8] & (1U << (index % 8)))) return -ENOENT;
-    uint64_t offset = table * block_size_ + uint64_t(index) * inode_size_;
-    result = fetch(offset, raw, inode_size_);
+    return 0;
+}
+
+int Volume::read_raw_inode(uint32_t number, uint8_t *raw, uint64_t *location, InodeGroupCache *cache) const
+{
+    if (!ready_) return -EINVAL;
+    if (!number || number > inodes_) return -ENOENT;
+    uint32_t group = (number - 1) / inodes_per_group_;
+    uint32_t index = (number - 1) % inodes_per_group_;
+    if (group >= groups_) return -EUCLEAN;
+    uint8_t scratch[4096];
+    InodeGroupCache local = {scratch, 0xffffffffU, 0};
+    if (!cache) cache = &local;
+    if (cache->group != group)
+    {
+        // A failed refill can overwrite the previous bitmap. Publish the new
+        // group only after both descriptor and bitmap validation succeed.
+        cache->group = 0xffffffffU;
+        int result = read_inode_group(group, cache->bitmap, cache->table);
+        if (result) return result;
+        cache->group = group;
+    }
+    if (!(cache->bitmap[index / 8] & (1U << (index % 8)))) return -ENOENT;
+    uint64_t offset = cache->table * block_size_ + uint64_t(index) * inode_size_;
+    int result = fetch(offset, raw, inode_size_);
     if (!result && location) *location = offset;
     return result;
 }
@@ -280,10 +296,10 @@ int Volume::read_inode(uint32_t number, Inode &inode) const
     return read_inode_internal(number, inode, false);
 }
 
-int Volume::read_inode_internal(uint32_t number, Inode &inode, bool orphan_member_known) const
+int Volume::read_inode_internal(uint32_t number, Inode &inode, bool orphan_member_known, InodeGroupCache *cache) const
 {
     uint8_t raw[4096];
-    int result = read_raw_inode(number, raw);
+    int result = read_raw_inode(number, raw, nullptr, cache);
     if (result) return result;
     uint16_t extra = inode_size_ > 128 ? little16(raw + 0x80) : 0;
     if (extra % 4 || uint32_t(extra) + 128 > inode_size_) return -EUCLEAN;

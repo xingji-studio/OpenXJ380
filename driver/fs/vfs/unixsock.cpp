@@ -1205,7 +1205,10 @@ int unix_poll(void *impl, size_t events)
 {
     auto *sk = static_cast<unix_sock *>(impl);
     if (!sk) return -EINVAL;
-    const auto sender = unix_current_credentials(false);
+    // Readability and hangup are local. Only write readiness needs the
+    // sender's identity and a temporary reference to the peer's queue.
+    const bool check_write = (events & POLLOUT) != 0;
+    const auto sender = check_write ? unix_current_credentials(false) : UnixKernelCredentials{};
     int revents = 0;
     spin_lock(&sk->lock);
     if (sk->type == SOCK_DGRAM)
@@ -1224,7 +1227,7 @@ int unix_poll(void *impl, size_t events)
     }
     bool write_shutdown = sk->write_shutdown;
     if (sk->state == UNIX_LISTENING && sk->pending_head) revents |= POLLIN;
-    unix_sock *peer = sk->peer;
+    unix_sock *peer = check_write ? sk->peer : NULL;
     if (peer) unix_sock_retain(peer);
     else if (sk->type == SOCK_DGRAM) revents |= POLLOUT;
     spin_unlock(&sk->lock);

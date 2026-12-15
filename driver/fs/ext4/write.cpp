@@ -51,6 +51,26 @@ bool bitmap_count_matches(const uint8_t *bitmap, uint32_t size, uint32_t bits, u
     return available == expected;
 }
 
+// The caller bounds the range to one group. A journal can occupy thousands
+// of contiguous blocks, so check full bytes between the two partial edges.
+bool bitmap_range_allocated(const uint8_t *bitmap, uint32_t bit, uint32_t count)
+{
+    while (count && (bit & 7))
+    {
+        if (!(bitmap[bit / 8] & (1U << (bit % 8)))) return false;
+        ++bit;
+        --count;
+    }
+    while (count >= 8)
+    {
+        if (bitmap[bit / 8] != 0xff) return false;
+        bit += 8;
+        count -= 8;
+    }
+    const uint32_t mask = (1U << count) - 1;
+    return !count || (bitmap[bit / 8] & mask) == mask;
+}
+
 bool is_power(uint32_t value, uint32_t base)
 {
     if (!value) return false;
@@ -282,13 +302,22 @@ bool WriteSession::journal_write(void *context, uint64_t block, const void *data
     auto *session = static_cast<WriteSession *>(context);
     uint32_t size = session->volume_.block_size_;
     if (session->failed_ || !size || !bytes || bytes % size ||
-        bytes / size > Journal::kMaximumUpdates || block >= session->volume_.blocks_ ||
+        bytes / size > JournalWorkspace::kMaximumTransferBlocks || block >= session->volume_.blocks_ ||
         bytes / size > session->volume_.blocks_ - block) return false;
     uint64_t offset = block * size;
     session->workspace_->read_cache.invalidate(offset, bytes, size);
     bool ok = session->device_.write(session->device_.context, offset, data, bytes);
     if (!ok) session->failed_ = true;
-    else session->workspace_->read_cache.complete_write(offset, data, bytes, size);
+    else
+    {
+        // journal_map tracks the physical extrema and Journal::open rejects duplicates.
+        // If the span is full, every block inside it belongs to the log, in any
+        // mapping order. Keep these streaming writes out of the home-block LRU.
+        const bool log = session->journal_blocks_ &&
+                         session->journal_last_ - session->journal_first_ == session->journal_blocks_ - 1 &&
+                         block >= session->journal_first_ && block + bytes / size - 1 <= session->journal_last_;
+        if (!log) session->workspace_->read_cache.complete_write(offset, data, bytes, size);
+    }
     return ok;
 }
 
@@ -702,19 +731,38 @@ int WriteSession::validate_afterstate()
     // Every journal and journal-index block stays allocated, irrespective of
     // which allocation group happens to be modified by the transaction.
     uint32_t cached_group = 0xffffffffU;
-    auto allocated = [&](uint64_t physical) -> bool
+    auto allocated = [&](uint64_t physical, uint32_t count = 1) -> bool
     {
-        if (physical < volume_.first_data_block_ || physical >= volume_.blocks_) return false;
-        uint32_t group = uint32_t((physical - volume_.first_data_block_) / volume_.blocks_per_group_);
-        if (group != cached_group)
+        if (physical < volume_.first_data_block_ || physical >= volume_.blocks_ ||
+            count > volume_.blocks_ - physical) return false;
+        while (count)
         {
-            if (!overlay_read(this, groups_[group].bitmap * size, bitmap, size)) return false;
-            cached_group = group;
+            const uint64_t relative = physical - volume_.first_data_block_;
+            const uint32_t group = uint32_t(relative / volume_.blocks_per_group_);
+            if (group != cached_group)
+            {
+                if (!overlay_read(this, groups_[group].bitmap * size, bitmap, size)) return false;
+                cached_group = group;
+            }
+            const uint32_t bit = uint32_t(relative % volume_.blocks_per_group_);
+            const uint32_t remaining = volume_.blocks_per_group_ - bit;
+            const uint32_t span = count < remaining ? count : remaining;
+            if (!bitmap_range_allocated(bitmap, bit, span)) return false;
+            physical += span;
+            count -= span;
         }
-        uint32_t bit = uint32_t((physical - volume_.first_data_block_) % volume_.blocks_per_group_);
-        return (bitmap[bit / 8] & (1U << (bit % 8))) != 0;
+        return true;
     };
-    for (uint32_t i = 0; i < journal_blocks_; ++i) if (!allocated(journal_data_[i])) return -EUCLEAN;
+    // Journal::open rejects duplicate physical mappings. When the inclusive
+    // span matches the count, every block in it belongs to the pinned log.
+    if (journal_blocks_ && journal_last_ - journal_first_ == journal_blocks_ - 1)
+    {
+        if (!allocated(journal_first_, journal_blocks_)) return -EUCLEAN;
+    }
+    else
+    {
+        for (uint32_t i = 0; i < journal_blocks_; ++i) if (!allocated(journal_data_[i])) return -EUCLEAN;
+    }
     for (uint32_t i = 0; i < journal_metadata_count_; ++i) if (!allocated(journal_metadata_[i])) return -EUCLEAN;
     uint64_t gdt_first = volume_.first_data_block_ + 1;
     uint64_t gdt_count = (uint64_t(volume_.groups_) * volume_.descriptor_size_ + size - 1) / size;
@@ -728,6 +776,11 @@ int WriteSession::validate_afterstate()
             has_bitmap |= target == groups_[group].bitmap || target == groups_[group].inode_bitmap;
     }
     bool allocation_transaction = has_super && has_descriptor && has_bitmap;
+    // The descriptor scan is complete. Reuse its scratch for one checked
+    // inode group while validating this frozen commit only. Journal replay
+    // keeps reading and verifying each image through its recovery reader.
+    Volume::InodeGroupCache checked = {descriptor, 0xffffffffU, 0};
+    Volume::InodeGroupCache *inode_cache = tx_active_ ? &checked : nullptr;
     for (unsigned update = 0; update < tx_image_count(); ++update)
     {
         uint64_t physical = tx_image_block(update);
@@ -759,6 +812,8 @@ int WriteSession::validate_afterstate()
             if (!read_home(physical * size, old, size)) return -EIO;
             uint64_t first_number = uint64_t(group) * volume_.inodes_per_group_ +
                                     (physical - groups_[group].inode_table) * (size / volume_.inode_size_) + 1;
+            uint8_t inode_bitmap[4096];
+            bool bitmap_loaded = false;
             for (uint32_t offset = 0; offset < size; offset += volume_.inode_size_)
             {
                 bool changed = false;
@@ -774,8 +829,11 @@ int WriteSession::validate_afterstate()
                     for (unsigned i = 0; i < 60; ++i)
                         if (raw[0x28 + i] != old[offset + 0x28 + i]) return -EUCLEAN;
                 uint32_t bit = (number - 1) % volume_.inodes_per_group_;
-                uint8_t inode_bitmap[4096];
-                if (!overlay_read(this, groups_[group].inode_bitmap * size, inode_bitmap, size)) return -EIO;
+                if (!bitmap_loaded)
+                {
+                    if (!overlay_read(this, groups_[group].inode_bitmap * size, inode_bitmap, size)) return -EIO;
+                    bitmap_loaded = tx_active_;
+                }
                 if (!(inode_bitmap[bit / 8] & (1U << (bit % 8))))
                 {
                     if (!changed) continue;
@@ -784,7 +842,7 @@ int WriteSession::validate_afterstate()
                     continue;
                 }
                 Inode inode;
-                error = after.read_inode(number, inode);
+                error = after.read_inode_internal(number, inode, false, inode_cache);
                 if (error) return error;
                 uint16_t type = inode.mode & 0170000;
                 if (type != 0100000 && type != 0040000 && type != 0120000) return -EOPNOTSUPP;
@@ -877,14 +935,15 @@ int WriteSession::validate_afterstate()
                     struct DirectoryCheck
                     {
                         Volume *volume;
+                        Volume::InodeGroupCache *cache;
                         bool unlinked;
-                    } check = {&after, !inode.links};
+                    } check = {&after, inode_cache, !inode.links};
                     error = after.list_directory(inode,
                         [](void *context, const char *name, uint32_t child, uint8_t) -> int
                         {
                             auto *check = static_cast<DirectoryCheck *>(context);
                             Inode target;
-                            int result = check->volume->read_inode(child, target);
+                            int result = check->volume->read_inode_internal(child, target, false, check->cache);
                             if (result) return result;
                             bool dot = name[0] == '.' && (!name[1] || (name[1] == '.' && !name[2]));
                             return !target.links && !(check->unlinked && dot) ? -EUCLEAN : 0;
@@ -1029,7 +1088,7 @@ int WriteSession::open(const WriteDevice &device, WriteWorkspace &workspace,
     JournalDevice journal_device = {};
     journal_device.context = this;
     journal_device.workspace = &workspace.journal;
-    journal_device.maximum_transfer_blocks = Journal::kMaximumUpdates;
+    journal_device.maximum_transfer_blocks = JournalWorkspace::kMaximumTransferBlocks;
     journal_device.maximum_updates = tx_capacity_;
     journal_device.performance = device_.performance;
     journal_device.defer_checkpoint_clear = true;

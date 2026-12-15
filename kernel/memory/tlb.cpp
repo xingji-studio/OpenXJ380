@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <apic/apic.h>
 #include <cpu/regio.h>
+#include <mm/memory.h>
 #include <mm/tlb.h>
 #include <proto.hpp>
 #include <smp/smp.h>
@@ -12,6 +13,7 @@ struct alignas(64) TlbRequest
 {
     uint64_t address;
     uint64_t sequence;
+    uint32_t pages;
     uint64_t acknowledged[MAX_CPU_NUM];
 };
 
@@ -34,6 +36,12 @@ static void tlb_pause()
     __asm__ volatile("pause" ::: "memory");
 }
 
+static void tlb_flush_pages(uint64_t address, uint32_t pages)
+{
+    for (uint32_t i = 0; i < pages; ++i)
+        flush_tlb(address + i * PAGE_SIZE);
+}
+
 static void tlb_service_requests(size_t local, size_t count)
 {
     for (size_t source = 0; source < count; ++source)
@@ -43,10 +51,11 @@ static void tlb_service_requests(size_t local, size_t count)
         uint64_t sequence = __atomic_load_n(&request.sequence, __ATOMIC_ACQUIRE);
         if (sequence == __atomic_load_n(&request.acknowledged[local], __ATOMIC_RELAXED)) continue;
         uint64_t address = __atomic_load_n(&request.address, __ATOMIC_RELAXED);
+        uint32_t pages = __atomic_load_n(&request.pages, __ATOMIC_RELAXED);
         // PCID is disabled: a CPU currently using another CR3 has already
         // discarded its user translations, and a later CR3 load flushes again.
         // INVLPG unconditionally covers the currently active address space.
-        flush_tlb(address);
+        tlb_flush_pages(address, pages);
         __atomic_store_n(&request.acknowledged[local], sequence, __ATOMIC_RELEASE);
     }
 }
@@ -74,10 +83,10 @@ extern "C" void tlb_shootdown_handler()
     send_eoi();
 }
 
-void tlb_invalidate_user_page(uint64_t address)
+static void tlb_invalidate_batch(uint64_t address, uint32_t pages)
 {
     uint64_t flags = tlb_mask_interrupts();
-    flush_tlb(address);
+    tlb_flush_pages(address, pages);
     PROCESSOR_INFO *cpu = get_current_cpu();
     size_t count = get_cpu_num();
     if (cpu != NULL && count > 1 && count <= MAX_CPU_NUM)
@@ -86,6 +95,7 @@ void tlb_invalidate_user_page(uint64_t address)
         TlbRequest &request = tlb_requests[local];
         uint64_t sequence = __atomic_load_n(&request.sequence, __ATOMIC_RELAXED) + 1;
         __atomic_store_n(&request.address, address, __ATOMIC_RELAXED);
+        __atomic_store_n(&request.pages, pages, __ATOMIC_RELAXED);
         __atomic_store_n(&request.sequence, sequence, __ATOMIC_RELEASE);
         tlb_broadcast(local, count);
         for (size_t target = 0; target < count; ++target)
@@ -103,4 +113,20 @@ void tlb_invalidate_user_page(uint64_t address)
         }
     }
     tlb_restore_interrupts(flags);
+}
+
+void tlb_invalidate_user_page(uint64_t address)
+{
+    tlb_invalidate_batch(address, 1);
+}
+
+void tlb_invalidate_user_range(uint64_t address, uint32_t pages)
+{
+    while (pages)
+    {
+        uint32_t count = pages < TLB_BATCH_PAGES ? pages : TLB_BATCH_PAGES;
+        tlb_invalidate_batch(address, count);
+        address += count * PAGE_SIZE;
+        pages -= count;
+    }
 }

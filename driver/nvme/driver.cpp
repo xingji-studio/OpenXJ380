@@ -96,6 +96,9 @@ int NVMEConfigureSQ(NVME_CONTROLLER *ctrl, NVME_SUBMISSION_QUEUE *sq, uint32_t i
 // Controller enable/disable uses CAP.TO; ordinary I/O gets a bounded 30s
 // deadline. These waits use the monotonic HPET clock, including during boot.
 static constexpr uint64_t kCommandTimeoutNs = 30000000000ULL;
+// Check the DMA phase every spin. Space out the slow status-register access
+// (a VM exit on KVM) and deadline check even when a command is still pending.
+static constexpr unsigned kCommandStatusPollSpins = 256;
 
 static bool nvme_status_success(uint16_t status)
 {
@@ -164,7 +167,7 @@ NVME_COMPLETION_QUEUE_ENTRY NVMEWaitingCMD(NVME_SUBMISSION_QUEUE *sq, NVME_SUBMI
     while ((__atomic_load_n(&cq->CQE[cq->COM.HAD].STS, __ATOMIC_ACQUIRE) & 1U) != cq->COM.PHA)
     {
         cpu_relax();
-        if (++spins < 64) continue;
+        if (++spins < kCommandStatusPollSpins) continue;
         spins = 0;
         if ((ctrl->CAP->CST & NVME_CSTS_FATAL) || nanoTime() - start >= kCommandTimeoutNs)
         {
@@ -204,49 +207,29 @@ static inline void free_frames_bytes(void *ptr, uint64_t bytes) {
                 (bytes + PAGE_SIZE - 1) / PAGE_SIZE);
 }
 
-bool BuildPRPList(void *vaddr, uint64_t size, NVME_PRP_LIST *prpList)
+// Only for the page-aligned, physically contiguous alloc_frames_bytes()
+// bounce buffer. Caller buffers may be unaligned or span unrelated frames.
+static bool build_owned_prp_list(void *bounce, uint64_t size, NVME_PRP_LIST *prpList)
 {
-    if (!vaddr || !prpList || !size || size > 128 * 1024) return false;
+    if (!bounce || !prpList || !size || size > 128 * 1024) return false;
+    const uint64_t physical = (uint64_t)virt_to_phys((uint64_t)bounce);
+    if (!physical || (physical & (PAGE_SIZE - 1)) || size > ~(uint64_t)0 - physical) return false;
     memset(prpList, 0, sizeof(*prpList));
-    uint64_t vaddrStart = (uint64_t)vaddr;
-    if (size > ~(uint64_t)0 - vaddrStart) return false;
-    uint64_t vaddrEnd = vaddrStart + size;
-    uint64_t pageMask = PAGE_SIZE - 1;
-
-    uint64_t firstPage = vaddrStart & ~pageMask;
-    uint64_t lastPage = (vaddrEnd - 1) & ~pageMask;
-    uint32_t pageCount = ((lastPage - firstPage) / PAGE_SIZE) + 1;
-
+    prpList->prp1 = physical;
+    const uint32_t pageCount = (size + PAGE_SIZE - 1) / PAGE_SIZE;
     if (pageCount <= 2)
     {
-        prpList->prp1 = translate_address(get_current_directory(), vaddrStart);
-        if (pageCount == 1)
-        {
-            prpList->prp2 = 0;
-        }
-        else
-        {
-            prpList->prp2 = translate_address(get_current_directory(), firstPage + PAGE_SIZE);
-        }
-        prpList->UPRP = false;
-        prpList->A = NULL;
+        if (pageCount == 2) prpList->prp2 = physical + PAGE_SIZE;
         return true;
     }
 
-    uint32_t prpEntries = pageCount - 1;
-    uint64_t *prpArray = (uint64_t*)alloc_frames_bytes(prpEntries * sizeof(uint64_t));
-    if (!prpArray)
-        return false;
-
-    uint64_t currentPage = firstPage + PAGE_SIZE;
+    const uint32_t prpEntries = pageCount - 1;
+    uint64_t *prpArray = (uint64_t *)alloc_frames_bytes(prpEntries * sizeof(uint64_t));
+    if (!prpArray) return false;
     for (uint32_t i = 0; i < prpEntries; i++)
-    {
-        prpArray[i] = translate_address(get_current_directory(), currentPage);
-        currentPage += PAGE_SIZE;
-    }
+        prpArray[i] = physical + uint64_t(i + 1) * PAGE_SIZE;
 
-    prpList->prp1 = translate_address(get_current_directory(), vaddrStart);
-    prpList->prp2 = translate_address(get_current_directory(), (uint64_t)prpArray);
+    prpList->prp2 = (uint64_t)virt_to_phys((uint64_t)prpArray);
     prpList->UPRP = true;
     prpList->A = prpArray;
     prpList->S = prpEntries * sizeof(uint64_t);
@@ -286,7 +269,7 @@ uint32_t NVMETransfer(NVME_NAMESPACE *ns, void *buf, uint64_t lba, uint32_t coun
         if (!bounce) return transferred;
         if (write) memcpy(bounce, (uint8_t *)buf + uint64_t(transferred) * ns->BSZ, size);
         NVME_PRP_LIST prp = {};
-        if (!BuildPRPList(bounce, size, &prp))
+        if (!build_owned_prp_list(bounce, size, &prp))
         {
             free_frames_bytes(bounce, size);
             return transferred;

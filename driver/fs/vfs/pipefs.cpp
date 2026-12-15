@@ -2,6 +2,7 @@
 #include "pipe.h"
 #include <proto.hpp>
 #include <task/poll.h>
+#include <task/scheduler.h>
 #include <fs/vfs/vfs.h>
 #include <errno.h>
 #include <ioctl.h>
@@ -73,6 +74,7 @@ static void pipe_waiter_release(PipeWaiter *waiter)
 static void pipe_wake_live_waiter(tcb_t identity, size_t tid)
 {
     if (!pcb_group_queue) return;
+    int wake_cpu = -1;
     spin_lock(&pcb_group_queue->lock);
     for (lock_node *entry = pcb_group_queue->head; entry; entry = entry->next)
     {
@@ -84,7 +86,7 @@ static void pipe_wake_live_waiter(tcb_t identity, size_t tid)
         {
             if (thread->data != identity) continue;
             auto *task = static_cast<tcb_t>(thread->data);
-            if (task->tid == tid) scheduler_wake_task(task);
+            if (task->tid == tid) wake_cpu = scheduler_wake_task_cpu(task);
             found = true;
             break;
         }
@@ -92,6 +94,9 @@ static void pipe_wake_live_waiter(tcb_t identity, size_t tid)
         if (found) break;
     }
     spin_unlock(&pcb_group_queue->lock);
+    // Only the CPU index survives removal from the live task lists. Send
+    // the reschedule request after releasing both task-list locks.
+    if (wake_cpu >= 0) scheduler_request_reschedule(static_cast<unsigned>(wake_cpu));
 }
 
 static task_block_list_t *pipe_detach_waiters(task_block_list_t *head)
@@ -197,11 +202,13 @@ int pipefs_try_write_packet(vfs_node_t node, const void *data, size_t size)
     if (!spec || !spec->write || !spec->info) return -EBADF;
     pipe_info_t *pipe = spec->info;
     task_block_list_t *waiters = NULL;
+    bool became_readable = false;
     int result = -EAGAIN;
     spin_lock(&pipe->lock);
     if (!pipe->buf || pipe->read_fds == 0 || pipe->write_fds == 0) result = -EPIPE;
     else if (pipe->ptr <= PIPE_BUFF && PIPE_BUFF - pipe->ptr >= size)
     {
+        became_readable = pipe->ptr == 0;
         memcpy(pipe->buf + pipe->ptr, data, size);
         pipe->ptr += size;
         waiters = pipe_detach_waiters(&pipe->blocking_read);
@@ -209,7 +216,7 @@ int pipefs_try_write_packet(vfs_node_t node, const void *data, size_t size)
     }
     spin_unlock(&pipe->lock);
     pipe_wake_waiters(waiters);
-    if (result > 0) poll_notify_readiness();
+    if (became_readable) poll_notify_pipe_readiness();
     return result;
 }
 
@@ -233,6 +240,9 @@ size_t pipefs_read(void *file, void *addr, size_t offset, size_t size)
         spin_lock(&pipe->lock);
         if (pipe->ptr)
         {
+            // poll tests for any free byte. A blocked writer may require
+            // more space, so check its wait list on every successful read.
+            bool became_writable = pipe->ptr == PIPE_BUFF;
             uint32_t count = MIN(size, pipe->ptr);
             memcpy(addr, pipe->buf, count);
             if (pipe->ptr > count) memmove(pipe->buf, pipe->buf + count, pipe->ptr - count);
@@ -240,7 +250,7 @@ size_t pipefs_read(void *file, void *addr, size_t offset, size_t size)
             task_block_list_t *waiters = pipe_detach_waiters(&pipe->blocking_write);
             spin_unlock(&pipe->lock);
             pipe_wake_waiters(waiters);
-            poll_notify_readiness();
+            if (became_writable) poll_notify_pipe_readiness();
             pipe_waiter_release(prepared);
             return count;
         }
@@ -286,12 +296,13 @@ size_t pipe_write_inner(void *file, const void *addr, size_t size)
         }
         if (pipe->ptr <= PIPE_BUFF && PIPE_BUFF - pipe->ptr >= size)
         {
+            bool became_readable = pipe->ptr == 0 && size != 0;
             memcpy(pipe->buf + pipe->ptr, addr, size);
             pipe->ptr += size;
             task_block_list_t *waiters = pipe_detach_waiters(&pipe->blocking_read);
             spin_unlock(&pipe->lock);
             pipe_wake_waiters(waiters);
-            poll_notify_readiness();
+            if (became_readable) poll_notify_pipe_readiness();
             pipe_waiter_release(prepared);
             return size;
         }

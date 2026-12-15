@@ -39,13 +39,14 @@ struct JournalWorkspace
 {
     static constexpr unsigned kMaximumBlocks = 32768;
     static constexpr unsigned kIndexSlots = 65536;
+    static constexpr unsigned kMaximumTransferBlocks = 32;
     uint64_t mapping[kMaximumBlocks];
     JournalReplayBlock images[kMaximumBlocks];
     uint64_t targets[kMaximumBlocks];
     uint32_t index[kIndexSlots];
     uint16_t mapping_index[kIndexSlots];
-    // Bounded gather buffer for contiguous log/checkpoint requests (64 KiB max).
-    uint8_t transfer[16 * 4096];
+    // Bounded gather buffer for contiguous log/checkpoint requests (128 KiB max).
+    uint8_t transfer[kMaximumTransferBlocks * 4096];
 };
 
 struct JournalDevice

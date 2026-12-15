@@ -152,9 +152,9 @@ int futex_wake_user(page_directory_t *directory, uint32_t *address, bool private
     return woken;
 }
 
-int futex_wait_kernel(uint32_t *word, uint32_t expected, uint64_t deadline)
+int futex_wait_kernel_masked(uint32_t *word, uint32_t expected, uint64_t deadline, uint32_t mask)
 {
-    if (!word || ((uint64_t)word & 3)) return -EINVAL;
+    if (!word || ((uint64_t)word & 3) || !mask) return -EINVAL;
     if (!scheduler_is_enabled()) return -EWOULDBLOCK;
     // Cancellation must resume this owner through waiter withdrawal. The
     // quiescent thread-exit path also recognizes these ordinary wait records.
@@ -164,7 +164,7 @@ int futex_wait_kernel(uint32_t *word, uint32_t expected, uint64_t deadline)
     Waiter *waiter = (Waiter *)calloc(1, sizeof(Waiter));
     if (!waiter) return -ENOMEM;
     waiter->task = task;
-    waiter->bitset = ~0U;
+    waiter->bitset = mask;
     waiter->key = {NULL, (uint64_t)word, true};
     Bucket &bucket = bucket_for(waiter->key);
     spin_lock(&bucket.lock);
@@ -197,7 +197,12 @@ int futex_wait_kernel(uint32_t *word, uint32_t expected, uint64_t deadline)
     return result;
 }
 
-static void notify_kernel(uint32_t *word, bool reschedule)
+int futex_wait_kernel(uint32_t *word, uint32_t expected, uint64_t deadline)
+{
+    return futex_wait_kernel_masked(word, expected, deadline, ~0U);
+}
+
+void futex_notify_kernel_masked(uint32_t *word, uint32_t mask, bool reschedule)
 {
     // No allocation, translation, clock read or provider callback occurs here.
     // Compare/publication and notification use the same bucket-to-runqueue order.
@@ -209,7 +214,8 @@ static void notify_kernel(uint32_t *word, bool reschedule)
     for (Waiter *waiter = bucket.head; waiter; waiter = waiter->next)
     {
         TaskStatus status = __atomic_load_n(&waiter->task->status, __ATOMIC_ACQUIRE);
-        if (status != DEATH && status != OUT && equal(waiter->key, key) && !waiter->notified)
+        if (status != DEATH && status != OUT && equal(waiter->key, key) &&
+            (waiter->bitset & mask) && !waiter->notified)
         {
             __atomic_store_n(&waiter->notified, 1U, __ATOMIC_RELEASE);
             if (reschedule && wake_cpu < 0)
@@ -225,12 +231,12 @@ static void notify_kernel(uint32_t *word, bool reschedule)
 
 void futex_notify_kernel(uint32_t *word)
 {
-    notify_kernel(word, false);
+    futex_notify_kernel_masked(word, ~0U, false);
 }
 
 void futex_notify_kernel_reschedule(uint32_t *word)
 {
-    notify_kernel(word, true);
+    futex_notify_kernel_masked(word, ~0U, true);
 }
 
 void futex_thread_exit(tcb_t task)

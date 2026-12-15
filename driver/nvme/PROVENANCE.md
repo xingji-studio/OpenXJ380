@@ -21,10 +21,13 @@ error until controller reinitialization; the driver does not hide it with a
 later successful no-op.
 
 The command wait polls the DMA completion phase on each spin and checks
-controller status and the monotonic deadline every 64 spins. This bounds
+controller status and the monotonic deadline every 256 spins. This bounds
 MMIO reads on the busy path. The pre-submit and post-completion fatal
 status checks, queue identity checks and 30-second timeout remain in force.
-The separate emergency polling path is unchanged.
+The separate emergency polling path is unchanged. The driver derives PRP
+entries from the physical base of its page-aligned contiguous bounce allocation.
+This shortcut applies only to driver-owned frames. Caller memory can be
+unaligned or scattered and is still copied through the bounce buffer.
 
 Timeout and fatal/protocol failures take the controller offline and attempt
 CC.EN=0, then wait for CSTS.RDY=0 using CAP.TO. I/O uses driver-owned bounded

@@ -3715,12 +3715,7 @@ sys_(mprotect, uint64_t addr, size_t length, uint64_t prot)
 
     // PROT_NONE leaves retain their original frames even without a present
     // translation. Unfaulted pages still use their lazy reservation below.
-    uint64_t page = start;
-    while (page_table_next_mapped(process->pagedir, page, end, &page))
-    {
-        page_table_update_flags(process->pagedir, page, pte_flags);
-        page += PAGE_SIZE;
-    }
+    page_table_update_flags_range(process->pagedir, start, end, pte_flags);
     update_lazy_pte_flags(process, start, end, pte_flags);
 
     mm_op_lock_release();
@@ -4064,6 +4059,7 @@ static uint64_t poll_kernel_fds(struct pollfd *fds_user, size_t nfds, size_t tim
     {
         uint32_t observed = poll_readiness_snapshot();
         bool notifying = true;
+        bool watch_pipes = false;
         ready = 0;
         for (size_t i = 0; i < nfds; i++)
         {
@@ -4080,6 +4076,8 @@ static uint64_t poll_kernel_fds(struct pollfd *fds_user, size_t nfds, size_t tim
                 continue;
             }
             vfs_node_t      node   = handle->node;
+            // A nested epoll can contain pipes at any depth.
+            if (node->type & (file_pipe | file_epoll)) watch_pipes = true;
             if (node->type & file_epoll)
             {
                 uint32_t revents = 0;
@@ -4116,7 +4114,7 @@ static uint64_t poll_kernel_fds(struct pollfd *fds_user, size_t nfds, size_t tim
         // No borrowed FD/VFS pointer survives the wait. A notification racing
         // this scan changes observed, so registration cannot sleep past it.
         open_interrupt;
-        poll_wait_readiness(observed, deadline, notifying);
+        poll_wait_readiness(observed, deadline, notifying, watch_pipes);
     }
 
     close_interrupt;
@@ -4514,6 +4512,7 @@ sys_(epoll_wait, int epfd, struct epoll_event *events, int maxevents, int timeou
     {
         uint32_t observed_generation = poll_readiness_snapshot();
         bool notifying = true;
+        bool watch_pipes = false;
         epoll_watch_t *snapshot;
         size_t count;
         error = epoll_snapshot(ep, &snapshot, &count, true);
@@ -4534,7 +4533,12 @@ sys_(epoll_wait, int epfd, struct epoll_event *events, int maxevents, int timeou
             FdOperation observed;
             int result = observed.acquire_watch(watch.target);
             if (result == -EBADF) continue;
-            if (!result) result = epoll_poll_node(observed.get()->node, watch.event.events, &revents, &notifying);
+            if (!result)
+            {
+                vfs_node_t node = observed.get()->node;
+                if (node->type & (file_pipe | file_epoll)) watch_pipes = true;
+                result = epoll_poll_node(node, watch.event.events, &revents, &notifying);
+            }
             if (result < 0)
             {
                 finish_snapshot();
@@ -4557,7 +4561,7 @@ sys_(epoll_wait, int epfd, struct epoll_event *events, int maxevents, int timeou
         if (signals_pending_quick(get_current_task())) return SYSCALL_FAULT_(EINTR);
         uint64_t elapsed = bootNanoTime() - start;
         if (timeout >= 0 && elapsed >= duration) return 0;
-        poll_wait_readiness(observed_generation, deadline, notifying);
+        poll_wait_readiness(observed_generation, deadline, notifying, watch_pipes);
     }
 }
 
