@@ -62,6 +62,7 @@ struct PipeWaiter
 {
     task_block_list_t node;
     size_t tid;
+    uintptr_t group_address;
     unsigned references;
 };
 extern lock_queue *pcb_group_queue;
@@ -71,13 +72,16 @@ static void pipe_waiter_release(PipeWaiter *waiter)
     if (waiter && __atomic_sub_fetch(&waiter->references, 1U, __ATOMIC_ACQ_REL) == 0) free(waiter);
 }
 
-static void pipe_wake_live_waiter(tcb_t identity, size_t tid)
+static void pipe_wake_live_waiter(tcb_t identity, size_t tid, uintptr_t group_address)
 {
     if (!pcb_group_queue) return;
     int wake_cpu = -1;
     spin_lock(&pcb_group_queue->lock);
     for (lock_node *entry = pcb_group_queue->head; entry; entry = entry->next)
     {
+        // A published thread stays in its original group. The saved address
+        // only filters live PCBs and cannot establish identity after reuse.
+        if (group_address && reinterpret_cast<uintptr_t>(entry->data) != group_address) continue;
         auto *process = static_cast<pcb_t>(entry->data);
         if (!process || !process->thread_queue) continue;
         spin_lock(&process->thread_queue->lock);
@@ -91,7 +95,7 @@ static void pipe_wake_live_waiter(tcb_t identity, size_t tid)
             break;
         }
         spin_unlock(&process->thread_queue->lock);
-        if (found) break;
+        if (found || group_address) break;
     }
     spin_unlock(&pcb_group_queue->lock);
     // Only the CPU index survives removal from the live task lists. Send
@@ -112,7 +116,7 @@ static void pipe_wake_waiters(task_block_list_t *list)
     {
         task_block_list_t *next = list->next;
         auto *waiter = reinterpret_cast<PipeWaiter *>(list);
-        pipe_wake_live_waiter(waiter->node.thread, waiter->tid);
+        pipe_wake_live_waiter(waiter->node.thread, waiter->tid, waiter->group_address);
         pipe_waiter_release(waiter);
         list = next;
     }
@@ -123,7 +127,7 @@ static PipeWaiter *pipe_prepare_waiter()
     tcb_t task = get_current_task();
     if (!task || task->task_level == TASK_IDLE_LEVEL) return NULL;
     auto *waiter = static_cast<PipeWaiter *>(malloc(sizeof(PipeWaiter)));
-    if (waiter) *waiter = {{NULL, task}, task->tid, 1};
+    if (waiter) *waiter = {{NULL, task}, task->tid, reinterpret_cast<uintptr_t>(task->parent_group), 1};
     return waiter;
 }
 

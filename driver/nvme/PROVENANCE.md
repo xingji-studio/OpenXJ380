@@ -21,10 +21,20 @@ error until controller reinitialization; the driver does not hide it with a
 later successful no-op.
 
 The command wait polls the DMA completion phase on each spin and checks
-controller status and the monotonic deadline every 256 spins. This bounds
-MMIO reads on the busy path. The pre-submit and post-completion fatal
-status checks, queue identity checks and 30-second timeout remain in force.
-The separate emergency polling path is unchanged. The driver derives PRP
+the monotonic deadline every 256 spins. On the polled I/O completion queue
+with at least 32 entries, it checks controller status every 2,048 spins
+while pending. Admin and smaller queues retain the 256-spin status check.
+The pre-submit and post-completion fatal status checks, queue identity checks
+and 30-second timeout remain in force.
+
+The serialized I/O path has at most one outstanding command. For queues of
+at least 32 entries, it returns completion slots to the controller every
+16 entries, at wrap and on command errors. This leaves room for the next
+completion even on non-power-of-two queues. Each command, including Flush,
+still waits for its own validated completion. Admin and small queues return
+every slot immediately. Emergency polling still publishes each head directly.
+
+The driver derives PRP
 entries from the physical base of its page-aligned contiguous bounce allocation.
 This shortcut applies only to driver-owned frames. Caller memory can be
 unaligned or scattered and is still copied through the bounce buffer.

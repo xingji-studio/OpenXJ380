@@ -1187,15 +1187,20 @@ bool WriteSession::overlay_read(void *context, uint64_t offset, void *output, Si
 
 void WriteSession::enable_large_writes()
 {
-    if (active_ && !failed_ && !tx_active_) write_capacity_ = journal_.enable_extended_updates();
+    if (!active_ || failed_ || tx_active_) return;
+    const bool ordinary = tx_capacity_ == Journal::kMaximumUpdates;
+    write_capacity_ = journal_.enable_extended_updates(ordinary);
+    // Orphan cleanup during open may already have checkpointed an in-place
+    // transaction. Leave its anchor intact and retain that protocol on refusal.
+    if (ordinary) journal_.enable_alternating_log();
 }
 
-int WriteSession::tx_begin(bool file_write)
+int WriteSession::tx_begin(unsigned write_limit)
 {
-    if (!active_) return -EINVAL;
+    if (!active_ || write_limit > write_capacity_) return -EINVAL;
     if (failed_ || journal_.failed()) return stop(-EIO);
     if (tx_active_) return -EBUSY;
-    tx_limit_ = file_write ? write_capacity_ : tx_capacity_;
+    tx_limit_ = write_limit ? write_limit : tx_capacity_;
     tx_count_ = 0;
     for (uint32_t i = 0; i < volume_.groups_; ++i) tx_dirty_[i] = 0;
     tx_active_ = true;
@@ -1687,18 +1692,21 @@ int WriteSession::pwrite(uint32_t number, uint64_t offset, const void *data, Siz
         Size amount = length - completed;
         uint64_t count = (position % size + amount - 1) / size + 1;
         bool old_overwrite = position <= inode.size && amount <= inode.size - position;
-        const bool extended = write_capacity_ > tx_capacity_;
-        const Size half = Size(write_capacity_ / 2) * size - position % size;
-        if (!old_overwrite || count >= write_capacity_)
+        // Keep overwrites (including sparse holes) on the previous bound.
+        const unsigned capacity = old_overwrite && write_capacity_ > Journal::kExtendedUpdates ?
+                                  Journal::kExtendedUpdates : write_capacity_;
+        const bool extended = capacity > tx_capacity_;
+        const Size half = Size((extended ? Journal::kExtendedUpdates : capacity) / 2) * size - position % size;
+        if (!old_overwrite || count >= capacity)
         {
             // On an opted-in VFS mount reserve a full ordinary transaction
             // for metadata. Keep the installer's independent bounds intact.
-            Size maximum = extended ? Size(write_capacity_ - tx_capacity_) * size - position % size : half;
+            Size maximum = extended ? Size(capacity - tx_capacity_) * size - position % size : half;
             if (amount > maximum) amount = maximum;
         }
         for (;;)
         {
-            error = tx_begin(true);
+            error = tx_begin(capacity);
             uint8_t *raw = nullptr;
             if (!error) error = tx_inode(number, raw);
             if (!error && position + amount > inode.size) error = tx_resize(number, raw, position + amount);
@@ -1719,7 +1727,17 @@ int WriteSession::pwrite(uint32_t number, uint64_t offset, const void *data, Siz
             if (!error) error = tx_commit();
             else tx_cancel();
             // ENOSPC and E2BIG precede device writes (including the journal
-            // ring capacity check). Retry the former 32-block bound first.
+            // ring capacity check). Try the previous 48-block growth size
+            // before continuing through its existing smaller retries.
+            if (capacity > Journal::kExtendedUpdates && (error == -E2BIG || error == -ENOSPC))
+            {
+                Size previous = Size(Journal::kExtendedUpdates - tx_capacity_) * size - position % size;
+                if (amount > previous)
+                {
+                    amount = previous;
+                    continue;
+                }
+            }
             if (extended && (error == -E2BIG || error == -ENOSPC) && amount > half)
             {
                 amount = half;

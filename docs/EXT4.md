@@ -90,14 +90,14 @@ See [the package contract](INSTALLER_PACKAGES.md).
   A sealed descriptor may share the first request with adjacent log images.
   Only the images are escaped and counted as payload. The descriptor and all
   images still precede the pre-commit flush.
-  After a durable commit, the writer sorts up to 64 home block indices to
+  After a durable commit, the writer sorts up to 112 home block indices to
   gather adjacent targets, leaving the descriptor and image order intact.
   A synthetic 16-image contiguous commit drops from 37 write requests to seven.
   Direct journal commits use six flush barriers by default. A WriteSession
   can retain the replayable log after flushing the home checkpoint, saving
-  the final clear until sync, close or the next commit. Normally this takes
-  five barriers. A 64-bit mask tracks durable commit headers at each image
-  count. A shorter transaction leaves higher slots intact. A longer one
+  the final clear until sync, close or the next commit. An in-place commit
+  normally takes five barriers. Two 64-bit words track durable commit headers
+  at each image count. A shorter transaction leaves higher slots intact. A longer one
   overwrites lower slots, removing them from the mask. When an older header
   survives at the required slot, it already marks an incomplete tail. This
   case takes four barriers, for the new anchor, log, commit and home
@@ -105,11 +105,30 @@ See [the package contract](INSTALLER_PACKAGES.md).
   the immediately preceding header survives in the mask. This keeps all
   tracked headers within the signed sequence comparison range. Open, recovery
   and sync discard the mask. Every unknown slot still requires a durable
-  zero before log data. Before writing the anchor, the writer requires room for a
-  stop record after the commit so recovery never has to consume the entire
+  zero before in-place log data. Before writing the anchor, the writer requires
+  room for a stop record after the commit so recovery never consumes the entire
   ring. A request that would fill the ring returns `-E2BIG` without any I/O.
   A failed device command still blocks further commits.
-  During normal validation, reads of fields in the active transaction copy
+- Ordinary 4 KiB VFS mounts with a clean journal, a 112-image capacity,
+  deferred clearing and multi-block transfers can alternate between two
+  disjoint 115-block runs at logical blocks 2 and 117. This requires
+  `s_first=1` and at least 231 usable log blocks. Smaller logs, active
+  checkpoints left by mount-time orphan cleanup and installer sessions
+  retain the in-place path. Both protocols use the same JBD2 reader.
+  The inactive run receives a descriptor, its images, a blank commit slot
+  and a separate blank scan terminator. After flushing these, the writer
+  publishes the new anchor and commit record and flushes both. They may
+  reach the device in either order. The old anchor can only replay the
+  previous, already checkpointed run. The new anchor sees a complete log
+  or an uncommitted tail. A third flush makes the home checkpoint durable.
+  Sync and close still publish an empty log.
+  Older writers use logical block 1. Check this slot once per session and
+  leave it blank. If an old descriptor extends beyond the first 512 bytes,
+  clear and flush its tail while retaining the old header. Only then clear
+  the header with the first prepared run. This extra one-time barrier lets
+  an older writer recover even if power fails during the transition and
+  again immediately after it republishes `s_start=1`.
+- During normal validation, reads of fields in the active transaction copy
   only the requested range. The validator reuses its descriptor buffer to
   hold one verified inode allocation bitmap and remembers the inode table
   location for that group. This cache lasts for one immutable transaction
@@ -144,15 +163,18 @@ See [the package contract](INSTALLER_PACKAGES.md).
 - The default journal transaction contains at most 16 block after-images,
   including data, inode tables, bitmaps, group descriptors and the superblock.
   On writable VFS mounts, regular file writes can use up to 64 after-images
-  when 4 KiB blocks and at least 67 usable journal slots are available. A
-  growing file can then commit up to 192 KiB of aligned data at once, leaving
-  16 slots for metadata. If the request exceeds the available space or the
-  metadata budget, the writer first retries with at most 32 data blocks.
-  It retains the ordinary eight-block limit for low-space retries and the
-  single-block fallback for oversized transactions. Large writes may return
-  a committed prefix. The syscall buffer holds up to two such transactions
-  and falls back to 128 or 64 KiB under memory pressure. User copies retain
-  their 128 KiB fault boundaries when the larger buffer is available.
+  with 4 KiB blocks and at least 67 usable journal slots. At 115 usable slots,
+  writes extending a regular file can use up to 112 after-images. Both limits
+  reserve 16 slots for growth metadata, leaving 192 or 384 KiB of aligned
+  data per transaction. Overwrites within EOF, including sparse holes, keep
+  the 64-image ceiling. The extra 48 images and update descriptors cost
+  192 KiB plus 768 bytes per x86-64 writer workspace, including offline workspaces.
+  The writer retries a failed 96-block growth attempt at up to 48 then 32
+  data blocks when space or transaction capacity is insufficient. It retains
+  the eight-block low-space retry and the single-block fallback for oversized
+  transactions. Large writes may return a committed prefix. The 384 KiB
+  syscall buffer falls back to 128 or 64 KiB under memory pressure. User
+  copies retain their 128 KiB fault boundaries with the larger buffer.
   For regular files on writable 4 KiB volumes, `stat` and `statx` recommend
   8 KiB buffered I/O so that stdio can write two blocks in a single transaction.
   This leaves `statfs` geometry, the VFS block size and 512-byte `st_blocks`
@@ -173,7 +195,7 @@ See [the package contract](INSTALLER_PACKAGES.md).
   batches. Native recovery accepts the larger supported records even when
   the current session uses the default limit. Commit barriers and checkpoint
   ordering are independent of the transaction size. Linux and native
-  recovery tests cover 17-, 33- and 64-image commits, including escaped data.
+  recovery tests cover 17-, 33-, 64-, 65- and 112-image commits, including escaped data.
 - Growth may create sparse holes. Partial-block shrink/extension clears stale
   tail bytes; newly allocated blocks are initialized before publication.
 - An open file survives unlink or rename replacement with its inode identity and
@@ -741,9 +763,13 @@ kernel stops after a real device flush makes a growth transaction's commit
 durable, before checkpointing it. Host SIGKILL leaves old home data and a pending
 journal. Linux replays one independent copy; the native driver cold-boots the
 original. Both recover the exact new bytes, sparse hole, size, uid/gid and mode,
-then finish with a clean filesystem and no pending orphan. These latest runs
-include the final root/user-syscall integration fixes. Injected stop hooks and
-temporary test ELFs are confined to disposable test fixtures.
+then finish with a clean filesystem and no pending orphan. With alternating
+runs, the fixture verifies the first post-sync anchor at logical block 2 and
+an empty block 1 on the interrupted disk. The test kernel reports the return
+value of filesystem cleanup synchronously through QEMU debugcon because
+firmware power-off can truncate queued serial output. Both controllers passed
+with `--accel kvm`. The default accelerator remains TCG. Injected stop hooks
+and temporary test ELFs are confined to disposable test fixtures.
 
 The clock/CREATE production hybrid GUI disk passed a 549-second AHCI OOBE/login session,
 seven file-manager launches, settings changes, ordinary text creation/rewrite and

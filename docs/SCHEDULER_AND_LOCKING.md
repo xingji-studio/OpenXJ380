@@ -736,8 +736,11 @@ interruption after a partial large write returns the bytes already written.
 Every wait return withdraws its still-linked record under the pipe lock. The
 caller and the published/detached list hold separate private references: an
 unrelated wake can let the caller return before a detached waker finishes.
-Release both references outside metadata locks, and retain numeric task
-identity validation on the waker. Capture the CPU index only on a successful
+Release both references outside metadata locks. A published thread remains
+in its original process group. Use the saved group address only to filter
+the live PCB list under its lock. Without a group, scan all live processes.
+Never dereference a saved address or skip the thread address and TID checks
+under the live thread queue lock. Capture the CPU index only on a successful
 WAIT-to-START transition. Drop both task-list locks before requesting remote
 rescheduling and never reuse the unpinned task pointer at that point.
 Never retain one new wait record per wake.

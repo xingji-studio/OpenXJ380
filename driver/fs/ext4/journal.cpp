@@ -156,7 +156,7 @@ int Journal::write_updates(const BlockUpdate *updates, unsigned count, bool log,
     // Once the commit is durable, all home blocks can be written in any
     // order before the checkpoint flush. Group adjacent targets without
     // changing descriptor order, transaction validation or caller storage.
-    uint8_t order[kExtendedUpdates];
+    uint8_t order[kGrowthUpdates];
     const bool sort_home = !log && limit > 1;
     if (sort_home)
     {
@@ -178,12 +178,14 @@ int Journal::write_updates(const BlockUpdate *updates, unsigned count, bool log,
     // The descriptor and its log images share one durability barrier. Include
     // the sealed descriptor in the first run, but never escape it as payload.
     const unsigned prefix = log ? 1 : 0;
-    const unsigned total = count + prefix;
+    // In the inactive run, prepare a blank commit slot and a separate
+    // scan terminator. Neither belongs to the descriptor's payload.
+    const unsigned total = count + prefix + (log && alternating_ ? 2 : 0);
     for (unsigned first = 0; first < total;)
     {
         auto target = [&](unsigned index) -> uint64_t
         {
-            return log ? mapping_[advance(first_, index)] : update(index).block;
+            return log ? mapping_[advance(start_, index)] : update(index).block;
         };
         uint64_t physical = target(first);
         unsigned run = 1;
@@ -192,10 +194,18 @@ int Journal::write_updates(const BlockUpdate *updates, unsigned count, bool log,
         while (run < limit && run < total - first && target(first + run) == physical + run) ++run;
         const unsigned descriptor = first == 0 ? prefix : 0;
         if (descriptor && buffer != single) copy(buffer, single, device_.block_size);
+        unsigned payload = 0;
         for (unsigned i = descriptor; i < run; ++i)
         {
             uint8_t *image = buffer + i * device_.block_size;
-            copy(image, update(first + i - prefix).bytes, device_.block_size);
+            unsigned index = first + i - prefix;
+            if (index >= count)
+            {
+                zero(image, device_.block_size);
+                continue;
+            }
+            ++payload;
+            copy(image, update(index).bytes, device_.block_size);
             if (log && big32(image) == kMagic) zero(image, 4);
         }
         int error = store_run(physical, buffer, run);
@@ -204,7 +214,7 @@ int Journal::write_updates(const BlockUpdate *updates, unsigned count, bool log,
         {
             uint64_t &bytes = log ? device_.performance->log_data_bytes_succeeded :
                                     device_.performance->checkpoint_data_bytes_succeeded;
-            bytes += uint64_t(run - descriptor) * device_.block_size;
+            bytes += uint64_t(payload) * device_.block_size;
         }
         first += run;
     }
@@ -303,8 +313,9 @@ bool Journal::find_recovery_image(void *context, uint64_t block, unsigned &index
 int Journal::open(const JournalDevice &device)
 {
     ready_ = failed_ = false;
-    checkpointed_slots_ = 0;
-    start_ = sequence_ = first_ = maximum_ = 0;
+    checkpointed_slots_ = {};
+    alternating_ = compatibility_slot_ready_ = false;
+    checkpointed_start_ = start_ = sequence_ = first_ = maximum_ = 0;
     checksum_version_ = 0;
     wide_ = false;
     if (!device.read || !device.write || !device.flush || !device.map ||
@@ -372,17 +383,37 @@ int Journal::open(const JournalDevice &device)
     return 0;
 }
 
-unsigned Journal::enable_extended_updates()
+unsigned Journal::enable_extended_updates(bool large_growth)
 {
     // Leave room for the descriptor, commit and one terminating slot.
     // Recovery rejects a scan that consumes the whole ring without a stop.
     if (!usable()) return 0;
+    if (alternating_) return device_.maximum_updates;
+    // The largest tag format uses 16 bytes per image, with one UUID,
+    // a 12-byte descriptor header and a 4-byte checksum trailer.
+    static_assert(12 + 16 + kGrowthUpdates * 16 + 4 <= 4096, "growth must fit one descriptor");
     if (device_.workspace && device_.block_size == 4096 && maximum_ - first_ >= kExtendedUpdates + 3)
-        device_.maximum_updates = kExtendedUpdates;
+        device_.maximum_updates = large_growth && maximum_ - first_ >= kGrowthUpdates + 3 ?
+                                  kGrowthUpdates : kExtendedUpdates;
     return device_.maximum_updates;
 }
 
-int Journal::clear(uint64_t retained_slots)
+bool Journal::enable_alternating_log()
+{
+    // The old writer always starts at first_. Reserve that block as a
+    // blank descriptor for a subsequent mount by an older kernel. The two
+    // starts (2 and 117) differ only in the low byte of the big-endian
+    // anchor, including transitions from the empty anchor at zero.
+    if (!usable() || start_) return false;
+    if (alternating_) return true;
+    if (checkpointed_start_ || !device_.defer_checkpoint_clear ||
+        device_.maximum_updates != kGrowthUpdates || transfer_limit() < 2 ||
+        first_ != 1 || maximum_ - first_ < 1 + 2 * kRunBlocks) return false;
+    alternating_ = true;
+    return true;
+}
+
+int Journal::clear(const CheckpointSlots *retained_slots)
 {
     put32(super_ + 0x1c, 0);
     put32(super_ + 0x18, sequence_ + 1U);
@@ -390,14 +421,15 @@ int Journal::clear(uint64_t retained_slots)
     // Deferred clearing is valid only after a durable home checkpoint. The
     // old on-disk anchor still names a complete transaction, so replay after a
     // crash is idempotent. sync() publishes this cached empty superblock;
-    // another commit publishes its new sequence before reusing any log blocks.
+    // a subsequent commit never overwrites the run still named on disk.
     int result = retained_slots ? 0 : store(mapping_[0], super_);
     if (!result && !retained_slots) result = barrier();
     if (!result)
     {
-        start_ = 0;
         ++sequence_;
-        checkpointed_slots_ = retained_slots;
+        checkpointed_start_ = retained_slots ? start_ : 0;
+        checkpointed_slots_ = retained_slots ? *retained_slots : CheckpointSlots{};
+        start_ = 0;
     }
     return result;
 }
@@ -407,9 +439,70 @@ int Journal::sync()
     if (!ready_) return -EINVAL;
     if (failed_) return -EIO;
     if (start_) return -EBUSY;
-    int result = checkpointed_slots_ ? store(mapping_[0], super_) : 0;
-    checkpointed_slots_ = 0;
+    int result = checkpointed_start_ ? store(mapping_[0], super_) : 0;
+    checkpointed_start_ = 0;
+    checkpointed_slots_ = {};
     if (!result) result = barrier();
+    return result;
+}
+
+int Journal::prepare_in_place(unsigned count, uint8_t *block, CheckpointSlots &retained)
+{
+    // This path overwrites the preceding transaction. Publish the new
+    // sequence before reusing any of its blocks.
+    static_assert(kGrowthUpdates <= 128, "one bit per commit slot");
+    const unsigned word = (count - 1) / 64;
+    const uint64_t slot = 1ULL << ((count - 1) % 64);
+    const bool older_commit = (checkpointed_slots_.words[word] & slot) != 0;
+    // A single descriptor at first_ plus count images overwrites every
+    // shorter transaction's slot. Retain only untouched higher slots. Drop
+    // older history every quarter of the TID space, including wrap, so
+    // scan()'s signed sequence comparison never approaches a half-range.
+    retained.words[word] = slot;
+    if ((sequence_ & 0x3fffffffU) != 0x3fffffffU)
+    {
+        retained.words[word] |= checkpointed_slots_.words[word] & ~(slot | (slot - 1));
+        if (!word) retained.words[1] = checkpointed_slots_.words[1];
+    }
+    checkpointed_slots_ = {};
+    int result = store(mapping_[0], super_);
+    if (!result) result = barrier();
+    // An intact older commit terminates an incomplete tail, even after
+    // intervening shorter transactions. An escaped data image need not be
+    // all zero and cannot serve as that terminator. Clear every unknown slot.
+    if (!result && !older_commit)
+    {
+        zero(block, device_.block_size);
+        result = store(mapping_[advance(first_, count + 1)], block);
+        if (!result) result = barrier();
+    }
+    return result;
+}
+
+int Journal::prepare_compatibility_slot(uint8_t *block)
+{
+    // An older writer publishes start=1 before replacing that descriptor.
+    // If it also loses power, its recovery must find an older header or an
+    // entirely blank block. Keep the header until any old tail is durably
+    // zero, even if only the first sector of our final clear reaches disk.
+    constexpr unsigned sector = 512;
+    int result = fetch(mapping_[first_], block);
+    if (result) return result;
+    if (!all_zero(block + sector, device_.block_size - sector))
+    {
+        zero(block + sector, device_.block_size - sector);
+        result = store(mapping_[first_], block);
+        if (!result) result = barrier();
+        if (result) return result;
+    }
+    if (!all_zero(block, sector))
+    {
+        zero(block, sector);
+        result = store(mapping_[first_], block);
+    }
+    // The first prepare barrier covers this clear. Neither run nor sync
+    // reuses the slot, and any failure prevents further commits until open.
+    if (!result) compatibility_slot_ready_ = true;
     return result;
 }
 
@@ -444,33 +537,18 @@ int Journal::commit(const BlockUpdate *updates, unsigned count)
         if (!device_.validate_transaction(device_.context, transaction)) return failed_ ? -EIO : -EOPNOTSUPP;
     }
     uint8_t block[4096];
-    // Persist the log anchor before any transaction records. The filesystem
-    // caller must already have persisted its RECOVER bit before calling us.
+    // RECOVER is already durable. With two runs, the preceding anchor
+    // still names an intact, checkpointed transaction and a blank stop.
+    // Its scan cannot reach any part of the run being prepared.
     start_ = first_;
+    if (alternating_)
+        start_ = first_ + 1 + (checkpointed_start_ == first_ + 1 ? kRunBlocks : 0);
     put32(super_ + 0x1c, start_);
     seal_super();
-    static_assert(kExtendedUpdates <= 64, "one bit per commit slot");
-    const uint64_t slot = 1ULL << (count - 1);
-    const bool older_commit = (checkpointed_slots_ & slot) != 0;
-    // A single descriptor at first_ plus count images overwrites every
-    // shorter transaction's slot. Retain only untouched higher slots. Drop
-    // older history every quarter of the TID space, including wrap, so
-    // scan()'s signed sequence comparison never approaches a half-range.
-    uint64_t retained = slot;
-    if ((sequence_ & 0x3fffffffU) != 0x3fffffffU)
-        retained |= checkpointed_slots_ & ~(slot | (slot - 1));
-    checkpointed_slots_ = 0;
-    int result = store(mapping_[0], super_);
-    if (!result) result = barrier();
-    // An intact older commit terminates an incomplete tail, even after
-    // intervening shorter transactions. An escaped data image need not be
-    // all zero and cannot serve as that terminator. Clear every unknown slot.
-    if (!result && !older_commit)
-    {
-        zero(block, device_.block_size);
-        result = store(mapping_[advance(first_, count + 1)], block);
-        if (!result) result = barrier();
-    }
+    CheckpointSlots retained = {};
+    int result = 0;
+    if (!alternating_) result = prepare_in_place(count, block, retained);
+    else if (!compatibility_slot_ready_) result = prepare_compatibility_slot(block);
     zero(block, device_.block_size);
     header(block, kDescriptor, sequence_);
     uint32_t position = 12;
@@ -521,17 +599,22 @@ int Journal::commit(const BlockUpdate *updates, unsigned count)
     if (checksum_version_) seal_block(block, device_.block_size - 4);
     if (!result) result = write_updates(updates, count, true, block);
     if (!result) result = barrier();
+    // The new descriptor, images, empty commit slot and stop are durable.
+    // Anchor and commit can now reach media in either order. The old
+    // anchor sees only the previous run, the new one sees an incomplete
+    // tail or the complete transaction. Flush both before any home write.
+    if (!result && alternating_) result = store(mapping_[0], super_);
     if (!result)
     {
         zero(block, device_.block_size);
         header(block, kCommit, sequence_);
         if (checksum_version_) seal_block(block, 16);
-        result = store(mapping_[advance(first_, count + 1)], block);
+        result = store(mapping_[advance(start_, count + 1)], block);
     }
     if (!result) result = barrier();
     if (!result) result = write_updates(updates, count, false, block);
     if (!result) result = barrier();
-    if (!result) result = clear(device_.defer_checkpoint_clear ? retained : 0);
+    if (!result) result = clear(device_.defer_checkpoint_clear ? &retained : nullptr);
     if (!result && device_.performance)
     {
         auto &performance = *device_.performance;

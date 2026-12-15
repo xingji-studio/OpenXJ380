@@ -49,8 +49,8 @@ struct SmallFileCreate
 // place the large WriteSession or its workspace on a kernel/interrupt stack.
 struct WriteWorkspace
 {
-    uint8_t blocks[Journal::kExtendedUpdates][4096];
-    BlockUpdate updates[Journal::kExtendedUpdates];
+    uint8_t blocks[Journal::kGrowthUpdates][4096];
+    BlockUpdate updates[Journal::kGrowthUpdates];
     AttributeChange attribute_changes[Journal::kExtendedUpdates];
     SmallFileCreate small_files[SmallFileCreate::kMaximumFiles];
     uint32_t small_inodes[SmallFileCreate::kMaximumFiles];
@@ -61,7 +61,8 @@ struct WriteWorkspace
 
 // Bounded journaled mutations. Ordinary transactions have sixteen complete
 // after-images. A fresh 4 KiB importer can opt into sixty-four for all
-// operations. A mounted filesystem may request that limit for pwrite only.
+// operations. A mounted filesystem can opt into 64 for pwrite and 112 for
+// file growth, subject to the usable journal length.
 // A large pwrite may commit a prefix and report partial progress.
 // Mapping nodes, allocation metadata, file bytes and inode changes share the
 // same transaction. Caller-owned storage must remain in task/heap context.
@@ -177,7 +178,7 @@ private:
     uint32_t bitmap_group_;
     uint32_t first_inode_;
     bool verifying_journal_;
-    uint64_t tx_blocks_[Journal::kExtendedUpdates];
+    uint64_t tx_blocks_[Journal::kGrowthUpdates];
     unsigned tx_capacity_;
     unsigned write_capacity_;
     unsigned tx_limit_;
@@ -233,7 +234,7 @@ private:
     int tx_create(uint32_t parent, const char *name, uint16_t mode, uint32_t uid, uint32_t gid,
                   uint64_t seconds, uint32_t &number, uint8_t *&raw);
     int tx_set_attributes(uint32_t number, const AttributeUpdate &update, uint64_t seconds);
-    int tx_begin(bool file_write = false);
+    int tx_begin(unsigned write_limit = 0);
     void tx_cancel();
     int tx_edit(uint64_t block, uint8_t *&data, bool zero = false);
     int tx_read(uint64_t block, uint8_t *output);

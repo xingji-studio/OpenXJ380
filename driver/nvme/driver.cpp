@@ -97,9 +97,9 @@ int NVMEConfigureSQ(NVME_CONTROLLER *ctrl, NVME_SUBMISSION_QUEUE *sq, uint32_t i
 // Controller enable/disable uses CAP.TO; ordinary I/O gets a bounded 30s
 // deadline. These waits use the monotonic HPET clock, including during boot.
 static constexpr uint64_t kCommandTimeoutNs = 30000000000ULL;
-// Check the DMA phase every spin. Space out the slow status-register access
-// (a VM exit on KVM) and deadline check even when a command is still pending.
-static constexpr unsigned kCommandStatusPollSpins = 256;
+static constexpr unsigned kDeadlinePollSpins = 256;
+static constexpr unsigned kIoStatusPollSpins = 8 * kDeadlinePollSpins;
+static constexpr unsigned kCompletionBatch = 16;
 
 static bool nvme_status_success(uint16_t status)
 {
@@ -161,6 +161,11 @@ NVME_COMPLETION_QUEUE_ENTRY NVMEWaitingCMD(NVME_SUBMISSION_QUEUE *sq, NVME_SUBMI
 
     NVME_COMPLETION_QUEUE *cq = sq->ICQ;
     uint64_t start = nanoTime();
+    // The only I/O queue is polled with interrupts disabled at creation,
+    // with one command outstanding. Never hold more than half the CQ, even
+    // on a controller whose advertised depth is not a power of two.
+    const bool batch = cq->COM.ID && cq->COM.MSK + 1U >= 2 * kCompletionBatch;
+    const unsigned status_interval = batch ? kIoStatusPollSpins : kDeadlinePollSpins;
     // The phase lives in DMA-coherent memory. Poll it directly between
     // controller-status reads, which otherwise serialize every spin on MMIO.
     // Always check fatal status both before submission and after completion.
@@ -168,9 +173,10 @@ NVME_COMPLETION_QUEUE_ENTRY NVMEWaitingCMD(NVME_SUBMISSION_QUEUE *sq, NVME_SUBMI
     while ((__atomic_load_n(&cq->CQE[cq->COM.HAD].STS, __ATOMIC_ACQUIRE) & 1U) != cq->COM.PHA)
     {
         cpu_relax();
-        if (++spins < kCommandStatusPollSpins) continue;
-        spins = 0;
-        if ((ctrl->CAP->CST & NVME_CSTS_FATAL) || nanoTime() - start >= kCommandTimeoutNs)
+        if (++spins % kDeadlinePollSpins) continue;
+        const bool check_status = spins == status_interval;
+        if (check_status) spins = 0;
+        if ((check_status && (ctrl->CAP->CST & NVME_CSTS_FATAL)) || nanoTime() - start >= kCommandTimeoutNs)
         {
             write_serial_string("NVME: command failed or timed out; controller taken offline\n");
             return nvme_transport_error(ctrl);
@@ -187,8 +193,14 @@ NVME_COMPLETION_QUEUE_ENTRY NVMEWaitingCMD(NVME_SUBMISSION_QUEUE *sq, NVME_SUBMI
     uint16_t next = (cq->COM.HAD + 1) % (cq->COM.MSK + 1ULL);
     if (next < cq->COM.HAD) cq->COM.PHA ^= 1;
     cq->COM.HAD = next;
-    __atomic_thread_fence(__ATOMIC_RELEASE);
-    *(volatile uint32_t *)cq->COM.DBL = cq->COM.HAD;
+    // A CQ doorbell releases slots, it does not acknowledge durability.
+    // Publish at each batch boundary (including wrap) and on device errors.
+    // Admin and small queues always publish immediately.
+    if (!batch || next % kCompletionBatch == 0 || !nvme_status_success(completed.STS))
+    {
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        *(volatile uint32_t *)cq->COM.DBL = next;
+    }
     return completed;
 }
 

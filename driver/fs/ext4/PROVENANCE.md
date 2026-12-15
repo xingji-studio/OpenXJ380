@@ -263,15 +263,21 @@ read submission size without adding read-ahead, dirty writeback or dependencies.
 The VFS adapter retains its existing error return and operation-mutex boundary.
 
 Journal checkpoint clearing may be deferred by the guarded WriteSession until
-explicit sync or replacement by the next transaction. Every successful commit
-still persists its log anchor, future-commit invalidation, log payload, commit
-record and home checkpoint in that order. Only the already checkpointed log's
-empty-superblock publication is combined with sync. Retained logs remain valid
+explicit sync or replacement by the next transaction. In-place commits persist
+the anchor before reusing log blocks and invalidate any unknown commit slot
+before writing the payload. On eligible 4 KiB VFS volumes, two disjoint runs
+instead allow the inactive descriptor, images, blank commit slot and scan
+terminator to be flushed together before publishing the anchor and commit.
+The writer leaves the original start slot blank for older kernels, clearing
+any multi-sector descriptor tail durably before its header. Both paths flush
+the commit before writing home blocks and flush the home checkpoint before
+acknowledging the transaction. Retained logs remain valid
 JBD2 replay inputs; sync and close publish a durable empty journal before the
 filesystem recovery bit can be cleared. This is original first-party code
 based on the public journal format documentation above, with no imported
 implementation or dependency. Crash-prefix tests cover consecutive shorter
-transactions, sequence wrap, checksums, acknowledged home data and failed sync.
+transactions, reordered anchor and commit writes, interrupted transitions
+between writers, sequence wrap, checksums, acknowledged home data and failed sync.
 
 The create adapter now reads the calling task's creation mask through the
 first-party task filesystem context API. Explicit VFS modes and the no-process
