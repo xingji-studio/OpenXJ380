@@ -413,17 +413,13 @@ int socket_open(int domain, int type, int protocol)
         return ret;
     }
 
-    printk("socketfs: open domain=%d type=%d protocol=%d create=%p\n",
-           domain, type, protocol, provider.create);
-
     void *impl = NULL;
     ret = provider.create(domain, type, protocol, &impl);
     if (ret < 0) {
-        printk("socketfs: provider create failed ret=%d\n", ret);
+        printk("socketfs: provider create failed domain=%d type=%d protocol=%d ret=%d\n",
+               domain, type, protocol, ret);
         return ret;
     }
-
-    printk("socketfs: provider create ok impl=%p\n", impl);
     return socketfs_alloc_fd_with_provider(impl, 0, &provider);
 }
 
@@ -640,6 +636,19 @@ ssize_t socket_write(vfs_node_t node, const void *buffer, size_t size)
     return handle->provider.write(handle->socket, buffer, size, node->flags);
 }
 
+static uint64_t socketfs_message_flags(const socketfs_handle_t *handle, uint64_t status, uint64_t flags)
+{
+    if (handle->provider.create == unix_create) return status | flags;
+    // Linux MSG_PEEK shares bit 1 with O_RDWR. Netlink interprets Linux flags
+    // directly, while the Internet provider uses the lwIP flag definitions.
+    status &= O_NONBLOCK;
+    if (handle->provider.create == route_netlink_provider.create) return status | flags;
+    constexpr uint64_t linux_peek = 0x02, linux_dontwait = 0x40;
+    if (flags & linux_peek) status |= MSG_PEEK;
+    if (flags & linux_dontwait) status |= O_NONBLOCK;
+    return status;
+}
+
 ssize_t socket_recvfrom(int fd, void *buffer, size_t size, uint64_t flags, struct sockaddr *addr, socklen_t *addrlen)
 {
     fd_file_handle *fd_handle = NULL;
@@ -652,12 +661,11 @@ ssize_t socket_recvfrom(int fd, void *buffer, size_t size, uint64_t flags, struc
         return -EBADF;
     }
     if (!socketfs_accessible(handle)) return -EACCES;
-    socketfs_sync_flags(handle, fd_handle->node->flags);
-    uint64_t io_flags = fd_handle->node->flags;
-    // Linux MSG_PEEK shares bit 1 with O_RDWR. Keep the open-description access
-    // mode separate for route queries, which interpret Linux message flags.
-    if (handle->provider.create == route_netlink_provider.create) io_flags &= O_NONBLOCK;
-    return handle->provider.recvfrom(handle->socket, buffer, size, io_flags | flags, addr, addrlen);
+    uint64_t status = fd_handle->node->flags;
+    // MSG_DONTWAIT applies only to this call, including on a duplicated fd.
+    socketfs_sync_flags(handle, status);
+    return handle->provider.recvfrom(handle->socket, buffer, size, socketfs_message_flags(handle, status, flags),
+                                     addr, addrlen);
 }
 
 ssize_t socket_sendto(int fd, const void *buffer, size_t size, uint64_t flags,
@@ -673,8 +681,10 @@ ssize_t socket_sendto(int fd, const void *buffer, size_t size, uint64_t flags,
         return -EBADF;
     }
     if (!socketfs_accessible(handle)) return -EACCES;
-    socketfs_sync_flags(handle, fd_handle->node->flags);
-    return handle->provider.sendto(handle->socket, buffer, size, fd_handle->node->flags | flags, addr, addrlen);
+    uint64_t status = fd_handle->node->flags;
+    socketfs_sync_flags(handle, status);
+    return handle->provider.sendto(handle->socket, buffer, size, socketfs_message_flags(handle, status, flags),
+                                   addr, addrlen);
 }
 
 int socket_apply_flags(vfs_node_t node, uint64_t flags)

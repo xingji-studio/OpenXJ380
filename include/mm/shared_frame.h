@@ -7,6 +7,9 @@
 // PTEs hold separate registry references; only the last registry release frees
 // the allocator reference. This avoids changing the allocator's legacy counters.
 uint64_t shared_frame_allocate();
+// Transfer an exclusively owned, previously unregistered 4 KiB frame to
+// the registry. On failure the caller retains its allocator reference.
+bool shared_frame_adopt(uint64_t physical);
 bool shared_frame_retain(uint64_t physical);
 void shared_frame_release(uint64_t physical);
 uint64_t shared_frame_references(uint64_t physical);

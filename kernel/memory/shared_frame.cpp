@@ -19,7 +19,8 @@ struct SharedFrame
 
 // GPU staging buffers and file-backed mappings can keep thousands of frames
 // live. Spread page numbers out to keep lookups short with IRQs masked.
-constexpr size_t bucket_count = 4096;
+// Several Electron images can each contribute tens of thousands of pages.
+constexpr size_t bucket_count = 65536;
 SharedFrame *buckets[bucket_count];
 spin_t registry_lock = SPIN_INIT;
 
@@ -38,11 +39,18 @@ SharedFrame **find(uint64_t physical)
 
 uint64_t shared_frame_allocate()
 {
-    auto *entry = static_cast<SharedFrame *>(malloc(sizeof(SharedFrame)));
-    if (!entry) return 0;
     uint64_t physical = alloc_frames(1);
-    if (!physical) { free(entry); return 0; }
+    if (!physical) return 0;
     memset(phys_to_virt(physical), 0, PAGE_SIZE);
+    if (shared_frame_adopt(physical)) return physical;
+    free_frame(physical);
+    return 0;
+}
+
+bool shared_frame_adopt(uint64_t physical)
+{
+    auto *entry = static_cast<SharedFrame *>(malloc(sizeof(SharedFrame)));
+    if (!entry) return false;
     entry->physical = physical;
     entry->references = 1;
     entry->writeback = NULL;
@@ -54,7 +62,7 @@ uint64_t shared_frame_allocate()
     entry->next = bucket;
     bucket = entry;
     spin_unlock(&registry_lock);
-    return physical;
+    return true;
 }
 
 bool shared_frame_retain(uint64_t physical)

@@ -480,7 +480,8 @@ static bool zero_user_elf_range(page_directory_t *directory, uint64_t address, u
 }
 
 static int load_user_elf_image(ElfImageReader &image, pcb_t group, const char *name,
-                               uint64_t dyn_base, loaded_user_elf_t *out, bool native_image = false)
+                               uint64_t dyn_base, loaded_user_elf_t *out, bool native_image = false,
+                               bool linux_image = false)
 {
     if (group == NULL || out == NULL) return -EINVAL;
 
@@ -588,11 +589,13 @@ static int load_user_elf_image(ElfImageReader &image, pcb_t group, const char *n
 
     // Linux PT_LOAD entries are ordered by virtual address. A relocated
     // dynamic table can be far from the text, with room for the interpreter
-    // in between. Only adjacent or overlapping pages belong to the same VMA.
+    // in between. Split Linux VMAs at permission changes so fork can retain
+    // immutable text without sharing a writable data page with the child.
     struct LoadRange
     {
         uint64_t start, end, mapped_end;
         vma_t *vma;
+        unsigned permissions;
     };
     struct ImageMapping
     {
@@ -617,7 +620,7 @@ static int load_user_elf_image(ElfImageReader &image, pcb_t group, const char *n
             }
             free(ranges);
         }
-    } mapping{group, (LoadRange *)malloc(sizeof(LoadRange) * ehdr->e_phnum)};
+    } mapping{group, (LoadRange *)malloc(sizeof(LoadRange) * 2 * ehdr->e_phnum)};
     if (!mapping.ranges) return -ENOMEM;
     if (native_image)
     {
@@ -626,28 +629,52 @@ static int load_user_elf_image(ElfImageReader &image, pcb_t group, const char *n
             vma_find_intersection(&group->vma_manager, load_start, load_end) != NULL) return -ENOEXEC;
         for (uint64_t address = load_start; address < load_end; address += PAGE_SIZE)
             if (translate_address(group->pagedir, address)) return -EEXIST;
-        mapping.ranges[mapping.count++] = {load_start, load_end, load_start, nullptr};
+        mapping.ranges[mapping.count++] = {load_start, load_end, load_start, nullptr, PF_R | PF_W | PF_X};
     }
     else
     {
+        // Sweep the at most 2 * phnum page boundaries in address order.
+        // A segment can start on the previous segment's last page. Only that
+        // overlap receives the union of their permissions.
+        uint64_t cursor = load_start, covered = 0, writable = 0, executable = 0;
+        auto emit_until = [&](uint64_t limit)
+        {
+            while (cursor < limit && cursor < covered)
+            {
+                uint64_t end = min(limit, covered);
+                unsigned permissions = PF_R;
+                if (cursor < writable)
+                {
+                    permissions |= PF_W;
+                    end = min(end, writable);
+                }
+                if (cursor < executable)
+                {
+                    permissions |= PF_X;
+                    end = min(end, executable);
+                }
+                if (mapping.count && mapping.ranges[mapping.count - 1].end == cursor &&
+                    mapping.ranges[mapping.count - 1].permissions == permissions)
+                    mapping.ranges[mapping.count - 1].end = end;
+                else
+                    mapping.ranges[mapping.count++] = {cursor, end, cursor, nullptr, permissions};
+                cursor = end;
+            }
+            cursor = limit;
+        };
         for (int i = 0; i < ehdr->e_phnum; ++i)
         {
             if (phdrs[i].p_type != PT_LOAD) continue;
             uint64_t address = load_bias + phdrs[i].p_vaddr;
             uint64_t start = PADDING_DOWN(address, PAGE_SIZE);
             uint64_t end = PADDING_UP(address + phdrs[i].p_memsz, PAGE_SIZE);
-            if (mapping.count)
-            {
-                LoadRange &previous = mapping.ranges[mapping.count - 1];
-                if (start < previous.start) return -ENOEXEC;
-                if (start <= previous.end)
-                {
-                    previous.end = max(previous.end, end);
-                    continue;
-                }
-            }
-            mapping.ranges[mapping.count++] = {start, end, start, nullptr};
+            if (start < cursor) return -ENOEXEC;
+            emit_until(start);
+            covered = max(covered, end);
+            if (!linux_image || (phdrs[i].p_flags & PF_W)) writable = max(writable, end);
+            if (!linux_image || (phdrs[i].p_flags & PF_X)) executable = max(executable, end);
         }
+        emit_until(covered);
     }
     uint64_t mapped_bytes = 0;
     for (size_t i = 0; i < mapping.count; ++i)
@@ -679,8 +706,8 @@ static int load_user_elf_image(ElfImageReader &image, pcb_t group, const char *n
     if (!buffers.transfer) buffers.transfer = (uint8_t *)malloc(transfer_bytes);
     if (!buffers.transfer) return -ENOMEM;
 
-    // Preserve the existing Linux permissions; native images become executable
-    // only in the permission pass below. Both paths own every inserted frame.
+    // Load through an unpublished writable mapping. Native images become
+    // executable in their permission pass. Linux text is sealed after BSS.
     uint64_t initial_flags = PTE_PRESENT | PTE_WRITEABLE | PTE_USER | PTE_FRAME_ALLOCATED |
                              (native_image ? PTE_NO_EXECUTE : 0);
     const bool profile = file_size >= (64ULL << 20);
@@ -688,11 +715,12 @@ static int load_user_elf_image(ElfImageReader &image, pcb_t group, const char *n
     for (size_t i = 0; i < mapping.count; ++i)
     {
         LoadRange &range = mapping.ranges[i];
+        uint64_t flags = initial_flags | ((range.permissions & PF_X) ? 0 : PTE_NO_EXECUTE);
         while (range.mapped_end < range.end)
         {
             uint64_t physical = alloc_frames(1);
             if (!physical) return -ENOMEM;
-            if (!page_map_new_user_page(group->pagedir, range.mapped_end, physical, initial_flags))
+            if (!page_map_new_user_page(group->pagedir, range.mapped_end, physical, flags))
             {
                 free_frames(physical, 1);
                 return -ENOMEM;
@@ -803,11 +831,15 @@ static int load_user_elf_image(ElfImageReader &image, pcb_t group, const char *n
     for (size_t i = 0; i < mapping.count; ++i)
     {
         LoadRange &range = mapping.ranges[i];
+        if (!(range.permissions & PF_W) && !page_seal_private_image(group->pagedir, range.start, range.end))
+            return -ENOMEM;
         vma_t *elf_vma = vma_alloc();
         if (elf_vma == NULL) return -ENOMEM;
         elf_vma->vm_start = range.start;
         elf_vma->vm_end = range.end;
-        elf_vma->vm_flags |= VMA_READ | VMA_WRITE | VMA_EXEC;
+        elf_vma->vm_flags |= VMA_READ;
+        if (range.permissions & PF_W) elf_vma->vm_flags |= VMA_WRITE;
+        if (range.permissions & PF_X) elf_vma->vm_flags |= VMA_EXEC;
         elf_vma->vm_type = VMA_TYPE_ANON;
         elf_vma->vm_name = strdup(name != NULL ? name : "elf");
         if (elf_vma->vm_name == NULL || vma_insert(&group->vma_manager, elf_vma) != 0)
@@ -917,18 +949,20 @@ uint64_t parse_elf_file(char *path, pcb_t group)
     // Map and populate the explicit target through HHDM; never borrow its CR3
     // across allocation, VFS I/O, copies or timer entries.
     loaded_user_elf_t main_elf = {}, interp_elf = {};
-    ret = load_user_elf_image(image, group, group->name, USER_DYN_MAIN_BASE, &main_elf, native_image);
+    const bool linux_image = !native_image && !native_entry &&
+                             (interpreter.file || ehdr.e_ident[EI_OSABI] == ELFOSABI_LINUX ||
+                              ehdr.e_ident[EI_OSABI] == ELFOSABI_NONE);
+    ret = load_user_elf_image(image, group, group->name, USER_DYN_MAIN_BASE, &main_elf, native_image, linux_image);
     if (ret == 0 && interpreter.file)
-        ret = load_user_elf_image(interp_image, group, interp_path, USER_INTERP_BASE, &interp_elf, native_image);
+        ret = load_user_elf_image(interp_image, group, interp_path, USER_INTERP_BASE, &interp_elf,
+                                  native_image, linux_image);
     if (ret < 0)
     {
         write_serial_fmt("Parse ELF file failed. Reason: Cannot map ELF %s, ret=%d\n", path, ret);
         return (uint64_t)ret;
     }
 
-    group->linux_abi = !native_image && !native_entry &&
-                       (interpreter.file || ehdr.e_ident[EI_OSABI] == ELFOSABI_LINUX ||
-                        ehdr.e_ident[EI_OSABI] == ELFOSABI_NONE);
+    group->linux_abi = linux_image;
     group->load_start = main_elf.map_start;
     group->aux_phdr = main_elf.phdr;
     group->aux_phent = main_elf.phent;

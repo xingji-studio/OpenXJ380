@@ -698,8 +698,9 @@ bool page_table_update_flags(page_directory_t *directory, uint64_t addr, uint64_
     uint64_t leaf = pt->entries[l1_index].value;
     if (!page_leaf_mapped(leaf)) return false;
 
-    uint64_t phys               = pt->entries[l1_index].value & PTE_ADDR_MASK;
-    uint64_t keep               = pt->entries[l1_index].value & (PTE_FRAME_ALLOCATED | PTE_SHARED_FRAME);
+    if ((leaf & PTE_PRIVATE_IMAGE) && (new_flags & PTE_WRITEABLE)) return false;
+    uint64_t phys               = leaf & PTE_ADDR_MASK;
+    uint64_t keep               = leaf & (PTE_FRAME_ALLOCATED | PTE_SHARED_FRAME | PTE_PRIVATE_IMAGE);
     pt->entries[l1_index].value = phys | keep | new_flags;
 
     invalidate_page_translation(directory, addr);
@@ -1095,7 +1096,7 @@ static void change_page_range(page_directory_t *directory, uint64_t start, uint6
             }
             else
             {
-                constexpr uint64_t keep = PTE_ADDR_MASK | PTE_FRAME_ALLOCATED | PTE_SHARED_FRAME;
+                constexpr uint64_t keep = PTE_ADDR_MASK | PTE_FRAME_ALLOCATED | PTE_SHARED_FRAME | PTE_PRIVATE_IMAGE;
                 slot.value = (entry & keep) | new_flags;
             }
             ++count;
@@ -1116,9 +1117,59 @@ void unmap_page_range(page_directory_t *directory, uint64_t vaddr, uint64_t size
     change_page_range(directory, vaddr, vaddr + size, true, 0);
 }
 
-void page_table_update_flags_range(page_directory_t *directory, uint64_t start, uint64_t end, uint64_t new_flags)
+bool page_seal_private_image(page_directory_t *directory, uint64_t start, uint64_t end)
 {
+    // The directory has never run. No CPU can hold a translation for these
+    // leaves, and the loader owns rollback of both adopted and ordinary pages.
+    for (uint64_t page = start; page < end; page += PAGE_SIZE)
+    {
+        page_table_t *table = page_leaf_table(directory, page);
+        if (!table) return false;
+        page_table_entry_t &slot = table->entries[(page >> 12) & ENTRY_MASK];
+        uint64_t entry = slot.value;
+        constexpr uint64_t required = PTE_PRESENT | PTE_USER | PTE_FRAME_ALLOCATED;
+        if ((entry & required) != required || (entry & (PTE_HUGE | PTE_SHARED_FRAME)) ||
+            !shared_frame_adopt(entry & PTE_ADDR_MASK)) return false;
+        slot.value = (entry & ~(PTE_WRITEABLE | PTE_FRAME_ALLOCATED)) | PTE_SHARED_FRAME | PTE_PRIVATE_IMAGE;
+    }
+    return true;
+}
+
+static bool detach_private_image_pages(page_directory_t *directory, uint64_t start, uint64_t end)
+{
+    // A private image may have fork descendants, even across PROT_NONE.
+    // Copy with the old protection first. If memory runs out, earlier copies
+    // remain identical private snapshots and no write access has been granted.
+    uint64_t page = start;
+    while (page_table_next_mapped(directory, page, end, &page))
+    {
+        page_table_t *table = page_leaf_table(directory, page);
+        if (table)
+        {
+            page_table_entry_t &slot = table->entries[(page >> 12) & ENTRY_MASK];
+            uint64_t entry = slot.value;
+            if (entry & PTE_PRIVATE_IMAGE)
+            {
+                uint64_t copy = alloc_frames(1);
+                if (!copy) return false;
+                uint64_t source = entry & PTE_ADDR_MASK;
+                memcpy(phys_to_virt(copy), phys_to_virt(source), PAGE_SIZE);
+                constexpr uint64_t strip = PTE_ADDR_MASK | PTE_SHARED_FRAME | PTE_PRIVATE_IMAGE;
+                slot.value = copy | (entry & ~strip) | PTE_FRAME_ALLOCATED;
+                invalidate_page_translation(directory, page);
+                shared_frame_release(source);
+            }
+        }
+        page += PAGE_SIZE;
+    }
+    return true;
+}
+
+bool page_table_update_flags_range(page_directory_t *directory, uint64_t start, uint64_t end, uint64_t new_flags)
+{
+    if ((new_flags & PTE_WRITEABLE) && !detach_private_image_pages(directory, start, end)) return false;
     change_page_range(directory, start, end, false, new_flags);
+    return true;
 }
 
 bool page_map_new_user_page(page_directory_t *directory, uint64_t addr, uint64_t frame, uint64_t flags)

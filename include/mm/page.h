@@ -6,6 +6,7 @@
 #define PTE_FLAG_U          (0x1 << 3)
 #define PTE_HUGE            (0x1 << 7)
 #define PTE_SHARED_FRAME    (0x1 << 9) // Software-owned shared-frame registry reference.
+#define PTE_PRIVATE_IMAGE   (0x1 << 10) // Immutable ELF snapshot. Detach before granting write access.
 #define PTE_FRAME_ALLOCATED (((uint64_t)0x1) << 62)
 #define PTE_NO_EXECUTE      (((uint64_t)0x1) << 63)
 #define PTE_ADDR_MASK       0x000ffffffffff000ULL
@@ -214,9 +215,11 @@ bool page_table_next_mapped(page_directory_t *directory, uint64_t start, uint64_
  * @return 是否成功设置
  */
 bool page_table_update_flags(page_directory_t *directory, uint64_t addr, uint64_t new_flags);
-// Update retained mappings in [start, end) under the caller's VM operation
-// lock. Lazy reservations are managed separately by the caller.
-void page_table_update_flags_range(page_directory_t *directory, uint64_t start, uint64_t end, uint64_t new_flags);
+// Only for freshly loaded, unpublished, page-aligned private ELF mappings.
+bool page_seal_private_image(page_directory_t *directory, uint64_t start, uint64_t end);
+// Under the VM operation lock. A failed private-page copy leaves the whole
+// range's permissions unchanged. The caller manages lazy reservations.
+bool page_table_update_flags_range(page_directory_t *directory, uint64_t start, uint64_t end, uint64_t new_flags);
 
 /**
  * 获取当前CPU核心的页表

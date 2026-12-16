@@ -1748,58 +1748,55 @@ sys_(recvmsg, int fd, struct msghdr *msg, uint64_t flags)
     socklen_t user_addr_capacity = kmsg.msg_namelen;
     memset(&kaddr, 0, sizeof(kaddr));
 
-    uint8_t *bounce = (uint8_t *)malloc(USER_IO_BOUNCE_BYTES);
-    if (bounce == NULL && kmsg.msg_iovlen > 0)
-    {
-        free(kiov);
-        return SYSCALL_FAULT_(ENOMEM);
-    }
-
-    size_t total = 0;
-    bool got_packet = false;
+    // Receive once and scatter the result. Receiving for each iovec would
+    // duplicate the prefix on MSG_PEEK and consume more than one UDP packet.
+    // One bounce buffer holds a full Internet datagram. Streams may return
+    // a short read, just as they do through recvfrom.
+    size_t capacity = 0;
     for (size_t i = 0; i < kmsg.msg_iovlen; i++)
     {
-        uint8_t *base = (uint8_t *)kiov[i].iov_base;
-        size_t len = kiov[i].iov_len;
-        if (base == NULL && len > 0)
+        if (!kiov[i].iov_base && kiov[i].iov_len)
+        {
+            free(kiov);
+            return SYSCALL_FAULT_(EFAULT);
+        }
+        capacity += MIN(kiov[i].iov_len, USER_IO_BOUNCE_BYTES - capacity);
+    }
+    size_t total = 0;
+    if (capacity)
+    {
+        auto *bounce = static_cast<uint8_t *>(malloc(capacity));
+        if (!bounce)
+        {
+            free(kiov);
+            return SYSCALL_FAULT_(ENOMEM);
+        }
+        ssize_t received = socket_recvfrom(fd, bounce, capacity, flags,
+                                           kmsg.msg_name ? (struct sockaddr *)&kaddr : NULL,
+                                           kmsg.msg_name ? &kaddrlen : NULL);
+        if (received < 0)
         {
             free(bounce);
             free(kiov);
-            return total > 0 ? total : SYSCALL_FAULT_(EFAULT);
+            return SYSCALL_FAULT_((int)-received);
         }
-        size_t done = 0;
-        while (done < len)
+        size_t available = MIN(size_t(received), capacity);
+        for (size_t i = 0; i < kmsg.msg_iovlen && total < available; ++i)
         {
-            size_t chunk = MIN(len - done, USER_IO_BOUNCE_BYTES);
-            socklen_t recv_addrlen = sizeof(kaddr);
-            ssize_t ret = socket_recvfrom(fd, bounce, chunk, flags,
-                                          kmsg.msg_name != NULL ? (struct sockaddr *)&kaddr : NULL,
-                                          kmsg.msg_name != NULL ? &recv_addrlen : NULL);
-            if (ret < 0)
-            {
-                free(bounce);
-                free(kiov);
-                return total > 0 ? total : SYSCALL_FAULT_((int)-ret);
-            }
-            got_packet = true;
-            if (kmsg.msg_name != NULL) kaddrlen = recv_addrlen;
-            if (!copy_to_user_pagedir(pagedir, base + done, bounce, (size_t)ret))
+            size_t bytes = MIN(kiov[i].iov_len, available - total);
+            if (bytes && !copy_to_user_pagedir(pagedir, kiov[i].iov_base, bounce + total, bytes))
             {
                 free(bounce);
                 free(kiov);
                 return SYSCALL_FAULT_(EFAULT);
             }
-            total += (size_t)ret;
-            done += (size_t)ret;
-            if ((size_t)ret < chunk) goto recv_out;
+            total += bytes;
         }
+        free(bounce);
     }
-
-recv_out:
-    free(bounce);
     free(kiov);
 
-    if (kmsg.msg_name != NULL && got_packet)
+    if (kmsg.msg_name != NULL && capacity)
     {
         socklen_t copy_len = MIN(user_addr_capacity, kaddrlen);
         if (copy_len > 0 && !copy_to_user_pagedir(pagedir, kmsg.msg_name, &kaddr, copy_len))
@@ -3717,6 +3714,13 @@ sys_(mprotect, uint64_t addr, size_t length, uint64_t prot)
         return SYSCALL_FAULT_(ENOMEM);
     }
 
+    // Detaching private executable pages can fail. Keep VMA and lazy
+    // permissions unchanged until all retained pages can be updated.
+    if (!page_table_update_flags_range(process->pagedir, start, end, pte_flags))
+    {
+        mm_op_lock_release();
+        return SYSCALL_FAULT_(ENOMEM);
+    }
     cursor = start;
     while (cursor < end) {
         vma_t *vma = vma_find(mgr, cursor);
@@ -3727,9 +3731,6 @@ sys_(mprotect, uint64_t addr, size_t length, uint64_t prot)
         cursor = vma->vm_end;
     }
 
-    // PROT_NONE leaves retain their original frames even without a present
-    // translation. Unfaulted pages still use their lazy reservation below.
-    page_table_update_flags_range(process->pagedir, start, end, pte_flags);
     update_lazy_pte_flags(process, start, end, pte_flags);
 
     mm_op_lock_release();

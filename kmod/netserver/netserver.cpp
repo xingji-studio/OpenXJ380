@@ -37,6 +37,8 @@ extern "C" {
 typedef struct xj380_lwip_socket {
     struct netconn *conn;
     struct pbuf    *rx_buf;
+    struct netbuf  *rx_datagram;
+    bool            receiving;
     bool            is_listener;
 } xj380_lwip_socket_t;
 
@@ -463,7 +465,7 @@ static bool xj380_socket_is_udp(const xj380_lwip_socket_t *socket)
 }
 
 static ssize_t xj380_socket_read_impl(xj380_lwip_socket_t *socket, void *buffer, size_t size, uint64_t flags,
-                                      bool drain_available = false)
+                                      bool drain_available = false, bool peek = false)
 {
     u8_t    api_flags = NETCONN_NOAUTORCVD;
     ssize_t recvd     = 0;
@@ -504,18 +506,21 @@ static ssize_t xj380_socket_read_impl(xj380_lwip_socket_t *socket, void *buffer,
                 }
                 return xj380_err_to_errno(err);
             }
-            socket->rx_buf = p;
+            __atomic_store_n(&socket->rx_buf, p, __ATOMIC_RELEASE);
         }
 
         u16_t copy_len = (u16_t)MIN(left, (size_t)p->tot_len);
         pbuf_copy_partial(p, (uint8_t *)buffer + recvd, copy_len, 0);
+        // Chromium probes connections with a one-byte peek. Keep the entire
+        // pbuf and defer the receive-window update until an actual read.
+        if (peek) return copy_len;
         recvd += copy_len;
         left  -= copy_len;
 
         if (p->tot_len > copy_len) {
-            socket->rx_buf = pbuf_free_header(p, copy_len);
+            __atomic_store_n(&socket->rx_buf, pbuf_free_header(p, copy_len), __ATOMIC_RELEASE);
         } else {
-            socket->rx_buf = NULL;
+            __atomic_store_n(&socket->rx_buf, nullptr, __ATOMIC_RELEASE);
             pbuf_free(p);
         }
 
@@ -554,13 +559,12 @@ static ssize_t xj380_socket_recvfrom_impl(xj380_lwip_socket_t *socket,
         api_flags |= NETCONN_DONTBLOCK;
     }
 
-    struct netbuf *buf = NULL;
-    err_t err = netconn_recv_udp_raw_netbuf_flags(socket->conn, &buf, api_flags);
-    if (err != ERR_OK) {
-        return xj380_err_to_errno(err);
-    }
-    if (buf == NULL) {
-        return -EIO;
+    struct netbuf *buf = socket->rx_datagram;
+    if (!buf)
+    {
+        err_t err = netconn_recv_udp_raw_netbuf_flags(socket->conn, &buf, api_flags);
+        if (err != ERR_OK) return xj380_err_to_errno(err);
+        if (!buf) return -EIO;
     }
 
     u16_t copy_len = (u16_t)MIN(size, (size_t)netbuf_len(buf));
@@ -568,7 +572,14 @@ static ssize_t xj380_socket_recvfrom_impl(xj380_lwip_socket_t *socket,
     if (addrlen != NULL) {
         xj380_ip_to_sockaddr(netbuf_fromaddr(buf), netbuf_fromport(buf), addr, addrlen);
     }
-    netbuf_delete(buf);
+    // Preserve both the full datagram and its source after a short peek.
+    if (flags & MSG_PEEK)
+        __atomic_store_n(&socket->rx_datagram, buf, __ATOMIC_RELEASE);
+    else
+    {
+        __atomic_store_n(&socket->rx_datagram, nullptr, __ATOMIC_RELEASE);
+        netbuf_delete(buf);
+    }
     return copy_len;
 }
 
@@ -677,6 +688,7 @@ static int xj380_provider_close(void *socket_ptr)
     if (socket->rx_buf != NULL) {
         pbuf_free(socket->rx_buf);
     }
+    if (socket->rx_datagram) netbuf_delete(socket->rx_datagram);
     if (socket->conn != NULL) {
         netconn_delete(socket->conn);
     }
@@ -684,16 +696,30 @@ static int xj380_provider_close(void *socket_ptr)
     return 0;
 }
 
-static ssize_t xj380_provider_read(void *socket_ptr, void *buffer, size_t size, uint64_t flags)
+static ssize_t xj380_provider_recvfrom(void *socket_ptr, void *buffer, size_t size, uint64_t flags,
+                                        struct sockaddr *addr, socklen_t *addrlen)
 {
     xj380_lwip_socket_t *socket = (xj380_lwip_socket_t *)socket_ptr;
     if (socket == NULL || buffer == NULL) {
         return -EINVAL;
     }
-    if (xj380_socket_is_udp(socket)) {
-        return xj380_socket_recvfrom_impl(socket, buffer, size, flags, NULL, NULL);
+    // A socket and its dup share the packet retained by a peek. Only one
+    // reader may dequeue or release it. Wait without holding a spin lock.
+    while (__atomic_test_and_set(&socket->receiving, __ATOMIC_ACQUIRE))
+    {
+        if (flags & O_NONBLOCK) return -EAGAIN;
+        scheduler_sleep_ns(1000000ULL);
     }
-    return xj380_socket_read_impl(socket, buffer, size, flags);
+    ssize_t result = xj380_socket_is_udp(socket)
+                         ? xj380_socket_recvfrom_impl(socket, buffer, size, flags, addr, addrlen)
+                         : xj380_socket_read_impl(socket, buffer, size, flags, false, (flags & MSG_PEEK) != 0);
+    __atomic_clear(&socket->receiving, __ATOMIC_RELEASE);
+    return result;
+}
+
+static ssize_t xj380_provider_read(void *socket_ptr, void *buffer, size_t size, uint64_t flags)
+{
+    return xj380_provider_recvfrom(socket_ptr, buffer, size, flags & O_NONBLOCK, nullptr, nullptr);
 }
 
 static ssize_t xj380_provider_write(void *socket_ptr, const void *buffer, size_t size, uint64_t flags)
@@ -738,23 +764,6 @@ static ssize_t xj380_provider_write(void *socket_ptr, const void *buffer, size_t
                       (int)socket->conn->pending_err, (int)netconn_is_nonblocking(socket->conn));
     }
     return (ssize_t)written;
-}
-
-static ssize_t xj380_provider_recvfrom(void *socket_ptr,
-                                       void *buffer,
-                                       size_t size,
-                                       uint64_t flags,
-                                       struct sockaddr *addr,
-                                       socklen_t *addrlen)
-{
-    xj380_lwip_socket_t *socket = (xj380_lwip_socket_t *)socket_ptr;
-    if (socket == NULL || buffer == NULL) {
-        return -EINVAL;
-    }
-    if (xj380_socket_is_udp(socket)) {
-        return xj380_socket_recvfrom_impl(socket, buffer, size, flags, addr, addrlen);
-    }
-    return xj380_socket_read_impl(socket, buffer, size, flags);
 }
 
 static ssize_t xj380_provider_sendto(void *socket_ptr,
@@ -1042,7 +1051,8 @@ static int xj380_provider_poll(void *socket_ptr, size_t events)
     bool accept_ready = false;
 
     if (events & EPOLLIN) {
-        if (socket->rx_buf != NULL) {
+        if (__atomic_load_n(&socket->rx_buf, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&socket->rx_datagram, __ATOMIC_ACQUIRE)) {
             out |= EPOLLIN;
         } else if (socket->is_listener) {
             accept_ready = xj380_mbox_has_data(&socket->conn->acceptmbox);
