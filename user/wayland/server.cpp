@@ -2,7 +2,7 @@
 // Written against the published Wayland 1.23 and xdg-shell 1.36 protocols.
 // This is an independent implementation, not a source port of a compositor.
 #include "server.h"
-#include "../xapi/include/ime_utf8.h"
+#include "../../include/ime_utf8.h"
 #include <stdlib.h>
 #include <string.h>
 
