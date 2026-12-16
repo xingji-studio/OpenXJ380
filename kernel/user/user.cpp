@@ -579,12 +579,82 @@ static int load_user_elf_image(ElfImageReader &image, pcb_t group, const char *n
         load_end = max(load_end, (uint64_t)PADDING_UP(seg_end, PAGE_SIZE));
     }
 
-    static constexpr uint64_t MAX_USER_ELF_SPAN = 1ULL << 30;
-    if (load_start == ~0ULL || load_end <= load_start || load_end - load_start > MAX_USER_ELF_SPAN ||
+    if (load_start == ~0ULL || load_end <= load_start ||
         check_user_overflow(load_start, load_end - load_start) || !entry_is_executable)
     {
         write_serial_fmt("ELF load reject %s: no loadable segments\n", name != NULL ? name : "(null)");
         return -ENOEXEC;
+    }
+
+    // Linux PT_LOAD entries are ordered by virtual address. A relocated
+    // dynamic table can be far from the text, with room for the interpreter
+    // in between. Only adjacent or overlapping pages belong to the same VMA.
+    struct LoadRange
+    {
+        uint64_t start, end, mapped_end;
+        vma_t *vma;
+    };
+    struct ImageMapping
+    {
+        pcb_t process;
+        LoadRange *ranges;
+        size_t count = 0;
+        bool committed = false;
+        ~ImageMapping()
+        {
+            // The address space is still private. Roll back only the pages
+            // and reservations we inserted, including a partial last range.
+            while (!committed && count)
+            {
+                LoadRange &range = ranges[--count];
+                if (range.vma)
+                {
+                    vma_remove(&process->vma_manager, range.vma);
+                    vma_free(range.vma);
+                }
+                if (range.mapped_end > range.start)
+                    unmap_page_range(process->pagedir, range.start, range.mapped_end - range.start);
+            }
+            free(ranges);
+        }
+    } mapping{group, (LoadRange *)malloc(sizeof(LoadRange) * ehdr->e_phnum)};
+    if (!mapping.ranges) return -ENOMEM;
+    if (native_image)
+    {
+        // The native ABI reserves its complete span, including NX padding.
+        if (load_end - load_start > (64ULL << 20) ||
+            vma_find_intersection(&group->vma_manager, load_start, load_end) != NULL) return -ENOEXEC;
+        for (uint64_t address = load_start; address < load_end; address += PAGE_SIZE)
+            if (translate_address(group->pagedir, address)) return -EEXIST;
+        mapping.ranges[mapping.count++] = {load_start, load_end, load_start, nullptr};
+    }
+    else
+    {
+        for (int i = 0; i < ehdr->e_phnum; ++i)
+        {
+            if (phdrs[i].p_type != PT_LOAD) continue;
+            uint64_t address = load_bias + phdrs[i].p_vaddr;
+            uint64_t start = PADDING_DOWN(address, PAGE_SIZE);
+            uint64_t end = PADDING_UP(address + phdrs[i].p_memsz, PAGE_SIZE);
+            if (mapping.count)
+            {
+                LoadRange &previous = mapping.ranges[mapping.count - 1];
+                if (start < previous.start) return -ENOEXEC;
+                if (start <= previous.end)
+                {
+                    previous.end = max(previous.end, end);
+                    continue;
+                }
+            }
+            mapping.ranges[mapping.count++] = {start, end, start, nullptr};
+        }
+    }
+    uint64_t mapped_bytes = 0;
+    for (size_t i = 0; i < mapping.count; ++i)
+    {
+        const LoadRange &range = mapping.ranges[i];
+        mapped_bytes += range.end - range.start;
+        if (mapped_bytes > (1ULL << 30)) return -ENOEXEC;
     }
 
     size_t transfer_bytes = 64 * 1024;
@@ -609,45 +679,33 @@ static int load_user_elf_image(ElfImageReader &image, pcb_t group, const char *n
     if (!buffers.transfer) buffers.transfer = (uint8_t *)malloc(transfer_bytes);
     if (!buffers.transfer) return -ENOMEM;
 
-    // The caller pins this private address space until loading completes. Stop
-    // at the first failed allocation/insertion, retaining ownership of only the
-    // new prefix until copying, permissions and the VMA reservation all succeed.
-    struct ImageMapping
-    {
-        pcb_t process;
-        uint64_t start, end;
-        bool committed = false;
-        ~ImageMapping()
-        {
-            if (!committed && end > start) unmap_page_range(process->pagedir, start, end - start);
-        }
-    } mapping{group, load_start, load_start};
-    if (native_image)
-    {
-        if (load_end - load_start > (64ULL << 20) ||
-            vma_find_intersection(&group->vma_manager, load_start, load_end) != NULL) return -ENOEXEC;
-        for (uint64_t address = load_start; address < load_end; address += PAGE_SIZE)
-            if (translate_address(group->pagedir, address)) return -EEXIST;
-    }
     // Preserve the existing Linux permissions; native images become executable
     // only in the permission pass below. Both paths own every inserted frame.
     uint64_t initial_flags = PTE_PRESENT | PTE_WRITEABLE | PTE_USER | PTE_FRAME_ALLOCATED |
                              (native_image ? PTE_NO_EXECUTE : 0);
     const bool profile = file_size >= (64ULL << 20);
     const uint64_t map_start_ns = profile ? bootNanoTime() : 0;
-    for (uint64_t address = load_start; address < load_end; address += PAGE_SIZE)
+    for (size_t i = 0; i < mapping.count; ++i)
     {
-        uint64_t physical = alloc_frames(1);
-        if (!physical) return -ENOMEM;
-        if (!page_map_new_user_page(group->pagedir, address, physical, initial_flags))
+        LoadRange &range = mapping.ranges[i];
+        while (range.mapped_end < range.end)
         {
-            free_frames(physical, 1);
-            return -ENOMEM;
+            uint64_t physical = alloc_frames(1);
+            if (!physical) return -ENOMEM;
+            if (!page_map_new_user_page(group->pagedir, range.mapped_end, physical, initial_flags))
+            {
+                free_frames(physical, 1);
+                return -ENOMEM;
+            }
+            range.mapped_end += PAGE_SIZE;
         }
-        mapping.end = address + PAGE_SIZE;
     }
     const uint64_t map_end_ns = profile ? bootNanoTime() : 0;
-    if (!zero_user_elf_range(group->pagedir, load_start, load_end - load_start)) return -ENOMEM;
+    for (size_t i = 0; i < mapping.count; ++i)
+    {
+        const LoadRange &range = mapping.ranges[i];
+        if (!zero_user_elf_range(group->pagedir, range.start, range.end - range.start)) return -ENOMEM;
+    }
     if (profile)
         try_write_serial_fmt("[elf-timing] app=%s span=%llu map-ms=%llu zero-ms=%llu\n", name,
                              (unsigned long long)(load_end - load_start),
@@ -742,17 +800,22 @@ static int load_user_elf_image(ElfImageReader &image, pcb_t group, const char *n
         }
     }
 
-    vma_t *elf_vma = vma_alloc();
-    if (elf_vma == NULL) return -ENOMEM;
-    elf_vma->vm_start = load_start;
-    elf_vma->vm_end = load_end;
-    elf_vma->vm_flags |= VMA_READ | VMA_WRITE | VMA_EXEC;
-    elf_vma->vm_type = VMA_TYPE_ANON;
-    elf_vma->vm_name = strdup(name != NULL ? name : "elf");
-    if (elf_vma->vm_name == NULL || vma_insert(&group->vma_manager, elf_vma) != 0)
+    for (size_t i = 0; i < mapping.count; ++i)
     {
-        vma_free(elf_vma);
-        return -ENOMEM;
+        LoadRange &range = mapping.ranges[i];
+        vma_t *elf_vma = vma_alloc();
+        if (elf_vma == NULL) return -ENOMEM;
+        elf_vma->vm_start = range.start;
+        elf_vma->vm_end = range.end;
+        elf_vma->vm_flags |= VMA_READ | VMA_WRITE | VMA_EXEC;
+        elf_vma->vm_type = VMA_TYPE_ANON;
+        elf_vma->vm_name = strdup(name != NULL ? name : "elf");
+        if (elf_vma->vm_name == NULL || vma_insert(&group->vma_manager, elf_vma) != 0)
+        {
+            vma_free(elf_vma);
+            return -ENOMEM;
+        }
+        range.vma = elf_vma;
     }
 
     mapping.committed = true;
