@@ -376,28 +376,31 @@ static size_t ring_writable(struct unix_sock *sk)
 
 static size_t ring_write(struct unix_sock *sk, const uint8_t *data, size_t len)
 {
-    size_t avail = ring_writable(sk);
+    const size_t avail = ring_writable(sk);
     if (avail == 0 || len == 0) return 0;
-    size_t n = len < avail ? len : avail;
-    for (size_t i = 0; i < n; i++) {
-        sk->in_buf[sk->in_head] = data[i];
-        sk->in_head = (sk->in_head + 1) % sk->in_cap;
-    }
+    // A transfer under the endpoint lock spans at most two contiguous
+    // regions. Keep the sentinel slot and publish the new index only once.
+    const size_t n     = len < avail ? len : avail;
+    const size_t span  = sk->in_cap - sk->in_head;
+    const size_t first = n < span ? n : span;
+    memcpy(sk->in_buf + sk->in_head, data, first);
+    if (n > first) memcpy(sk->in_buf, data + first, n - first);
+    sk->in_head = n < span ? sk->in_head + n : n - span;
     sk->write_sequence += n;
     return n;
 }
 
-static size_t ring_read(struct unix_sock *sk, uint8_t *data, size_t len)
+static void ring_read(struct unix_sock *sk, uint8_t *data, size_t count, bool peek)
 {
-    size_t avail = ring_readable(sk);
-    if (avail == 0 || len == 0) return 0;
-    size_t n = len < avail ? len : avail;
-    for (size_t i = 0; i < n; i++) {
-        data[i] = sk->in_buf[sk->in_tail];
-        sk->in_tail = (sk->in_tail + 1) % sk->in_cap;
-    }
-    sk->read_sequence += n;
-    return n;
+    // The caller has already bounded count by the available bytes and
+    // any credential or descriptor barrier. Peek observes the same range.
+    const size_t span  = sk->in_cap - sk->in_tail;
+    const size_t first = count < span ? count : span;
+    memcpy(data, sk->in_buf + sk->in_tail, first);
+    if (count > first) memcpy(data + first, sk->in_buf, count - first);
+    if (peek) return;
+    sk->in_tail = count < span ? sk->in_tail + count : count - span;
+    sk->read_sequence += count;
 }
 
 static bool unix_send_disabled(unix_sock *sk)
@@ -537,6 +540,10 @@ ssize_t unix_send_rights(void *impl, const void *buffer, size_t bytes, uint64_t 
             unix_sock_release(peer);
             return -EPIPE;
         }
+        // Readers wait only on an empty stream. Appending to a readable
+        // stream cannot unblock a writer either: at the credential limit
+        // only the existing tail sender can extend its batch.
+        const bool was_empty = peer->in_head == peer->in_tail;
         uint64_t start = peer->write_sequence;
         bool controls_full = rights && *rights && peer->rights_batches >= UNIX_RIGHTS_BATCHES_MAX;
         UnixCredentialBatch *tail = peer->credential_tail;
@@ -570,7 +577,7 @@ ssize_t unix_send_rights(void *impl, const void *buffer, size_t bytes, uint64_t 
                 *rights = NULL;
             }
             spin_unlock(&peer->lock);
-            poll_notify_readiness();
+            if (was_empty) poll_notify_readiness();
             unix_free_credential_batch(credential);
             unix_sock_release(peer);
             return ssize_t(written);
@@ -620,16 +627,18 @@ ssize_t unix_receive_rights(void *impl, void *buffer, size_t bytes, uint64_t fla
             bool controls = batch && batch->start - sk->read_sequence < count;
             if (controls && batch->end - sk->read_sequence < count)
                 count = size_t(batch->end - sk->read_sequence);
+            // A stream writer can wait for any of three resources. A
+            // partial read need not release a descriptor or sender batch.
+            const bool ring_full = available == sk->in_cap - 1;
+            const bool rights_full = sk->rights_batches >= UNIX_RIGHTS_BATCHES_MAX;
+            const bool credentials_full = sk->credential_batches >= UNIX_CREDENTIAL_BATCHES_MAX;
+            ring_read(sk, static_cast<uint8_t *>(buffer), count, peek);
             if (peek)
             {
-                auto *destination = static_cast<uint8_t *>(buffer);
-                for (size_t index = 0; index < count; ++index)
-                    destination[index] = sk->in_buf[(sk->in_tail + index) % sk->in_cap];
                 if (controls) unix_rights_retain(batch);
             }
             else
             {
-                ring_read(sk, static_cast<uint8_t *>(buffer), count);
                 while (sk->credential_head && sk->credential_head->end <= sk->read_sequence)
                 {
                     UnixCredentialBatch *consumed = sk->credential_head;
@@ -648,7 +657,8 @@ ssize_t unix_receive_rights(void *impl, void *buffer, size_t bytes, uint64_t fla
                 }
             }
             spin_unlock(&sk->lock);
-            if (!peek) poll_notify_readiness();
+            if (!peek && (ring_full || (rights_full && controls) || (credentials_full && retired)))
+                poll_notify_readiness();
             while (retired)
             {
                 UnixCredentialBatch *next = retired->next;

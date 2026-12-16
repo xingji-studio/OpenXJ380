@@ -140,11 +140,17 @@ invalidate the array. Larger queues use the linked list. Both scans recheck
 task state and scheduling eligibility on every selection. The array grants
 no references and cannot protect a task after unlocking.
 
-Wake placement caps old sleeper lag with `max(old_vruntime, queue_base - credit)`;
-it must never erase consumed CPU time. A remote wake uses the target queue's
-non-idle runnable current task, or its minimum runnable vruntime, rather than the
-calling CPU's unrelated vruntime domain. CPU accounting and placement retain
-terminal-state CAS rules. The native timer runs at 250 Hz. KVM guests with stable
+Wake placement caps old sleeper lag with `max(old_vruntime, queue_base - credit)`
+and preserves consumed CPU time. Under the owning queue lock, each CPU retains
+a monotonic placement floor based on the minimum runnable non-idle vruntime.
+When the last task blocks, its final accounted progress survives the switch to
+idle. Idle time never advances the floor or contributes to eligibility averages.
+External wakes use the target CPU's runnable non-idle current task or its minimum
+runnable vruntime. External wakes, timer expiry and new enqueues all apply the
+target queue's floor before granting credit, so a burst of wakes cannot compound
+credit. Keep this state outside the assembly-visible CPU and task layouts.
+CPU accounting and placement retain terminal-state CAS rules.
+The native timer runs at 250 Hz. KVM guests with stable
 pvclock support target 4000 Hz. The timer reconsiders a running task at
 slice expiry or after four ticks, whichever comes first. This bounds the
 interval to 1 ms on a 4000 Hz guest. CPU accounting uses elapsed nanoseconds
@@ -159,6 +165,11 @@ with sixteen sub-tick sleepers competing against an ordinary four-ms-slice
 producer. An old-policy control reproduces starvation; the fixed policy has
 bounded dispatch. It also checks exact interval accounting, residual switch
 work, sleep exclusion, clock anomalies, remote queue domains and saturation.
+In a second replay a lone task runs for 15 seconds, blocks, then wakes behind
+two peers after an idle interval. Discarding only the idle queue's progress
+reproduces a 30-second dispatch delay with explicit wakes, timer expiry and
+new-task placement. The production policy must dispatch within eight slices
+in each case. These are simulated scheduler intervals, independent of host speed.
 
 Each CPU chooses the LAPIC period from the advertised stable KVM clock features.
 The BSP switches nanoTime to pvclock only after all vCPUs register their own

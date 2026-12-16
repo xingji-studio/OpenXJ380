@@ -230,7 +230,8 @@ private:
                             uint16_t depth, uint64_t lower, uint64_t upper, uint64_t &blocks);
     int validate_indirect_node(const Volume &after, uint64_t block, unsigned depth, uint64_t &blocks);
     int claim_mapping_block(const Volume &after, uint64_t block);
-    bool protected_block(uint64_t block) const;
+    int claim_mapping_extent(const Volume &after, uint64_t block, uint32_t count);
+    bool protected_block(uint64_t block, uint32_t count = 1) const;
     int tx_create(uint32_t parent, const char *name, uint16_t mode, uint32_t uid, uint32_t gid,
                   uint64_t seconds, uint32_t &number, uint8_t *&raw);
     int tx_set_attributes(uint32_t number, const AttributeUpdate &update, uint64_t seconds);
@@ -291,7 +292,7 @@ private:
     static bool bit_set(Bitmap &, uint64_t bit, bool value = true);
     static void bit_clear(Bitmap &);
     static bool bit_next(const Bitmap &, uint64_t first, uint64_t &found);
-    const MetadataRange *metadata_range(uint64_t block) const;
+    const MetadataRange *metadata_range(uint64_t block, uint32_t count = 1) const;
     int check_writable_super();
     int build_layout(bool refresh = false);
     int add_metadata(uint64_t first, uint64_t count, uint32_t inode_group = 0xffffffffU);

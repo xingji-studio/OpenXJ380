@@ -458,18 +458,21 @@ int WriteSession::build_layout(bool refresh)
     return 0;
 }
 
-const WriteSession::MetadataRange *WriteSession::metadata_range(uint64_t block) const
+const WriteSession::MetadataRange *WriteSession::metadata_range(uint64_t block, uint32_t count) const
 {
+    // Metadata ranges are disjoint and sorted. Only the last one starting
+    // at or before the query's last block can be needed to prove overlap.
+    const uint64_t last = block + (count - 1);
     Size low = 0, high = metadata_count_;
     while (low < high)
     {
         Size middle = low + (high - low) / 2;
-        if (metadata_[middle].first <= block) low = middle + 1;
+        if (metadata_[middle].first <= last) low = middle + 1;
         else high = middle;
     }
     if (!low) return nullptr;
     const MetadataRange *range = &metadata_[low - 1];
-    return block - range->first < range->count ? range : nullptr;
+    return range->first > block || block - range->first < range->count ? range : nullptr;
 }
 
 int WriteSession::check_target_block(uint64_t block, uint32_t inode_group)
@@ -1138,14 +1141,52 @@ int WriteSession::open(const WriteDevice &device, WriteWorkspace &workspace,
     return error ? stop(error) : 0;
 }
 
-bool WriteSession::protected_block(uint64_t block) const
+bool WriteSession::protected_block(uint64_t block, uint32_t count) const
 {
-    if (!block || block < volume_.first_data_block_ || block >= volume_.blocks_) return true;
-    if (metadata_range(block)) return true;
-    if (block >= journal_first_ && block <= journal_last_)
-        for (uint32_t i = 0; i < journal_blocks_; ++i) if (journal_data_[i] == block) return true;
-    for (uint32_t i = 0; i < journal_metadata_count_; ++i) if (journal_metadata_[i] == block) return true;
+    if (!block || block < volume_.first_data_block_ || block >= volume_.blocks_ ||
+        !count || count > volume_.blocks_ - block) return true;
+    if (metadata_range(block, count)) return true;
+    if (block <= journal_last_ && block + count > journal_first_)
+        for (uint32_t i = 0; i < journal_blocks_; ++i)
+            if (journal_data_[i] >= block && journal_data_[i] - block < count) return true;
+    for (uint32_t i = 0; i < journal_metadata_count_; ++i)
+        if (journal_metadata_[i] >= block && journal_metadata_[i] - block < count) return true;
     return false;
+}
+
+int WriteSession::claim_mapping_extent(const Volume &after, uint64_t block, uint32_t count)
+{
+    while (count)
+    {
+        // Keep the scalar checks for boundaries. They validate the group's
+        // allocation bitmap and initialize this ownership page for the epoch.
+        int error = claim_mapping_block(after, block);
+        if (error) return error;
+        ++block;
+        --count;
+        if (count < 8 || (block & 7)) continue;
+        const uint32_t bit = uint32_t((block - after.first_data_block_) % after.blocks_per_group_);
+        const Size byte = Size(block / 8), page = byte / kBitmapPage;
+        if (!bit || !(byte % kBitmapPage)) continue;
+
+        // Only whole ownership bytes inside that same group and page.
+        // The allocation bitmap can start one block later on a 1 KiB volume.
+        uint32_t span = after.blocks_per_group_ - bit;
+        const uint32_t page_bits = uint32_t((kBitmapPage - byte % kBitmapPage) * 8);
+        if (span > page_bits) span = page_bits;
+        if (span > count) span = count;
+        span &= ~7U;
+        if (!span) continue;
+        if (protected_block(block, span) || !bitmap_range_allocated(bitmap_cache_, bit, span))
+            return -EUCLEAN;
+        const bool has_xattrs = xattr_bits_.generation[page] == xattr_bits_.epoch;
+        for (Size i = byte; i < byte + span / 8; ++i)
+            if (mapping_bits_.data[i] || (has_xattrs && xattr_bits_.data[i])) return -EUCLEAN;
+        for (Size i = byte; i < byte + span / 8; ++i) mapping_bits_.data[i] = 0xff;
+        block += span;
+        count -= span;
+    }
+    return 0;
 }
 
 bool WriteSession::overlay_read(void *context, uint64_t offset, void *output, Size bytes)

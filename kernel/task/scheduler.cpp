@@ -50,6 +50,8 @@ struct SchedulerReferences
 {
     tcb_t selected;
     tcb_t previous;
+    // Keep this queue's placement clock across intervals with only idle runnable.
+    uint64_t vruntime_floor;
 };
 
 static SchedulerReferences scheduler_references[MAX_CPU_NUM];
@@ -559,35 +561,45 @@ static inline void visit_queue_locked(lock_queue *queue, const tcb_t *members, V
 }
 
 static uint64_t queue_average_vruntime(lock_queue *queue, tcb_t current, uint64_t now, tcb_t *fallback, tcb_t *idle,
-                                       const tcb_t *members = NULL)
+                                       uint64_t &floor, const tcb_t *members = NULL)
 {
     uint64_t sum = 0;
     uint64_t count = 0;
+    uint64_t minimum = ~0ULL;
+    uint64_t wake_base = floor;
+    if (current != NULL && current->task_level != TASK_IDLE_LEVEL && current->eevdf_vruntime > wake_base)
+        wake_base = current->eevdf_vruntime;
     if (fallback != NULL) *fallback = NULL;
     if (idle != NULL) *idle = NULL;
 
     visit_queue_locked(queue, members, [&](tcb_t candidate) {
-        uint64_t wake_base = current != NULL ? current->eevdf_vruntime : candidate->eevdf_vruntime;
         wake_sleeping_task(candidate, now, wake_base);
         if (candidate != current && candidate != NULL && candidate->task_level == TASK_IDLE_LEVEL && idle != NULL &&
             is_current_task_runnable(candidate)) {
             *idle = candidate;
         }
-        if (candidate == current) {
-            if (is_current_task_runnable(candidate)) {
-                sum += candidate->eevdf_vruntime;
-                count++;
-            }
-        } else if (is_task_schedulable(candidate, current)) {
-            sum += candidate->eevdf_vruntime;
-            count++;
-            if (fallback != NULL && deadline_before(candidate, *fallback)) {
-                *fallback = candidate;
-            }
+        if (candidate == current)
+        {
+            if (!is_current_task_runnable(candidate) || candidate->task_level == TASK_IDLE_LEVEL) return;
         }
+        else
+        {
+            if (!is_task_schedulable(candidate, current)) return;
+            if (fallback != NULL && deadline_before(candidate, *fallback)) *fallback = candidate;
+        }
+        sum += candidate->eevdf_vruntime;
+        count++;
+        if (candidate->eevdf_vruntime < minimum) minimum = candidate->eevdf_vruntime;
     });
 
-    return count == 0 ? 0 : sum / count;
+    // The last task may already have published WAIT. Preserve its progress
+    // when switching to idle. A sleeper's credit must never move the queue's
+    // placement clock backwards or compound across successive enqueues.
+    if (count == 0) minimum = wake_base;
+    if (minimum > floor) floor = minimum;
+    if (count == 0) return floor;
+    const uint64_t average = sum / count;
+    return current == NULL && average < floor ? floor : average;
 }
 
 static void init_task_eevdf_entity(tcb_t task, uint64_t base_vruntime, uint64_t now)
@@ -648,12 +660,13 @@ static tcb_t select_next_task_safe_at(PROCESSOR_INFO *cpu, uint64_t now)
     }
     
     tcb_t current = __atomic_load_n(&cpu->current_task, __ATOMIC_ACQUIRE);
-    wake_sleeping_task(current, now, current != NULL ? current->eevdf_vruntime : 0);
+    wake_sleeping_task(current, now, references->vruntime_floor);
 
     tcb_t fallback = NULL;
     tcb_t idle = NULL;
     const tcb_t *members = queue_members_locked(queue, references);
-    const uint64_t avg_vruntime = queue_average_vruntime(queue, current, now, &fallback, &idle, members);
+    const uint64_t avg_vruntime =
+        queue_average_vruntime(queue, current, now, &fallback, &idle, references->vruntime_floor, members);
     tcb_t best = NULL;
 
     if (fallback != NULL && fallback->eevdf_vruntime <= avg_vruntime) {
@@ -1007,13 +1020,13 @@ void scheduler_wait_event(const uint32_t *event, uint64_t nano)
     __atomic_compare_exchange_n(&current->status, &expected, RUNNING, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
 }
 
-static uint64_t wakeup_base_vruntime_locked(PROCESSOR_INFO *cpu)
+static uint64_t wakeup_base_vruntime_locked(PROCESSOR_INFO *cpu, uint64_t floor)
 {
     // Each run queue has its own vruntime origin. A remote interrupt must not
     // place a sleeper against the calling CPU's unrelated current task.
     tcb_t current = __atomic_load_n(&cpu->current_task, __ATOMIC_ACQUIRE);
     if (current != NULL && current->task_level != TASK_IDLE_LEVEL && is_current_task_runnable(current))
-        return current->eevdf_vruntime;
+        return current->eevdf_vruntime > floor ? current->eevdf_vruntime : floor;
     uint64_t minimum = ~0ULL;
     for (lock_node *node = cpu->scheduler_queue->head; node != NULL; node = node->next)
     {
@@ -1022,7 +1035,7 @@ static uint64_t wakeup_base_vruntime_locked(PROCESSOR_INFO *cpu)
             candidate->eevdf_vruntime < minimum)
             minimum = candidate->eevdf_vruntime;
     }
-    return minimum == ~0ULL ? 0 : minimum;
+    return minimum == ~0ULL || minimum < floor ? floor : minimum;
 }
 
 int scheduler_wake_task_cpu(tcb_t task)
@@ -1033,8 +1046,9 @@ int scheduler_wake_task_cpu(tcb_t task)
     // this lock: an early status check would let that notification be lost.
     // Live published tasks do not migrate. cpu_id is their queue-array index;
     // remove_task's fallback correction happens only after terminal state.
-    if (task->cpu_id >= get_cpu_num()) return -1;
-    PROCESSOR_INFO *cpu = get_cpu(task->cpu_id);
+    const size_t cpu_index = task->cpu_id;
+    if (cpu_index >= get_cpu_num() || cpu_index >= MAX_CPU_NUM) return -1;
+    PROCESSOR_INFO *cpu = get_cpu(cpu_index);
     lock_queue *queue = cpu != NULL ? cpu->scheduler_queue : NULL;
     if (queue == NULL) return -1;
 
@@ -1044,11 +1058,11 @@ int scheduler_wake_task_cpu(tcb_t task)
     // owning the same queue lock used to publish a new deadline and WAIT.
     if (__atomic_load_n(&task->status, __ATOMIC_ACQUIRE) == WAIT) {
         task->wakeup_time = 0;
-        apply_eevdf_wakeup_credit(task, wakeup_base_vruntime_locked(cpu));
+        apply_eevdf_wakeup_credit(task, wakeup_base_vruntime_locked(cpu, scheduler_references[cpu_index].vruntime_floor));
         // A concurrent kill must remain terminal even during preparation.
         TaskStatus waiting = WAIT;
         if (__atomic_compare_exchange_n(&task->status, &waiting, START, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
-            wake_cpu = static_cast<int>(task->cpu_id);
+            wake_cpu = static_cast<int>(cpu_index);
     }
     spin_unlock(&queue->lock);
     return wake_cpu;
@@ -1174,7 +1188,8 @@ static size_t add_task_impl(tcb_t new_task, lock_node *prepared, bool prefer_ap 
 
     uint64_t now = nanoTime();
     spin_lock(&min_cpu->scheduler_queue->lock);
-    uint64_t base_vruntime = queue_average_vruntime(min_cpu->scheduler_queue, NULL, now, NULL, NULL);
+    uint64_t base_vruntime = queue_average_vruntime(min_cpu->scheduler_queue, NULL, now, NULL, NULL,
+                                                   scheduler_references[min_cpu_index].vruntime_floor);
     spin_unlock(&min_cpu->scheduler_queue->lock);
     init_task_eevdf_entity(new_task, base_vruntime, now);
     new_task->cpu_id      = min_cpu_index;

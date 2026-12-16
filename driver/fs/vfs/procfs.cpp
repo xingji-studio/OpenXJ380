@@ -998,18 +998,20 @@ char *proc_gen_mounts(size_t *context_len) {
 
 static const char *cpu_feature_name(uint32_t bit, bool in_edx)
 {
-    static const char *edx_names[] = {
+    static const char *edx_names[32] = {
         [0]="fpu", [1]="vme", [2]="de", [3]="pse", [4]="tsc", [5]="msr",
         [6]="pae", [7]="mce", [8]="cx8", [9]="apic", [11]="sep",
         [12]="mtrr", [13]="pge", [14]="mca", [15]="cmov", [16]="pat",
         [17]="pse36", [19]="clflush", [23]="mmx", [24]="fxsr",
         [25]="sse", [26]="sse2", [28]="ht", [31]="pbe"
     };
-    static const char *ecx_names[] = {
-        [0]="pni", [1]="pclmulqdq", [9]="ssse3", [12]="fma",
+    // XCR0 enables only x87 and SSE. FXSAVE64 cannot preserve YMM state,
+    // so omit AVX, AVX2, FMA and F16C even when the CPU supports them.
+    static const char *ecx_names[32] = {
+        [0]="pni", [1]="pclmulqdq", [9]="ssse3",
         [13]="cx16", [19]="sse4_1", [20]="sse4_2", [22]="movbe",
         [23]="popcnt", [25]="aes", [26]="xsave", [27]="osxsave",
-        [28]="avx", [29]="f16c", [30]="rdrand"
+        [30]="rdrand"
     };
     if (in_edx) {
         if (bit < 32 && edx_names[bit]) return edx_names[bit];
@@ -1024,7 +1026,7 @@ static void append_flags(char *buf, size_t *pos, size_t buf_size, uint32_t edx, 
     static const char *extra[] = {"syscall", "nx", "pdpe1gb", "rdtscp", "lm",
                                   "constant_tsc", "rep_good", "nopl", "xtopology",
                                   "cpuid", "tsc_known_freq", "hypervisor", "lahf_lm",
-                                  "abm", "3dnowprefetch", "fsgsbase", "bmi1", "avx2",
+                                  "abm", "3dnowprefetch", "fsgsbase", "bmi1",
                                   "smep", "bmi2", "erms", "invpcid", "rdseed", "adx",
                                   "smap", "clflushopt", "sha_ni", NULL};
     for (uint32_t i = 0; i < 32; i++) {

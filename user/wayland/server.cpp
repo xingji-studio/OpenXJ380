@@ -366,8 +366,11 @@ struct Session
             return backend.dmabuf->snapshot(backend.context, buffer->image, state->pixels) ||
                    reject(id, 2, "GPU snapshot failed");
         const auto *source = static_cast<const uint8_t *>(buffer->pool->mapping) + buffer->offset;
-        for (uint32_t row = 0; row < buffer->height; ++row)
-            memcpy(state->pixels + size_t(row) * row_bytes, source + size_t(row) * buffer->stride, row_bytes);
+        if (buffer->stride == row_bytes)
+            memcpy(state->pixels, source, bytes);
+        else
+            for (uint32_t row = 0; row < buffer->height; ++row)
+                memcpy(state->pixels + size_t(row) * row_bytes, source + size_t(row) * buffer->stride, row_bytes);
         return true;
     }
     Surface *surface(uint32_t id)

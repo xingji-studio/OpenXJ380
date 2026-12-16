@@ -34,10 +34,15 @@ struct LargeReadCache
 {
     static constexpr xjext4::Size kBytes = xjext4::kMaximumReadBlocks * 4096;
     static constexpr unsigned kPages = kBytes / PAGE_SIZE;
-    static constexpr unsigned kSlots = 64;
+    // A repeated scan larger than the LRU evicts every entry before its
+    // next use. Allow a second bank for large shared libraries on roomy
+    // machines. Both banks still bypass one-pass streams.
+    static constexpr unsigned kBaseSlots = 64;
+    static constexpr unsigned kSlots = 2 * kBaseSlots;
     static constexpr unsigned kHistory = 128;
     static constexpr uint64_t kIdleNs = 30ULL * 1000000000;
     static constexpr uint64_t kReservePages = (512ULL << 20) / PAGE_SIZE;
+    static constexpr uint64_t kExtraReservePages = (1024ULL << 20) / PAGE_SIZE;
     static_assert(kBytes == 1024 * 1024 && kBytes % PAGE_SIZE == 0);
 
     struct Slot
@@ -48,6 +53,15 @@ struct LargeReadCache
     uint64_t recent[kHistory]; // Offset + 1, never file data or user addresses.
     unsigned next, checks;
     uint64_t serial, last_use;
+
+    void release_extra()
+    {
+        for (unsigned i = kBaseSlots; i < kSlots; ++i)
+        {
+            if (slots[i].frame) free_frames(slots[i].frame, kPages);
+            slots[i] = {};
+        }
+    }
 
     void release()
     {
@@ -60,9 +74,10 @@ struct LargeReadCache
     // not need a timer callback or allocator work in interrupt context.
     void trim()
     {
-        if (serial && !(++checks % 128) &&
-            (nanoTime() - last_use >= kIdleNs || buddy_free_page_count() < kReservePages))
-            release();
+        if (!serial || ++checks % 128) return;
+        uint64_t available = buddy_free_page_count();
+        if (nanoTime() - last_use >= kIdleNs || available < kReservePages) release();
+        else if (available < kExtraReservePages) release_extra();
     }
 
     void invalidate(uint64_t offset, xjext4::Size length)
@@ -83,9 +98,15 @@ struct LargeReadCache
         if (serial && (now - last_use >= kIdleNs || available < kReservePages)) release();
         if (available < kReservePages) return backend(context, offset, output, kBytes);
 
+        // Leave room for the next allocation before growing. At the
+        // threshold reuse existing slots, without growing and immediately
+        // throwing them away on the next read.
+        if (available < kExtraReservePages && slots[kBaseSlots].frame) release_extra();
         Slot *victim = slots;
-        for (Slot &slot : slots)
+        for (unsigned i = 0; i < kSlots; ++i)
         {
+            Slot &slot = slots[i];
+            if (i >= kBaseSlots && !slot.frame && available < kExtraReservePages + kPages) continue;
             if (slot.use && slot.offset == offset)
             {
                 slot.use = ++serial;
@@ -271,19 +292,75 @@ static void poison_operations()
     }
 }
 
-static int lock_operation(bool *recovered)
+// A stream of small synchronous writes can retake the mount between every
+// pair of attempts by a sleeping reader. Give existing waiters one retry
+// interval before a new arrival takes a free mutex. This is only a hint:
+// cancellation cannot leave a ticket or a pointer to a dead task behind.
+static bool operation_handoff;
+
+// Disk commits hold this same mutex across several durability barriers.
+// After a collision, let a short run of page reads drain between commits.
+// Start the window at the outer writer's unlock, never while waiting for
+// disk completion. No reader, cancelled or live, can extend that window.
+static bool read_waiting;
+static uint64_t read_start;
+static constexpr uint64_t kReadHandoffNs = 2000000;
+
+static void offer_read_handoff()
 {
+    if (__atomic_exchange_n(&read_waiting, false, __ATOMIC_RELAXED))
+        __atomic_store_n(&read_start, nanoTime(), __ATOMIC_RELEASE);
+}
+
+static bool read_handoff_active()
+{
+    uint64_t stamp = __atomic_load_n(&read_start, __ATOMIC_ACQUIRE);
+    if (!stamp) return false;
+    if (nanoTime() - stamp < kReadHandoffNs) return true;
+    __atomic_compare_exchange_n(&read_start, &stamp, 0, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+    return false;
+}
+
+static int lock_operation(bool *recovered, bool reading)
+{
+    if (__atomic_load_n(&operation_handoff, __ATOMIC_RELAXED) &&
+        scheduler_is_enabled() && (get_rflags() & (1ULL << 9)) && !mutex_is_locked(&operation_lock) &&
+        !(reading && read_handoff_active()))
+        scheduler_sleep_ns(100000ULL);
+
     // Yield once for a short handoff. A journal commit can span several disk
     // completions. Repeated yields then rescan the run queue on every waiting
     // CPU. Sleep only outside the mutex metadata lock, and retry the full
     // owner/recovery check even after a timed wake.
     bool yielded = false;
+    unsigned deferrals = 0;
     for (;;)
     {
-        int status = mutex_trylock_recoverable(&operation_lock, recovered);
-        if (status != -EBUSY) return status;
-        if (yielded && scheduler_is_enabled() && (get_rflags() & (1ULL << 9)))
+        // Cover writers already waiting when the reader arrived. Cap the
+        // extra retries per acquisition even if new readers keep arriving.
+        // A recursive owner always goes directly through the actual mutex.
+        if (!reading && deferrals < 16 && read_handoff_active() && scheduler_is_enabled() &&
+            (get_rflags() & (1ULL << 9)) && !mutex_is_locked(&operation_lock))
+        {
+            ++deferrals;
             scheduler_sleep_ns(100000ULL);
+            continue;
+        }
+        int status = mutex_trylock_recoverable(&operation_lock, recovered);
+        if (status != -EBUSY)
+        {
+            // A recursive acquisition must not consume a pending handoff.
+            if (!status && (operation_depth == 0 || *recovered) &&
+                __atomic_load_n(&operation_handoff, __ATOMIC_RELAXED))
+                __atomic_store_n(&operation_handoff, false, __ATOMIC_RELAXED);
+            return status;
+        }
+        if (reading) __atomic_store_n(&read_waiting, true, __ATOMIC_RELAXED);
+        if (yielded && scheduler_is_enabled() && (get_rflags() & (1ULL << 9)))
+        {
+            __atomic_store_n(&operation_handoff, true, __ATOMIC_RELAXED);
+            scheduler_sleep_ns(100000ULL);
+        }
         else
         {
             scheduler_yield();
@@ -299,12 +376,15 @@ class Guard
 {
     tcb_t task = NULL;
     bool locked = false;
+    bool reading;
 
 public:
-    Guard()
+    enum Intent { Normal, Read };
+
+    explicit Guard(Intent intent = Normal) : reading(intent == Read)
     {
         bool recovered = false;
-        if (lock_operation(&recovered))
+        if (lock_operation(&recovered, reading))
         {
             // No protected mount traversal without ownership. Backend and
             // cleanup gates honor this latch immediately; the next successful
@@ -333,7 +413,11 @@ public:
     {
         if (!locked) return;
         if (task) --task->ime_storage_depth;
-        if (operation_owner == task && operation_depth && !--operation_depth) operation_owner = NULL;
+        if (operation_owner == task && operation_depth && !--operation_depth)
+        {
+            operation_owner = NULL;
+            if (!reading) offer_read_handoff();
+        }
         mutex_unlock(&operation_lock);
     }
 };
@@ -951,7 +1035,7 @@ static void unmount_volume(void *context)
 
 static void open_node(void *, const char *, vfs_node_t node)
 {
-    Guard guard;
+    Guard guard(Guard::Read);
     if (node->handle) update((Node *)node->handle, node);
 }
 
@@ -975,13 +1059,13 @@ static void close_node(void *context) { (void)finalize_node(context, NULL); }
 
 static int stat_node(void *context, vfs_node_t node)
 {
-    Guard guard;
+    Guard guard(Guard::Read);
     return context && node ? update((Node *)context, node) : -EINVAL;
 }
 
 static size_t read_node(void *context, void *buffer, size_t offset, size_t length)
 {
-    Guard guard;
+    Guard guard(Guard::Read);
     Node *handle = (Node *)context;
     if (!handle || !buffer) { failure(-EINVAL); return (size_t)-1; }
     if (operation_has_failed() || handle->mount->io_failed || handle->deleted)
@@ -2141,7 +2225,7 @@ bool ext4fs_owns_node(vfs_node_t node)
 int ext4fs_stat(vfs_node_t node, struct stat *result)
 {
     if (!ext4fs_owns_node(node) || !node->handle || !result) return -EINVAL;
-    Guard guard;
+    Guard guard(Guard::Read);
     const Node *handle = (Node *)node->handle;
     if (operation_has_failed() || handle->mount->io_failed) return failure(-EIO);
     const xjext4::Inode &inode = handle->inode;
@@ -2170,7 +2254,7 @@ int ext4fs_stat(vfs_node_t node, struct stat *result)
 int ext4fs_statfs(vfs_node_t node, struct statfs *result)
 {
     if (!ext4fs_owns_node(node) || !node->handle || !result) return -EINVAL;
-    Guard guard;
+    Guard guard(Guard::Read);
     if (operation_has_failed() || ((Node *)node->handle)->mount->io_failed) return failure(-EIO);
     Mount *mount = ((Node *)node->handle)->mount;
     const xjext4::Volume &volume = view(mount);
