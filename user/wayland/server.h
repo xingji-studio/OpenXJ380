@@ -108,6 +108,28 @@ struct PointerLockBackend
 // Only full-surface locks can activate. Region-limited locks and confinement
 // remain pending until those policies have a native implementation.
 bool enable_pointer_constraints(Session *session, const PointerLockBackend &backend);
+struct TextInputState
+{
+    // A new nonzero control identifies each committed enable, including
+    // moves between two editors on the same surface. Coordinates are local
+    // to the wl_surface, before cropping to window geometry.
+    uint32_t control;
+    int32_t x, y, width, height;
+    bool enabled, password;
+};
+struct TextInputBackend
+{
+    // Uses Backend.context. Disable, focus loss and destruction withdraw
+    // the old surface's context with a zero state. Treat hidden, sensitive
+    // and PIN fields like passwords and bypass the native input method.
+    void (*update)(void *, uint32_t surface, const TextInputState &);
+};
+// Advertise text-input-v3 (interface version 1) only after this opt-in,
+// before feeding any requests, on a session with a keyboard-capable seat.
+bool enable_text_input(Session *session, const TextInputBackend &backend);
+// Send committed UTF-8 followed by done. Late input for an inactive,
+// unfocused or protected editor is ignored without failing the connection.
+bool commit_text(Session *session, uint32_t surface, const char *utf8);
 void destroy(Session *session);
 
 // Takes ownership of every supplied FD, including on failure. Bytes and FDs

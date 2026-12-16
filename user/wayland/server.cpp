@@ -2,6 +2,7 @@
 // Written against the published Wayland 1.23 and xdg-shell 1.36 protocols.
 // This is an independent implementation, not a source port of a compositor.
 #include "server.h"
+#include "../xapi/include/ime_utf8.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -16,7 +17,7 @@ enum Kind { Display, Registry, Callback, Compositor, Shm, PoolObject, BufferObje
             SurfaceObject, Region, Shell, XdgSurface, Toplevel, Output, Seat, PointerObject, KeyboardObject,
             DataManager, DataSourceObject, DataDevice, DataOffer, DmabufFactory, DmabufParams, Drm,
             RelativeManager, RelativePointer, ConstraintsManager, LockedPointer, ConfinedPointer, DmabufFeedback,
-            DecorationManager, ToplevelDecoration };
+            DecorationManager, ToplevelDecoration, TextInputManager, TextInputObject };
 constexpr const char *interfaces[] = {
     "wl_display", "wl_registry", "wl_callback", "wl_compositor", "wl_shm", "wl_shm_pool", "wl_buffer",
     "wl_surface", "wl_region", "xdg_wm_base", "xdg_surface", "xdg_toplevel", "wl_output", "wl_seat",
@@ -24,9 +25,16 @@ constexpr const char *interfaces[] = {
     "zwp_linux_dmabuf_v1", "zwp_linux_buffer_params_v1", "wl_drm",
     "zwp_relative_pointer_manager_v1", "zwp_relative_pointer_v1", "zwp_pointer_constraints_v1",
     "zwp_locked_pointer_v1", "zwp_confined_pointer_v1", "zwp_linux_dmabuf_feedback_v1",
-    "zxdg_decoration_manager_v1", "zxdg_toplevel_decoration_v1"
+    "zxdg_decoration_manager_v1", "zxdg_toplevel_decoration_v1",
+    "zwp_text_input_manager_v3", "zwp_text_input_v3"
 };
-static_assert(sizeof(interfaces) / sizeof(interfaces[0]) == ToplevelDecoration + 1, "protocol interface inventory");
+static_assert(sizeof(interfaces) / sizeof(interfaces[0]) == TextInputObject + 1, "protocol interface inventory");
+struct TextInput
+{
+    TextInputState pending;
+    uint32_t commits;
+    bool changed;
+};
 struct Constraint
 {
     uint32_t lifetime;
@@ -111,7 +119,8 @@ constexpr Global globals[] = {
     {7, "zwp_linux_dmabuf_v1", dmabuf_feedback_version, DmabufFactory}, {8, "wl_drm", 2, Drm},
     {9, "zwp_relative_pointer_manager_v1", 1, RelativeManager},
     {10, "zwp_pointer_constraints_v1", 1, ConstraintsManager},
-    {11, "zxdg_decoration_manager_v1", 1, DecorationManager}
+    {11, "zxdg_decoration_manager_v1", 1, DecorationManager},
+    {12, "zwp_text_input_manager_v3", 1, TextInputManager}
 };
 
 class Reader
@@ -207,10 +216,23 @@ struct Session
     PointerLockBackend pointer_lock;
     uint32_t active_lock;
     int32_t pointer_x, pointer_y;
+    TextInputBackend text_input;
+    uint32_t active_text_input, text_control;
+    bool text_password;
+
+    void deactivate_text_input()
+    {
+        if (!active_text_input) return;
+        active_text_input = 0;
+        text_password = false;
+        text_input.update(backend.context, keyboard_surface, {});
+    }
 
     bool reject(uint32_t object, uint32_t code, const char *message)
     {
         if (failed) return false;
+        deactivate_text_input();
+        if (text_input.update) memset(wire, 0, length);
         if (active_lock) unlock_constraint(active_lock, this->object(active_lock), false);
         Event(1, 0).word(object).word(code).string(message).send(backend);
         failed = true;
@@ -494,6 +516,50 @@ struct Session
         }
         return true;
     }
+    bool text_focus(uint32_t target, bool enter)
+    {
+        if (!text_input.update) return true;
+        if (!enter) deactivate_text_input();
+        for (uint32_t id = 2; id < object_limit; ++id)
+        {
+            Object *object = lookup(id, TextInputObject);
+            if (!object) continue;
+            auto *input = static_cast<TextInput *>(object->data);
+            // State belongs to the focused editor. The commit counter belongs
+            // to the object and survives leave/enter and repeated enables.
+            input->pending = {};
+            input->changed = false;
+            if (!Event(id, enter ? 0 : 1).word(target).send(backend)) return false;
+        }
+        return true;
+    }
+    void commit_input_state(uint32_t id, TextInput *input)
+    {
+        ++input->commits;
+        if (!keyboard_surface || !input->changed) return;
+        input->changed = false;
+        TextInputState &pending = input->pending;
+        if (active_text_input && active_text_input != id)
+        {
+            // A seat may have multiple text-input objects but only one
+            // enabled editor. A conflicting enable must not take over later.
+            pending = {};
+            return;
+        }
+        if (!pending.enabled)
+        {
+            deactivate_text_input();
+            return;
+        }
+        if (!pending.control)
+        {
+            if (++text_control == 0) ++text_control;
+            pending.control = text_control;
+        }
+        active_text_input = id;
+        text_password = pending.password;
+        text_input.update(backend.context, keyboard_surface, pending);
+    }
     bool keyboard_focus(uint32_t target, bool notify_activation = true)
     {
         if (target && !surface(target)) return false;
@@ -501,6 +567,7 @@ struct Session
         if (active_lock && !unlock_constraint(active_lock, object(active_lock), true)) return false;
         uint32_t previous = keyboard_surface;
         bool had_focus = previous != 0;
+        if (previous && !text_focus(previous, false)) return false;
         if (keyboard_surface)
             for (uint32_t id = 2; id < object_limit; ++id)
                 if (lookup(id, KeyboardObject) && !Event(id, 2).word(next_serial()).word(keyboard_surface).send(backend))
@@ -525,7 +592,7 @@ struct Session
                 (!Event(id, 1).word(next_serial()).word(target).array(nullptr, 0).send(backend) ||
                  !Event(id, 4).word(next_serial()).word(modifiers_depressed).word(modifiers_latched)
                      .word(modifiers_locked).word(modifiers_group).send(backend))) return false;
-        return update_constraints();
+        return text_focus(target, true) && update_constraints();
     }
     bool pointer_focus(uint32_t target, int32_t x, int32_t y, uint32_t time)
     {
@@ -642,6 +709,7 @@ struct Session
             if (global.kind == RelativeManager && (!relative_pointer_enabled || !seat_available())) continue;
             if (global.kind == ConstraintsManager && (!pointer_lock.lock || !seat_available())) continue;
             if (global.kind == DecorationManager && !server_decorations) continue;
+            if (global.kind == TextInputManager && (!text_input.update || !seat_available())) continue;
             if (!Event(id, 0).word(global.name).string(global.interface).word(global_version(global)).send(backend))
                 return false;
         }
@@ -775,6 +843,8 @@ struct Session
                     return reject(id, 0, "native pointer capture is unavailable");
                 if (global.kind == DecorationManager && !server_decorations)
                     return reject(id, 0, "server decorations are unavailable");
+                if (global.kind == TextInputManager && (!text_input.update || !seat_available()))
+                    return reject(id, 0, "text input is unavailable");
                 if (strcmp(interface, global.interface) || !version || version > global_version(global))
                     return malformed();
                 if (!add(child, global.kind, version)) return false;
@@ -809,6 +879,73 @@ struct Session
                 return true;
             }
             return reject(id, 0, "unknown global");
+        }
+        case TextInputManager:
+        {
+            if (!opcode && reader.done()) return deleted(id);
+            if (opcode != 1) return malformed();
+            const uint32_t child = reader.word(), seat = reader.word();
+            if (!reader.done() || !lookup(seat, Seat)) return malformed();
+            Object *created = add(child, TextInputObject);
+            if (!created) return false;
+            created->data = calloc(1, sizeof(TextInput));
+            if (!created->data) return reject(id, 2, "text input allocation failed");
+            return !keyboard_surface || Event(child, 0).word(keyboard_surface).send(backend);
+        }
+        case TextInputObject:
+        {
+            auto *input = static_cast<TextInput *>(object->data);
+            if (!opcode && reader.done())
+            {
+                if (active_text_input == id) deactivate_text_input();
+                free(input);
+                return deleted(id);
+            }
+            if ((opcode == 1 || opcode == 2) && reader.done())
+            {
+                input->pending = {};
+                input->pending.enabled = opcode == 1;
+            }
+            else if (opcode == 3)
+            {
+                // This backend has no surrounding-text consumer. Validate the
+                // wire string and byte positions without retaining its contents.
+                const char *text = reader.string();
+                const uint32_t cursor = reader.word(), anchor = reader.word();
+                const size_t length = strlen(text);
+                if (!reader.done() || length > 4000 || !ime_utf8_valid(text, length + 1) ||
+                    cursor > length || anchor > length || (text[cursor] & 0xc0) == 0x80 ||
+                    (text[anchor] & 0xc0) == 0x80) return malformed();
+                return true;
+            }
+            else if (opcode == 4) // Change cause only concerns surrounding text.
+            {
+                const uint32_t cause = reader.word();
+                return (reader.done() && cause <= 1) || malformed();
+            }
+            else if (opcode == 5)
+            {
+                const uint32_t hint = reader.word(), purpose = reader.word();
+                if (!reader.done()) return malformed();
+                constexpr uint32_t hidden = 0x40, sensitive = 0x80, password = 8, pin = 9;
+                input->pending.password = (hint & (hidden | sensitive)) || purpose == password || purpose == pin;
+            }
+            else if (opcode == 6)
+            {
+                input->pending.x = int32_t(reader.word());
+                input->pending.y = int32_t(reader.word());
+                input->pending.width = int32_t(reader.word());
+                input->pending.height = int32_t(reader.word());
+                if (!reader.done() || input->pending.width < 0 || input->pending.height < 0) return malformed();
+            }
+            else if (opcode == 7 && reader.done())
+            {
+                commit_input_state(id, input);
+                return true;
+            }
+            else return malformed();
+            input->changed = true;
+            return true;
         }
         case DecorationManager:
         {
@@ -1501,9 +1638,28 @@ bool enable_pointer_constraints(Session *session, const PointerLockBackend &back
     return true;
 }
 
+bool enable_text_input(Session *session, const TextInputBackend &backend)
+{
+    if (!session || session->failed || session->request.object || session->length || session->descriptor_count ||
+        !session->seat_available() || !backend.update) return false;
+    session->text_input = backend;
+    return true;
+}
+
+bool commit_text(Session *session, uint32_t surface, const char *utf8)
+{
+    if (!session || session->failed || !utf8 || !*utf8 || !ime_utf8_valid(utf8, 1024)) return false;
+    const uint32_t id = session->active_text_input;
+    if (!id || surface != session->keyboard_surface || session->text_password) return true;
+    const auto *input = static_cast<TextInput *>(session->objects[id]->data);
+    return Event(id, 3).string(utf8).send(session->backend) &&
+           Event(id, 5).word(input->commits).send(session->backend);
+}
+
 void destroy(Session *session)
 {
     if (!session) return;
+    session->deactivate_text_input();
     if (session->active_lock)
         session->unlock_constraint(session->active_lock, session->object(session->active_lock), false);
     // Surface refs can outlive protocol buffer/pool objects. Retire this layer
@@ -1530,7 +1686,8 @@ void destroy(Session *session)
         if (object && object->kind == DmabufParams) session->release_parameters(static_cast<Parameters *>(object->data));
         if (object && object->kind == PoolObject) session->release(static_cast<Pool *>(object->data));
         if (object && object->kind == DataSourceObject) session->release(static_cast<DataSource *>(object->data));
-        if (object && (object->kind == LockedPointer || object->kind == ConfinedPointer)) free(object->data);
+        if (object && (object->kind == LockedPointer || object->kind == ConfinedPointer ||
+                       object->kind == TextInputObject)) free(object->data);
         free(object);
     }
     for (auto *offer : session->offers)
@@ -1582,6 +1739,8 @@ FeedResult feed_budgeted(Session *session, const void *bytes, size_t length,
             !session->descriptor_count) break;
         Reader reader(session->wire + 8, size - 8);
         session->request = {interfaces[object->kind], id, opcode, size, (size - 8) / 4, {}};
+        // The diagnostic prefix must not expose the editor's surrounding text.
+        if (object->kind == TextInputObject && opcode == 3) session->request.argument_count = 0;
         if (session->request.argument_count > 4) session->request.argument_count = 4;
         memcpy(session->request.arguments, session->wire + 8, session->request.argument_count * sizeof(uint32_t));
         if (!session->dispatch(id, opcode, reader))
@@ -1591,6 +1750,7 @@ FeedResult feed_budgeted(Session *session, const void *bytes, size_t length,
         }
         session->length -= size;
         memmove(session->wire, session->wire + size, session->length);
+        if (session->text_input.update) memset(session->wire + session->length, 0, size);
         ++dispatched;
     }
     return dispatched == request_limit && session->length >= 8 ? FeedResult::Buffered : FeedResult::NeedsInput;

@@ -20,7 +20,7 @@ static uint64_t       engine_pid, engine_session, launch_generation             
 static uint64_t       ui_revision = 1;
 static uint32_t       modifiers;
 static bool           shift_down, shift_tap;
-static bool           held_keys[256];
+static bool           held_keys[768]; // Native values or evdev codes, reset on every focus/context change.
 static uint64_t       mode_notice_revision, mode_notice_until;
 static bool           launch_requested, reset_pending = true;
 static XImeUiV2       ui;
@@ -32,6 +32,8 @@ static const uint64_t EVENT_TIMEOUT_NS = 2000000000ULL;
 struct PendingEvent
 {
     XImeEventV2 event;
+    ImeKeyDelivery key;
+    bool      paired_down, suppress_pass;
     bool      fetched, replied;
     uint32_t  action;
     uint64_t  created;
@@ -256,12 +258,17 @@ void ime_set_focus(const ImeFocus *next)
         ++ui_revision;
 }
 
+static void set_modifiers_locked(uint32_t value)
+{
+    modifiers = value & ~XIME_MOD_SHIFT_TAP;
+    if (modifiers & (XIME_MOD_CTRL | XIME_MOD_ALT | XIME_MOD_WIN)) shift_tap = false;
+}
+
 void ime_set_modifiers(uint32_t value)
 {
     if (!initialized) return;
     ImeGuard guard;
-    modifiers = value & ~XIME_MOD_SHIFT_TAP;
-    if (modifiers & (XIME_MOD_CTRL | XIME_MOD_ALT | XIME_MOD_WIN)) shift_tap = false;
+    set_modifiers_locked(value);
 }
 
 void ime_reset_input()
@@ -293,20 +300,17 @@ static bool queue_event(uint32_t kind, uint64_t type, uint64_t value, bool reser
     return true;
 }
 
-bool ime_filter_message(uint64_t type, uint64_t value, uint64_t callback, tcb_t task)
+static bool filter_message_locked(uint64_t type, uint64_t value, uint64_t callback, tcb_t task, uint32_t evdev_key = 0)
 {
-    if (!initialized || !task || !task->parent_group) return false;
-    if (type != MSG_KEYDOWN && type != MSG_KEYUP && type != MSG_KEYLONGPRESS && type != MSG_CHAR && type != MSG_SPCHAR)
-        return false;
-    ImeGuard guard;
     if (!engine_session || task->parent_group->pid != focus.pid || task->tid != focus.tid ||
         callback != focus.callback || !(focus.flags & XIME_CONTEXT_ENABLED) || (focus.flags & XIME_CONTEXT_PASSWORD))
         return false;
     bool toggle = false;
-    if (value < 256 && value != XIME_KEY_SHIFT)
+    if (value != XIME_KEY_SHIFT && (evdev_key || value < 256))
     {
-        if (type == MSG_KEYDOWN) held_keys[value] = true;
-        if (type == MSG_KEYUP) held_keys[value] = false;
+        const uint32_t index = evdev_key ? evdev_key : uint32_t(value);
+        if (type == MSG_KEYDOWN) held_keys[index] = true;
+        if (type == MSG_KEYUP) held_keys[index] = false;
     }
     if (value == XIME_KEY_SHIFT && type != MSG_CHAR)
     {
@@ -346,9 +350,72 @@ bool ime_filter_message(uint64_t type, uint64_t value, uint64_t callback, tcb_t 
     return true;
 }
 
-bool ime_take_delivery(ImeDelivery *delivery)
+bool ime_filter_message(uint64_t type, uint64_t value, uint64_t callback, tcb_t task)
 {
-    if (!initialized || !delivery) return false;
+    if (!initialized || !task || !task->parent_group) return false;
+    if (type != MSG_KEYDOWN && type != MSG_KEYUP && type != MSG_KEYLONGPRESS && type != MSG_CHAR && type != MSG_SPCHAR)
+        return false;
+    ImeGuard guard;
+    return filter_message_locked(type, value, callback, task);
+}
+
+bool ime_filter_wayland_key(uint64_t type, uint64_t value, uint64_t character, uint32_t evdev_key,
+                            uint32_t flags, uint64_t callback, tcb_t task)
+{
+    if (!initialized || !task || !task->parent_group || !evdev_key || evdev_key > 767 ||
+        (type != MSG_KEYDOWN && type != MSG_KEYUP)) return false;
+    ImeGuard guard;
+    set_modifiers_locked(flags);
+    const bool repeat = held_keys[evdev_key];
+    const bool queued = filter_message_locked(type, value, callback, task, evdev_key);
+    if (type == MSG_KEYUP)
+    {
+        // The engine still receives KEYUP for its consumed-key and Shift
+        // state. A physical release never waits for that reply: changing
+        // fields could otherwise discard it and leave a delivered key held.
+        if (queued) events[(event_head + event_count - 1) % EVENT_CAPACITY].suppress_pass = true;
+        if (focus.pid != task->parent_group->pid || focus.tid != task->tid || focus.callback != callback) return false;
+        for (size_t i = event_count; i; --i)
+        {
+            ImeKeyDelivery &key = events[(event_head + i - 1) % EVENT_CAPACITY].key;
+            if (key.evdev_key != evdev_key || key.released) continue;
+            // A quick tap can finish before the engine decides its press.
+            // Publish both edges together only if that press is passed.
+            key.released = true;
+            key.release_modifiers = modifiers;
+            return true;
+        }
+        return false;
+    }
+    if (!queued) return false;
+    PendingEvent *press = &events[(event_head + event_count - 1) % EVENT_CAPACITY];
+    // Native clients receive KEYDOWN and a derived CHAR/SPCHAR. Wayland
+    // clients derive text from evdev themselves: wait for both IME decisions,
+    // then pass the physical press once, or just the committed UTF-8.
+    if (engine_session)
+    {
+        const uint64_t text_type = value >= ' ' && value < 128 ? MSG_CHAR : MSG_SPCHAR;
+        if (queue_event(XIME_EVENT_KEY, text_type, character))
+        {
+            press->paired_down = true;
+            press = &events[(event_head + event_count - 1) % EVENT_CAPACITY];
+        }
+        else fail_open_locked();
+    }
+    // Repeated spelling or deletion still reaches the engine. wl_keyboard
+    // repeat is client-side, so only the first press can own the release.
+    if (repeat) press->suppress_pass = true;
+    else
+    {
+        press->key.evdev_key = evdev_key;
+        press->key.modifiers = modifiers;
+    }
+    return true;
+}
+
+bool ime_take_key_delivery(ImeDelivery *delivery, ImeKeyDelivery *key)
+{
+    if (!initialized || !delivery || !key) return false;
     ImeGuard guard;
     while (event_count)
     {
@@ -359,6 +426,8 @@ bool ime_take_delivery(ImeDelivery *delivery)
         delivery->target  = focus;
         if (pending.action == XIME_REPLY_COMMIT_UTF8 && pending.text[pending.text_offset])
         {
+            *key = {};
+            key->committed = true;
             const char *s        = pending.text + pending.text_offset;
             size_t      n        = ime_utf8_scalar_bytes(s, XIME_COMMIT_BYTES - pending.text_offset);
             delivery->message    = MSG_CHAR;
@@ -374,11 +443,25 @@ bool ime_take_delivery(ImeDelivery *delivery)
                       (pending.event.modifiers & XIME_MOD_SHIFT_TAP)));
         delivery->message = pending.event.message;
         delivery->value   = pending.event.value;
+        *key = pending.key;
         event_head        = (event_head + 1) % EVENT_CAPACITY;
         --event_count;
-        if (pass) return true;
+        if (pending.paired_down)
+        {
+            // Both records were queued under this same lock. A focus reset
+            // invalidates the pair atomically, including during fail-open.
+            if (!pass) events[event_head].suppress_pass = true;
+            continue;
+        }
+        if (pass && !pending.suppress_pass) return true;
     }
     return false;
+}
+
+bool ime_take_delivery(ImeDelivery *delivery)
+{
+    ImeKeyDelivery key;
+    return ime_take_key_delivery(delivery, &key);
 }
 
 bool ime_snapshot_ui_v2(XImeUiV2 *out, int *x, int *y, uint64_t *revision)
