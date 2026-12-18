@@ -25,7 +25,10 @@ enum Kind { Display, Registry, Callback, Compositor, Shm, PoolObject, BufferObje
             Subcompositor,
             Subsurface,
             PositionerObject,
-            Popup
+            Popup,
+            SinglePixelManager,
+            Viewporter,
+            ViewportObject
 };
 constexpr const char *interfaces[] = {"wl_display",
                                       "wl_registry",
@@ -59,8 +62,11 @@ constexpr const char *interfaces[] = {"wl_display",
                                       "wl_subcompositor",
                                       "wl_subsurface",
                                       "xdg_positioner",
-                                      "xdg_popup"};
-static_assert(sizeof(interfaces) / sizeof(interfaces[0]) == Popup + 1, "protocol interface inventory");
+                                      "xdg_popup",
+                                      "wp_single_pixel_buffer_manager_v1",
+                                      "wp_viewporter",
+                                      "wp_viewport"};
+static_assert(sizeof(interfaces) / sizeof(interfaces[0]) == ViewportObject + 1, "protocol interface inventory");
 constexpr unsigned tree_depth_limit = 64;
 struct RectOp
 {
@@ -130,6 +136,14 @@ struct Buffer
     uint32_t id, offset, width, height, stride, format;
     Pool *pool;
     void *image;
+    uint8_t  single_pixel[4];
+    bool     single;
+};
+struct ViewportState
+{
+    int32_t source_x, source_y, source_width, source_height;
+    int32_t destination_width, destination_height;
+    bool    source_set, destination_set;
 };
 struct Surface;
 struct CachedChild
@@ -165,6 +179,8 @@ struct Surface
     Layout       layout, pending_layout;
     InputRegion  input, pending_input;
     uint32_t     subsurface, parent;
+    uint32_t      viewport_object;
+    ViewportState viewport, pending_viewport;
     bool         sub_role, synchronized;
     uint32_t     popup_parent;
     uint64_t     popup_order;
@@ -181,17 +197,19 @@ struct Object
 };
 struct Global { uint32_t name; const char *interface; uint32_t version; Kind kind; };
 constexpr Global globals[] = {
-    {1,  "wl_compositor",                   4,                       Compositor        },
-    {2,  "wl_shm",                          1,                       Shm               },
-    {3,  "xdg_wm_base",                     1,                       Shell             },
-    {4,  "wl_output",                       2,                       Output            },
-    {5,  "wl_seat",                         5,                       Seat              },
-    {6,  "wl_data_device_manager",          1,                       DataManager       },
-    {7,  "zwp_linux_dmabuf_v1",             dmabuf_feedback_version, DmabufFactory     },
-    {8,  "wl_drm",                          2,                       Drm               },
-    {9,  "zwp_relative_pointer_manager_v1", 1,                       RelativeManager   },
-    {10, "zwp_pointer_constraints_v1",      1,                       ConstraintsManager},
-    {11, "wl_subcompositor",                1,                       Subcompositor     }
+    {1,  "wl_compositor",                     4,                       Compositor        },
+    {2,  "wl_shm",                            1,                       Shm               },
+    {3,  "xdg_wm_base",                       1,                       Shell             },
+    {4,  "wl_output",                         2,                       Output            },
+    {5,  "wl_seat",                           5,                       Seat              },
+    {6,  "wl_data_device_manager",            1,                       DataManager       },
+    {7,  "zwp_linux_dmabuf_v1",               dmabuf_feedback_version, DmabufFactory     },
+    {8,  "wl_drm",                            2,                       Drm               },
+    {9,  "zwp_relative_pointer_manager_v1",   1,                       RelativeManager   },
+    {10, "zwp_pointer_constraints_v1",        1,                       ConstraintsManager},
+    {11, "wl_subcompositor",                  1,                       Subcompositor     },
+    {12, "wp_single_pixel_buffer_manager_v1", 1,                       SinglePixelManager},
+    {13, "wp_viewporter",                     1,                       Viewporter        }
 };
 
 class Reader
@@ -429,6 +447,11 @@ struct Session
         if (buffer->image)
             return backend.dmabuf->snapshot(backend.context, buffer->image, state->pixels) ||
                    reject(id, 2, "GPU snapshot failed");
+        if (buffer->single)
+        {
+            memcpy(state->pixels, buffer->single_pixel, sizeof(buffer->single_pixel));
+            return true;
+        }
         const auto *source = static_cast<const uint8_t *>(buffer->pool->mapping) + buffer->offset;
         if (buffer->stride == row_bytes)
             memcpy(state->pixels, source, bytes);
@@ -441,6 +464,48 @@ struct Session
     {
         Object *object = lookup(id, SurfaceObject);
         return object ? static_cast<Surface *>(object->data) : nullptr;
+    }
+    uint32_t surface_width(const Surface *state) const
+    {
+        if (!state || !state->current) return 0;
+        if (state->viewport.destination_set) return uint32_t(state->viewport.destination_width);
+        if (state->viewport.source_set) return uint32_t(state->viewport.source_width / 256);
+        return state->current->width / state->scale;
+    }
+    uint32_t surface_height(const Surface *state) const
+    {
+        if (!state || !state->current) return 0;
+        if (state->viewport.destination_set) return uint32_t(state->viewport.destination_height);
+        if (state->viewport.source_set) return uint32_t(state->viewport.source_height / 256);
+        return state->current->height / state->scale;
+    }
+    bool validate_viewport(uint32_t id, const ViewportState &viewport, const Buffer *buffer, uint32_t scale)
+    {
+        if (!viewport.source_set) return true;
+        if (!viewport.destination_set && ((viewport.source_width & 255) || (viewport.source_height & 255)))
+            return reject(id, 1, "viewport source size must be integral without destination");
+        if (!buffer) return true;
+        uint64_t right  = uint64_t(uint32_t(viewport.source_x)) + uint32_t(viewport.source_width);
+        uint64_t bottom = uint64_t(uint32_t(viewport.source_y)) + uint32_t(viewport.source_height);
+        return (right <= uint64_t(buffer->width / scale) * 256 && bottom <= uint64_t(buffer->height / scale) * 256) ||
+               reject(id, 2, "viewport source extends outside buffer");
+    }
+    uint32_t source_pixel(const Surface *state, uint32_t position, bool horizontal) const
+    {
+        const Buffer  *buffer        = state->current;
+        const uint32_t destination   = horizontal ? surface_width(state) : surface_height(state);
+        const uint32_t source_limit  = horizontal ? buffer->width : buffer->height;
+        const int32_t  source_origin = horizontal ? state->viewport.source_x : state->viewport.source_y;
+        const int32_t  source_extent = horizontal ? state->viewport.source_width : state->viewport.source_height;
+        const bool     cropped       = state->viewport.source_set;
+        const uint64_t extent        = cropped ? uint32_t(source_extent) : uint64_t(source_limit / state->scale) * 256;
+        const uint64_t origin        = cropped ? uint32_t(source_origin) : 0;
+        // Use bounded integer nearest-neighbor sampling. Mapping from the
+        // retained immutable buffer avoids rereading released SHM/GPU data on
+        // viewport-only commits, including synchronized subsurface updates.
+        const uint64_t logical = origin + (destination ? uint64_t(position) * extent / destination : 0);
+        const uint64_t pixel   = logical * state->scale / 256;
+        return uint32_t(pixel < source_limit ? pixel : source_limit - 1);
     }
     bool copy_layout(Layout &destination, const Layout &source)
     {
@@ -508,6 +573,7 @@ struct Session
             older->attached    = true;
         }
         older->scale         = newer->scale;
+        older->viewport      = newer->viewport;
         older->x             = newer->x;
         older->y             = newer->y;
         older->width         = newer->width;
@@ -756,8 +822,8 @@ struct Session
             const Placement &item = state->layout.items[i];
             if (item.surface == id)
             {
-                if (x >= 0 && y >= 0 && x < int64_t(state->current->width / state->scale) * 256 &&
-                    y < int64_t(state->current->height / state->scale) * 256 && input_contains(state, x, y))
+                if (x >= 0 && y >= 0 && x < int64_t(surface_width(state)) * 256 &&
+                    y < int64_t(surface_height(state)) * 256 && input_contains(state, x, y))
                     return id;
                 continue;
             }
@@ -838,8 +904,8 @@ struct Session
             return reject(id, 7, "GPU buffer allocation failed");
         }
         *buffer = {
-            1,       child, 0, d.width, d.height, d.width * 4, uint32_t(d.format == xrgb8888 || d.format == xbgr8888),
-            nullptr, image};
+            1,       child, 0,  d.width, d.height, d.width * 4, uint32_t(d.format == xrgb8888 || d.format == xbgr8888),
+            nullptr, image, {}, false};
         imported_bytes += bytes;
         created->data = buffer;
         return immediate || Event(id, 0).word(child).send(backend);
@@ -872,10 +938,9 @@ struct Session
         Surface *state = surface(object->parent);
         return seat_available() && !constraint->defunct && !constraint->limited && state && !state->input_limited &&
                state->current && (state->role || (state->x11 && state->x11_mapped)) &&
-               object->parent == pointer_surface && object->parent == keyboard_surface &&
-               pointer_x >= 0 && pointer_y >= 0 &&
-               int64_t(pointer_x) < int64_t(state->current->width / state->scale) * 256 &&
-               int64_t(pointer_y) < int64_t(state->current->height / state->scale) * 256;
+               object->parent == pointer_surface && object->parent == keyboard_surface && pointer_x >= 0 &&
+               pointer_y >= 0 && int64_t(pointer_x) < int64_t(surface_width(state)) * 256 &&
+               int64_t(pointer_y) < int64_t(surface_height(state)) * 256;
     }
     bool update_constraints()
     {
@@ -1207,14 +1272,16 @@ struct Session
             return success;
         }
         int64_t left = 0, top = 0;
-        int64_t right = state->current->width / state->scale, bottom = state->current->height / state->scale;
+        int64_t right = surface_width(state), bottom = surface_height(state);
+        bool    compose = count > 1 || state->viewport.source_set || state->viewport.destination_set;
         for (unsigned i = 0; i < count; ++i)
         {
             Surface *layer = surface(items[i].id);
+            compose        |= layer->viewport.source_set || layer->viewport.destination_set;
             if (items[i].x < left) left = items[i].x;
             if (items[i].y < top) top = items[i].y;
-            int64_t r = items[i].x + layer->current->width / layer->scale;
-            int64_t b = items[i].y + layer->current->height / layer->scale;
+            int64_t r = items[i].x + surface_width(layer);
+            int64_t b = items[i].y + surface_height(layer);
             if (r > right) right = r;
             if (b > bottom) bottom = b;
         }
@@ -1233,8 +1300,8 @@ struct Session
                 if (!layer->popup_role) continue;
                 if (items[i].x < left) left = items[i].x;
                 if (items[i].y < top) top = items[i].y;
-                int64_t r = items[i].x + layer->current->width / layer->scale;
-                int64_t b = items[i].y + layer->current->height / layer->scale;
+                int64_t r = items[i].x + surface_width(layer);
+                int64_t b = items[i].y + surface_height(layer);
                 if (r > right) right = r;
                 if (b > bottom) bottom = b;
             }
@@ -1262,7 +1329,7 @@ struct Session
                                  int32_t(top)};
         uint8_t *canvas       = nullptr;
         size_t   canvas_bytes = 0;
-        if (count > 1)
+        if (compose)
         {
             size_t bytes = size_t(right - left) * size_t(bottom - top) * 4;
             if (bytes > pool_limit - retained_bytes)
@@ -1285,17 +1352,17 @@ struct Session
                 if (!success) break;
                 int64_t x0 = items[i].x > left ? items[i].x : left;
                 int64_t y0 = items[i].y > top ? items[i].y : top;
-                int64_t x1 = items[i].x + layer->current->width / layer->scale;
-                int64_t y1 = items[i].y + layer->current->height / layer->scale;
+                int64_t x1 = items[i].x + surface_width(layer);
+                int64_t y1 = items[i].y + surface_height(layer);
                 if (x1 > right) x1 = right;
                 if (y1 > bottom) y1 = bottom;
                 for (int64_t y = y0; y < y1; ++y)
                     for (int64_t x = x0; x < x1; ++x)
                     {
+                        uint32_t       source_x = source_pixel(layer, uint32_t(x - items[i].x), true);
+                        uint32_t       source_y = source_pixel(layer, uint32_t(y - items[i].y), false);
                         const uint8_t *source =
-                            layer->pixels + (size_t(y - items[i].y) * layer->scale * layer->current->width +
-                                             size_t(x - items[i].x) * layer->scale) *
-                                                4;
+                            layer->pixels + (size_t(source_y) * layer->current->width + source_x) * 4;
                         uint8_t *destination = canvas + (size_t(y - top) * size_t(right - left) + size_t(x - left)) * 4;
                         unsigned alpha       = layer->current->format == 1 ? 255 : source[3];
                         for (unsigned channel = 0; channel < 3; ++channel)
@@ -1350,9 +1417,12 @@ struct Session
         Buffer  *buffer = state->attached ? state->pending : cached->attached ? cached->current : state->current;
         if (buffer && (buffer->width % state->pending_scale || buffer->height % state->pending_scale))
             return reject(id, 2, "buffer dimensions are not divisible by scale");
+        if (!validate_viewport(state->viewport_object, state->pending_viewport, buffer, state->pending_scale))
+            return false;
         if (cached->callback_count + state->callback_count > 32) return reject(id, 2, "cached frame callback limit");
         if (!copy_layout(cached->layout, state->pending_layout)) return false;
         cached->scale         = state->pending_scale;
+        cached->viewport      = state->pending_viewport;
         cached->x             = state->pending_x;
         cached->y             = state->pending_y;
         cached->width         = state->pending_width;
@@ -1415,6 +1485,17 @@ struct Session
                 cached->pixel_bytes = 0;
             }
             state->scale         = cached->scale;
+            state->viewport      = cached->viewport;
+            if (state->current && (state->current->width % state->scale || state->current->height % state->scale))
+            {
+                free_snapshot(cached);
+                return reject(id, 2, "buffer dimensions are not divisible by scale");
+            }
+            if (!validate_viewport(state->viewport_object, state->viewport, state->current, state->scale))
+            {
+                free_snapshot(cached);
+                return false;
+            }
             state->x             = cached->x;
             state->y             = cached->y;
             state->width         = cached->width;
@@ -1584,10 +1665,10 @@ struct Session
         // The embedding window is our work area. Do not pretend to know its
         // native desktop position, which the portable backend does not expose.
         int64_t bounds[] = {parent->width     ? parent->width
-                            : parent->current ? parent->current->width / parent->scale
+                            : parent->current ? surface_width(parent)
                                               : backend.output_width,
                             parent->height    ? parent->height
-                            : parent->current ? parent->current->height / parent->scale
+                            : parent->current ? surface_height(parent)
                                               : backend.output_height};
         if (positioner.x < 0 || positioner.y < 0 || int64_t(positioner.x) + positioner.anchor_width > bounds[0] ||
             int64_t(positioner.y) + positioner.anchor_height > bounds[1])
@@ -2188,6 +2269,95 @@ struct Session
             created->data = pool;
             return true;
         }
+        case SinglePixelManager:
+            if (!opcode && reader.done()) return deleted(id);
+            if (opcode != 1) return malformed();
+            {
+                uint32_t child = reader.word();
+                uint32_t red = reader.word(), green = reader.word(), blue = reader.word(), alpha = reader.word();
+                if (!reader.done()) return malformed();
+                Object *created = add(child, BufferObject);
+                auto   *buffer  = created ? static_cast<Buffer *>(calloc(1, sizeof(Buffer))) : nullptr;
+                if (!buffer) return reject(id, 2, "single-pixel buffer allocation failed");
+                auto component = [](uint32_t value) {
+                    // XAPI's freestanding stdint.h does not define UINT32_MAX.
+                    return uint8_t((uint64_t(value) * 255 + 0x7fffffffULL) / 0xffffffffULL);
+                };
+                buffer->references = 1;
+                buffer->id         = child;
+                buffer->width = buffer->height = 1;
+                buffer->stride                 = 4;
+                buffer->format                 = 0;
+                buffer->single_pixel[0]        = component(blue);
+                buffer->single_pixel[1]        = component(green);
+                buffer->single_pixel[2]        = component(red);
+                buffer->single_pixel[3]        = component(alpha);
+                buffer->single                 = true;
+                created->data                  = buffer;
+                return true;
+            }
+        case Viewporter:
+            if (!opcode && reader.done()) return deleted(id);
+            if (opcode != 1) return malformed();
+            {
+                uint32_t child = reader.word(), target = reader.word();
+                Surface *state = surface(target);
+                if (!reader.done() || !state || state->viewport_object)
+                    return reject(id, 0, "invalid surface or duplicate viewport");
+                Object *created = add(child, ViewportObject, 1, target);
+                if (!created) return false;
+                state->viewport_object = child;
+                return true;
+            }
+        case ViewportObject: {
+            Surface *state = surface(object->parent);
+            if (!opcode && reader.done())
+            {
+                if (state && state->viewport_object == id)
+                {
+                    state->viewport_object  = 0;
+                    state->pending_viewport = {};
+                }
+                return deleted(id);
+            }
+            if (!state) return reject(id, 3, "viewport surface was destroyed");
+            if (opcode == 1)
+            {
+                int32_t x = int32_t(reader.word()), y = int32_t(reader.word());
+                int32_t width = int32_t(reader.word()), height = int32_t(reader.word());
+                if (!reader.done()) return malformed();
+                if (x == -256 && y == -256 && width == -256 && height == -256)
+                    state->pending_viewport.source_set = false;
+                else
+                {
+                    if (x < 0 || y < 0 || width <= 0 || height <= 0)
+                        return reject(id, 0, "invalid viewport source rectangle");
+                    state->pending_viewport.source_x      = x;
+                    state->pending_viewport.source_y      = y;
+                    state->pending_viewport.source_width  = width;
+                    state->pending_viewport.source_height = height;
+                    state->pending_viewport.source_set    = true;
+                }
+                return true;
+            }
+            if (opcode == 2)
+            {
+                int32_t width = int32_t(reader.word()), height = int32_t(reader.word());
+                if (!reader.done()) return malformed();
+                if (width == -1 && height == -1)
+                    state->pending_viewport.destination_set = false;
+                else
+                {
+                    if (width <= 0 || height <= 0 || width > 8192 || height > 8192)
+                        return reject(id, 0, "invalid viewport destination size");
+                    state->pending_viewport.destination_width  = width;
+                    state->pending_viewport.destination_height = height;
+                    state->pending_viewport.destination_set    = true;
+                }
+                return true;
+            }
+            return malformed();
+        }
         case PoolObject:
         {
             auto *pool = static_cast<Pool *>(object->data);
@@ -2217,7 +2387,9 @@ struct Session
             if (!created) return false;
             auto *buffer = static_cast<Buffer *>(calloc(1, sizeof(Buffer)));
             if (!buffer) return reject(id, 2, "buffer allocation failed");
-            *buffer = {1, child, uint32_t(offset), uint32_t(width), uint32_t(height), uint32_t(stride), format, pool, nullptr};
+            *buffer = {
+                1,  child, uint32_t(offset), uint32_t(width), uint32_t(height), uint32_t(stride), format, pool, nullptr,
+                {}, false};
             ++pool->references;
             created->data = buffer;
             return true;
@@ -2265,6 +2437,9 @@ struct Session
                 discard_cache(state);
                 for (uint32_t child = 2; child < object_limit; ++child)
                 {
+                    Object *candidate = this->object(child);
+                    if (candidate && candidate->kind == ViewportObject && candidate->parent == id)
+                        candidate->parent = 0;
                     Surface *sub = surface(child);
                     if (!sub) continue;
                     if (sub->parent == id)

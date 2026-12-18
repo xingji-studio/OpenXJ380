@@ -43,6 +43,25 @@ composition, logical buffer scales, bounded extents and child-local hit testing.
 Destroying a role removes its cached dependencies and preserves the permanent
 surface role; parent destruction or numeric ID reuse cannot revive an orphan.
 
+`wp_single_pixel_buffer_manager_v1` v1 creates immutable 1x1 buffers from
+normalized, premultiplied 32-bit RGBA values. Manager and buffer lifetimes are
+independent; attaching a buffer retains its contents even after its protocol ID
+is destroyed or reused. `wp_viewporter` v1 adds double-buffered source cropping
+and destination scaling, including fractional source coordinates and the
+buffer-scale-before-viewport ordering. The resulting logical size drives
+composition, input bounds and popup placement. Viewport-only commits reuse
+retained SHM pixels or immutable GPU captures, never released producer memory.
+Synchronized child snapshots retain their own viewport state; viewport/surface
+destruction and ID reuse cannot mutate an already captured update.
+
+`wp_presentation` is not advertised. The portable backend currently reports
+pixel publication success, not display completion or a presentation timestamp.
+KWin 6.8.4 in the prepared XBPS root requires this protocol during nested
+Wayland initialization, so the globals implemented here do not establish full
+KDE startup. A presentation-feedback implementation must first define an honest
+backend completion contract; merely timestamping a successful publication must
+not be reported as measured scanout, VSYNC or hardware completion.
+
 The advertised xdg-shell v1 also implements positioners and popups: copied
 placement rules, anchor/gravity/offset, flip/slide/resize constraints, initial
 configure/ack, mapped-parent checks, stacking and topmost destruction. Popup
