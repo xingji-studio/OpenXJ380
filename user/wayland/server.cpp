@@ -28,7 +28,11 @@ enum Kind { Display, Registry, Callback, Compositor, Shm, PoolObject, BufferObje
             Popup,
             SinglePixelManager,
             Viewporter,
-            ViewportObject
+            ViewportObject,
+            DecorationManager,
+            ToplevelDecoration,
+            TextInputManager,
+            TextInputObject
 };
 constexpr const char *interfaces[] = {"wl_display",
                                       "wl_registry",
@@ -65,8 +69,12 @@ constexpr const char *interfaces[] = {"wl_display",
                                       "xdg_popup",
                                       "wp_single_pixel_buffer_manager_v1",
                                       "wp_viewporter",
-                                      "wp_viewport"};
-static_assert(sizeof(interfaces) / sizeof(interfaces[0]) == ViewportObject + 1, "protocol interface inventory");
+                                      "wp_viewport",
+                                      "zxdg_decoration_manager_v1",
+                                      "zxdg_toplevel_decoration_v1",
+                                      "zwp_text_input_manager_v3",
+                                      "zwp_text_input_v3"};
+static_assert(sizeof(interfaces) / sizeof(interfaces[0]) == TextInputObject + 1, "protocol interface inventory");
 constexpr unsigned tree_depth_limit = 64;
 struct RectOp
 {
@@ -92,6 +100,12 @@ struct Positioner
 {
     int32_t  width, height, x, y, anchor_width, anchor_height, offset_x, offset_y;
     uint32_t anchor, gravity, adjustment;
+};
+struct TextInput
+{
+    TextInputState pending;
+    uint32_t commits;
+    bool changed;
 };
 struct Constraint
 {
@@ -146,6 +160,11 @@ struct ViewportState
     bool    source_set, destination_set;
 };
 struct Surface;
+struct Configure
+{
+    uint32_t serial;
+    Decoration decoration;
+};
 struct CachedChild
 {
     uint32_t     id;
@@ -207,9 +226,14 @@ constexpr Global globals[] = {
     {8,  "wl_drm",                            2,                       Drm               },
     {9,  "zwp_relative_pointer_manager_v1",   1,                       RelativeManager   },
     {10, "zwp_pointer_constraints_v1",        1,                       ConstraintsManager},
-    {11, "wl_subcompositor",                  1,                       Subcompositor     },
-    {12, "wp_single_pixel_buffer_manager_v1", 1,                       SinglePixelManager},
-    {13, "wp_viewporter",                     1,                       Viewporter        }
+    // Keep the XSK2.1 global numbers stable for decorations and text input;
+    // newly added globals follow them so existing clients can reconnect
+    // without depending on a different registry numbering scheme.
+    {11, "zxdg_decoration_manager_v1",        1,                       DecorationManager },
+    {12, "zwp_text_input_manager_v3",         1,                       TextInputManager  },
+    {13, "wl_subcompositor",                  1,                       Subcompositor     },
+    {14, "wp_single_pixel_buffer_manager_v1", 1,                       SinglePixelManager},
+    {15, "wp_viewporter",                     1,                       Viewporter        }
 };
 
 class Reader
@@ -306,9 +330,20 @@ struct Session
     PointerLockBackend pointer_lock;
     uint32_t active_lock;
     int32_t pointer_x, pointer_y;
+    TextInputBackend text_input;
+    uint32_t active_text_input, text_control;
+    bool text_password;
     uint64_t           popup_order;
     uint32_t           keyboard_press_serial;
     uint32_t           pointer_buttons, pointer_grab_surface;
+
+    void deactivate_text_input()
+    {
+        if (!active_text_input) return;
+        active_text_input = 0;
+        text_password = false;
+        text_input.update(backend.context, keyboard_surface, {});
+    }
 
     bool reject(uint32_t object, uint32_t code, const char *message)
     {
@@ -1163,7 +1198,13 @@ struct Session
             if (!Event(state->role, 0).word(width).word(height).array(states, count * sizeof(uint32_t)).send(backend))
                 return false;
         }
-        state->configures[state->configure_count++] = next_serial();
+        const Decoration decoration = state->decoration ? state->preferred_decoration : ClientSide;
+        if (state->decoration && !state->decoration_configured)
+        {
+            if (!Event(state->decoration, 0).word(decoration).send(backend)) return false;
+            state->decoration_configured = true;
+        }
+        state->configures[state->configure_count++] = {next_serial(), decoration};
         state->configured = true;
         return Event(state->xdg, 0).word(serial).send(backend);
     }
@@ -1323,7 +1364,10 @@ struct Session
                                  int32_t(right - left),
                                  int32_t(bottom - top),
                                  state->title,
-                                 state->x11 && state->x11_decorated ? ServerSide : ClientSide,
+                                 state->x11 ? (state->x11_decorated ? ServerSide : ClientSide)
+                                            : (state->decoration && state->acknowledged_decoration == ServerSide
+                                                   ? ServerSide
+                                                   : ClientSide),
                                  state->capture,
                                  int32_t(left),
                                  int32_t(top)};
@@ -2670,6 +2714,7 @@ struct Session
             if (!state) return malformed();
             if (!opcode && reader.done())
             {
+                if (state->decoration) return reject(state->decoration, 2, "decoration still owns the toplevel");
                 for (uint32_t child = 2; child < object_limit; ++child)
                 {
                     Surface *popup = surface(child);
@@ -2975,7 +3020,9 @@ void destroy(Session *session)
         if (object && object->kind == DmabufParams) session->release_parameters(static_cast<Parameters *>(object->data));
         if (object && object->kind == PoolObject) session->release(static_cast<Pool *>(object->data));
         if (object && object->kind == DataSourceObject) session->release(static_cast<DataSource *>(object->data));
-        if (object && (object->kind == LockedPointer || object->kind == ConfinedPointer)) free(object->data);
+        if (object && (object->kind == LockedPointer || object->kind == ConfinedPointer ||
+                       object->kind == TextInputObject))
+            free(object->data);
         if (object && (object->kind == PositionerObject || object->kind == Region)) free(object->data);
         free(object);
     }
