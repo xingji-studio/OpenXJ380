@@ -10,9 +10,11 @@
 #include <net/linux_net_scope.h>
 #include <net/socket.h>
 #include <net/rtnetlink.h>
+#include <net/uevent_netlink.h>
 #include <net/unixsock.h>
 #include <syscall/syscall.h>
 #include <syscall/fd_lifetime.h>
+#include <syscall/netlink_message.h>
 #include <task/fs_context.h>
 #include <task/pcb.h>
 #include <task/poll.h>
@@ -394,7 +396,11 @@ int socketfs_setup(void)
 
 int socket_open(int domain, int type, int protocol)
 {
-    if (domain == AF_NETLINK) return route_netlink_open(type, protocol);
+    if (domain == AF_NETLINK)
+    {
+        if (protocol == NETLINK_KOBJECT_UEVENT) return uevent_netlink_open(type, protocol);
+        return route_netlink_open(type, protocol);
+    }
     if (domain == AF_UNIX || domain == AF_LOCAL) {
         init_unix_provider();
         void *impl = NULL;
@@ -523,10 +529,45 @@ int socket_setsockopt(int fd, int level, int optname, const void *optval, sockle
     socketfs_handle_t *handle = socketfs_get_handle(file->node);
     if (!handle) return -ENOPROTOOPT;
     if (!socketfs_accessible(handle)) return -EACCES;
+    if (handle->provider.create == uevent_netlink_provider.create)
+        return uevent_netlink_setsockopt(handle->socket, level, optname, optval, optlen);
     if (handle->provider.create == unix_create)
         return unix_setsockopt(handle->socket, level, optname, optval, optlen);
     if (!handle->setsockopt) return -ENOPROTOOPT;
     return handle->setsockopt(handle->socket, level, optname, optval, optlen);
+}
+
+bool socket_is_netlink_fd(int fd)
+{
+    fd_file_handle *fd_handle = NULL;
+    if (!socketfs_is_socket_fd(fd, &fd_handle)) return false;
+    socketfs_handle_t *handle = socketfs_get_handle(fd_handle->node);
+    return handle && (handle->provider.create == route_netlink_provider.create ||
+                      handle->provider.create == uevent_netlink_provider.create);
+}
+
+bool socket_netlink_file(fd_file_handle *file)
+{
+    if (!file || !file->node || file->node->fsid != socketfs_id) return false;
+    socketfs_handle_t *handle = socketfs_get_handle(file->node);
+    return handle && (handle->provider.create == route_netlink_provider.create ||
+                      handle->provider.create == uevent_netlink_provider.create);
+}
+
+ssize_t socket_netlink_receive(fd_file_handle *file, void *buffer, size_t size, uint64_t flags,
+                               sockaddr_nl *source, bool *credentials)
+{
+    if (!socket_netlink_file(file)) return -ENOTSOCK;
+    socketfs_handle_t *handle = socketfs_get_handle(file->node);
+    int passcred = 0;
+    socklen_t option_size = sizeof(passcred);
+    *credentials = handle->provider.getsockopt(handle->socket, SOL_SOCKET, SO_PASSCRED,
+                                               &passcred, &option_size) == 0 && passcred;
+    socketfs_sync_flags(handle, file->node->flags);
+    socklen_t source_size = sizeof(*source);
+    return handle->provider.recvfrom(handle->socket, buffer, size,
+                                     flags | (file->node->flags & O_NONBLOCK),
+                                     reinterpret_cast<sockaddr *>(source), &source_size);
 }
 
 int socket_listen(int fd, int backlog)
@@ -642,7 +683,9 @@ static uint64_t socketfs_message_flags(const socketfs_handle_t *handle, uint64_t
     // Linux MSG_PEEK shares bit 1 with O_RDWR. Netlink interprets Linux flags
     // directly, while the Internet provider uses the lwIP flag definitions.
     status &= O_NONBLOCK;
-    if (handle->provider.create == route_netlink_provider.create) return status | flags;
+    if (handle->provider.create == route_netlink_provider.create ||
+        handle->provider.create == uevent_netlink_provider.create)
+        return status | flags;
     constexpr uint64_t linux_peek = 0x02, linux_dontwait = 0x40;
     if (flags & linux_peek) status |= MSG_PEEK;
     if (flags & linux_dontwait) status |= O_NONBLOCK;

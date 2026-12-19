@@ -206,6 +206,7 @@ int     socket_getsockname(int fd, struct sockaddr *addr, socklen_t *addrlen);
 int     socket_getpeername(int fd, struct sockaddr *addr, socklen_t *addrlen);
 int     socket_getsockopt(int fd, int level, int optname, void *optval, socklen_t *optlen);
 int     socket_setsockopt(int fd, int level, int optname, const void *optval, socklen_t optlen);
+bool    socket_is_netlink_fd(int fd);
 int     socket_listen(int fd, int backlog);
 int     socket_accept(int fd, struct sockaddr *addr, socklen_t *addrlen);
 int     socket_accept4(int fd, struct sockaddr *addr, socklen_t *addrlen, int flags);

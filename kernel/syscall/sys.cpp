@@ -8,6 +8,7 @@
 #include <syscall/fd_lifetime.h>
 #include <syscall/linux_sandbox_dispatch.h>
 #include <syscall/unix_message.h>
+#include <syscall/netlink_message.h>
 #include <syscall/seccomp.h>
 #include <procfs.h>
 #include <proto.hpp>
@@ -1725,6 +1726,8 @@ sys_(recvmsg, int fd, struct msghdr *msg, uint64_t flags)
     if (socket_error) return SYSCALL_FAULT_(-socket_error);
     if (socket_unix_stream(socket_pin.get()) || socket_unix_seqpacket(socket_pin.get()))
         return uint64_t(unix_message_receive_user(socket_pin.get(), kmsg, msg, flags));
+    if (socket_netlink_file(socket_pin.get()))
+        return uint64_t(netlink_message_receive_user(socket_pin.get(), kmsg, msg, flags));
     if (task_fs_is_restricted(get_current_task())) return SYSCALL_FAULT_(EPERM);
     if (kmsg.msg_iovlen > USER_IOV_MAX) return SYSCALL_FAULT_(EINVAL);
     if (kmsg.msg_iovlen > 0 && kmsg.msg_iov == NULL) return SYSCALL_FAULT_(EINVAL);
@@ -1825,6 +1828,21 @@ sys_(setsockopt, int fd, int level, int optname, const void *optval, socklen_t o
     if (optlen != 0 && optval == NULL) return SYSCALL_FAULT_(EFAULT);
     if (optlen > 4096) return SYSCALL_FAULT_(EINVAL);
     if (optlen != 0 && !user_range_mapped(current_user_pagedir(), optval, optlen)) return SYSCALL_FAULT_(EFAULT);
+
+    if (socket_is_netlink_fd(fd))
+    {
+        if (optlen == 0) return SYSCALL_FAULT_(EINVAL);
+        void *option = malloc(optlen);
+        if (!option) return SYSCALL_FAULT_(ENOMEM);
+        if (!copy_from_user_pagedir(current_user_pagedir(), option, optval, optlen))
+        {
+            free(option);
+            return SYSCALL_FAULT_(EFAULT);
+        }
+        int result = socket_setsockopt(fd, level, optname, option, optlen);
+        free(option);
+        return result < 0 ? SYSCALL_FAULT_(-result) : 0;
+    }
 
     // Preserve the existing compatibility behavior for other options. In
     // particular, glibc DNS uses advisory options absent from this provider.
