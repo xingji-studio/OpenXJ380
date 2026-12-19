@@ -124,6 +124,9 @@ static inline bool syscall_file_io_may_block(uint64_t number)
     case SYS_INOTIFY_RM_WATCH:
     case SYS_EVENTFD:
     case SYS_EVENTFD2:
+    case SYS_TIMERFD_CREATE:
+    case SYS_TIMERFD_SETTIME:
+    case SYS_TIMERFD_GETTIME:
     case SYS_EPOLL_CREATE:
     case SYS_EPOLL_CREATE1:
     case SYS_EPOLL_CTL:

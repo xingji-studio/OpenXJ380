@@ -24,6 +24,7 @@
 #include <cpu/fsgsbase.h>
 #include <task/poll.h>
 #include <task/eventfd.h>
+#include <task/timerfd.h>
 #include <task/exit_status.h>
 #include <task/pidfd.h>
 #include <task/fs_context.h>
@@ -1383,6 +1384,9 @@ static uint64_t read_from_handle(fd_file_handle *handle, uint8_t *buffer, size_t
 {
     if (int error = vfs_check_caller_view(handle->node)) return SYSCALL_FAULT_(-error);
     if (eventfd_is_node(handle->node)) return eventfd_read_user(handle, buffer, size);
+    if (timerfd_is_node(handle->node))
+        return timerfd_read_user(handle, buffer, size,
+                                 __atomic_load_n(&handle->flags, __ATOMIC_ACQUIRE) & O_NONBLOCK);
     if (inotify_is_node(handle->node)) return inotify_read_user(handle, buffer, size);
     if (handle->node->type & file_socket)
     {
@@ -4146,7 +4150,7 @@ sys_(exit_group, int exit_code)
     return 0;
 }
 
-static int epoll_poll_node(vfs_node_t node, uint32_t events, uint32_t *revents, bool *notifying);
+static int epoll_poll_node(vfs_node_t node, uint32_t events, uint32_t *revents, bool *notifying, uint64_t *wait_until);
 
 static bool poll_node_notifies(vfs_node_t node)
 {
@@ -4170,6 +4174,7 @@ static uint64_t poll_kernel_fds(struct pollfd *fds_user, size_t nfds, size_t tim
     while (true)
     {
         uint32_t observed = poll_readiness_snapshot();
+        uint64_t wait_until = deadline;
         bool notifying = true;
         bool watch_pipes = false;
         ready = 0;
@@ -4193,9 +4198,17 @@ static uint64_t poll_kernel_fds(struct pollfd *fds_user, size_t nfds, size_t tim
             if (node->type & file_epoll)
             {
                 uint32_t revents = 0;
-                int error = epoll_poll_node(node, poll_to_epoll_comp(fds_user[i].events), &revents, &notifying);
+                int error = epoll_poll_node(node, poll_to_epoll_comp(fds_user[i].events), &revents, &notifying,
+                                            &wait_until);
                 if (error) return SYSCALL_FAULT_(-error);
                 fds_user[i].revents = (short)epoll_to_poll_comp(revents);
+                if (fds_user[i].revents) ++ready;
+                continue;
+            }
+            if (timerfd_is_node(node))
+            {
+                fds_user[i].revents = (short)epoll_to_poll_comp(
+                    timerfd_poll_events(node, poll_to_epoll_comp(fds_user[i].events), wait_until));
                 if (fds_user[i].revents) ++ready;
                 continue;
             }
@@ -4226,7 +4239,7 @@ static uint64_t poll_kernel_fds(struct pollfd *fds_user, size_t nfds, size_t tim
         // No borrowed FD/VFS pointer survives the wait. A notification racing
         // this scan changes observed, so registration cannot sleep past it.
         open_interrupt;
-        poll_wait_readiness(observed, deadline, notifying, watch_pipes);
+        poll_wait_readiness(observed, wait_until, notifying, watch_pipes);
     }
 
     close_interrupt;
@@ -4296,7 +4309,7 @@ static void epoll_advance_cursor(epoll_file_t *ep, const epoll_watch_t &delivere
 }
 
 static int epoll_poll_tree(vfs_node_t node, uint32_t events, uint32_t *revents,
-                           epoll_file_t **ancestors, size_t depth, bool *notifying)
+                           epoll_file_t **ancestors, size_t depth, bool *notifying, uint64_t &wait_until)
 {
     *revents = 0;
     if (node->type & file_epoll)
@@ -4318,13 +4331,18 @@ static int epoll_poll_tree(vfs_node_t node, uint32_t events, uint32_t *revents,
             if (error) break;
             uint32_t ready = 0;
             error = epoll_poll_tree(observed.get()->node, snapshot[i].event.events, &ready,
-                                    ancestors, depth + 1, notifying);
+                                    ancestors, depth + 1, notifying, wait_until);
             if (error) break;
             ready &= snapshot[i].event.events | EPOLLERR | EPOLLHUP;
             if (ready) *revents = EPOLLIN;
         }
         epoll_release_snapshot(snapshot, count);
         return error;
+    }
+    if (timerfd_is_node(node))
+    {
+        *revents = timerfd_poll_events(node, events, wait_until);
+        return 0;
     }
     extern vfs_callback_t fs_callbacks[256];
     if (fs_callbacks[node->fsid]->poll == (void *)empty)
@@ -4345,10 +4363,12 @@ static int epoll_poll_tree(vfs_node_t node, uint32_t events, uint32_t *revents,
     return 0;
 }
 
-static int epoll_poll_node(vfs_node_t node, uint32_t events, uint32_t *revents, bool *notifying = NULL)
+static int epoll_poll_node(vfs_node_t node, uint32_t events, uint32_t *revents, bool *notifying = NULL,
+                           uint64_t *wait_until = NULL)
 {
     epoll_file_t *ancestors[64];
-    return epoll_poll_tree(node, events, revents, ancestors, 0, notifying);
+    uint64_t ignored = ~0ULL;
+    return epoll_poll_tree(node, events, revents, ancestors, 0, notifying, wait_until ? *wait_until : ignored);
 }
 
 // Only graph mutations are serialized. Provider callbacks and user memory
@@ -4501,6 +4521,27 @@ sys_(eventfd2, uint32_t initial, int flags)
     return eventfd_create(initial, flags);
 }
 
+sys_(timerfd_create, int clock, int flags)
+{
+    return timerfd_create(clock, flags);
+}
+
+sys_(timerfd_settime, int fd, int flags, const LinuxTimerFdSpec *value, LinuxTimerFdSpec *old_value)
+{
+    FdOperation operation;
+    const int error = operation.acquire(fd);
+    if (error) return SYSCALL_FAULT_(-error);
+    return timerfd_set_time(operation.get(), flags, value, old_value);
+}
+
+sys_(timerfd_gettime, int fd, LinuxTimerFdSpec *value)
+{
+    FdOperation operation;
+    const int error = operation.acquire(fd);
+    if (error) return SYSCALL_FAULT_(-error);
+    return timerfd_get_time(operation.get(), value);
+}
+
 sys_(epoll_create1, int flags)
 {
     return epoll_create_common(flags);
@@ -4623,6 +4664,7 @@ sys_(epoll_wait, int epfd, struct epoll_event *events, int maxevents, int timeou
     while (true)
     {
         uint32_t observed_generation = poll_readiness_snapshot();
+        uint64_t wait_until = deadline;
         bool notifying = true;
         bool watch_pipes = false;
         epoll_watch_t *snapshot;
@@ -4649,7 +4691,7 @@ sys_(epoll_wait, int epfd, struct epoll_event *events, int maxevents, int timeou
             {
                 vfs_node_t node = observed.get()->node;
                 if (node->type & (file_pipe | file_epoll)) watch_pipes = true;
-                result = epoll_poll_node(node, watch.event.events, &revents, &notifying);
+                result = epoll_poll_node(node, watch.event.events, &revents, &notifying, &wait_until);
             }
             if (result < 0)
             {
@@ -4673,7 +4715,7 @@ sys_(epoll_wait, int epfd, struct epoll_event *events, int maxevents, int timeou
         if (signals_pending_quick(get_current_task())) return SYSCALL_FAULT_(EINTR);
         uint64_t elapsed = bootNanoTime() - start;
         if (timeout >= 0 && elapsed >= duration) return 0;
-        poll_wait_readiness(observed_generation, deadline, notifying, watch_pipes);
+        poll_wait_readiness(observed_generation, wait_until, notifying, watch_pipes);
     }
 }
 

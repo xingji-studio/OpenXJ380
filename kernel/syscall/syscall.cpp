@@ -170,6 +170,9 @@ static const char *debug_syscall_name(uint64_t nr)
     case SYS_EPOLL_CTL: return "epoll_ctl";
     case SYS_EPOLL_PWAIT: return "epoll_pwait";
     case SYS_EPOLL_CREATE1: return "epoll_create1";
+    case SYS_TIMERFD_CREATE: return "timerfd_create";
+    case SYS_TIMERFD_SETTIME: return "timerfd_settime";
+    case SYS_TIMERFD_GETTIME: return "timerfd_gettime";
     case SYS_PRCTL: return "prctl";
     case SYS_ARCH_PRCTL: return "arch_prctl";
     case SYS_CHROOT: return "chroot";
@@ -369,6 +372,16 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
         break;
     case SYS_INOTIFY_RM_WATCH:
         regs->rax = (uint64_t)sys_inotify_rm_watch((int)regs->rdi, (int)regs->rsi, 0, 0, 0, 0, regs);
+        break;
+    case SYS_TIMERFD_CREATE:
+        regs->rax = sys_timerfd_create(int(regs->rdi), int(regs->rsi), 0, 0, 0, 0, regs);
+        break;
+    case SYS_TIMERFD_SETTIME:
+        regs->rax = sys_timerfd_settime(int(regs->rdi), int(regs->rsi), (const LinuxTimerFdSpec *)regs->rdx,
+                                       (LinuxTimerFdSpec *)regs->r10, 0, 0, regs);
+        break;
+    case SYS_TIMERFD_GETTIME:
+        regs->rax = sys_timerfd_gettime(int(regs->rdi), (LinuxTimerFdSpec *)regs->rsi, 0, 0, 0, 0, regs);
         break;
     case SYS_EVENTFD:
         regs->rax = (uint64_t)sys_eventfd((uint32_t)regs->rdi, 0, 0, 0, 0, 0, regs);

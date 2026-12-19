@@ -416,6 +416,9 @@
 #define SYS_SYNC_FILE_RANGE 277
 #define SYS_UTIMENSAT 280
 #define SYS_EPOLL_PWAIT 281
+#define SYS_TIMERFD_CREATE 283
+#define SYS_TIMERFD_SETTIME 286
+#define SYS_TIMERFD_GETTIME 287
 #define SYS_FALLOCATE 285
 #define SYS_SCHED_GETPARAM 143
 #define SYS_SCHED_SETSCHEDULER 144
@@ -749,6 +752,9 @@ sys_(poll, struct pollfd *fds_user, size_t nfds, size_t timeout);
 sys_(ppoll, struct pollfd *fds_user, size_t nfds, struct timespec *timeout, sigset_t *mask, size_t mask_bytes);
 sys_(eventfd, uint32_t initial);
 sys_(eventfd2, uint32_t initial, int flags);
+sys_(timerfd_create, int clock, int flags);
+sys_(timerfd_settime, int fd, int flags, const struct LinuxTimerFdSpec *value, struct LinuxTimerFdSpec *old_value);
+sys_(timerfd_gettime, int fd, struct LinuxTimerFdSpec *value);
 sys_(epoll_create, int size);
 sys_(epoll_create1, int flags);
 sys_(epoll_ctl, int epfd, int op, int fd, struct epoll_event *event);

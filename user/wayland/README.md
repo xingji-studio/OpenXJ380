@@ -54,13 +54,14 @@ retained SHM pixels or immutable GPU captures, never released producer memory.
 Synchronized child snapshots retain their own viewport state; viewport/surface
 destruction and ID reuse cannot mutate an already captured update.
 
-`wp_presentation` is not advertised. The portable backend currently reports
-pixel publication success, not display completion or a presentation timestamp.
-KWin 6.8.4 in the prepared XBPS root requires this protocol during nested
-Wayland initialization, so the globals implemented here do not establish full
-KDE startup. A presentation-feedback implementation must first define an honest
-backend completion contract; merely timestamping a successful publication must
-not be reported as measured scanout, VSYNC or hardware completion.
+`wp_presentation` v1 is available when the adapter enables the presentation
+backend with a clock ID and per-submission observation callbacks. Requests
+follow the next surface commit through synchronized child snapshots. One
+native observation can complete several feedbacks from the same composed
+frame. Superseded cached commits and dropped frames produce `discarded`.
+Sessions cancel outstanding observations on disconnect. The adapter supplies
+timestamps and flags from its display path. KWin 6.8.4 in the prepared XBPS
+root requires this global during nested Wayland initialization.
 
 The advertised xdg-shell v1 also implements positioners and popups: copied
 placement rules, anchor/gravity/offset, flip/slide/resize constraints, initial

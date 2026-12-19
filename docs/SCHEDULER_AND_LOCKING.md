@@ -809,9 +809,12 @@ surviving alias and update the hint. A bucket number conveys no ownership of
 a handle, binding or descriptor number.
 
 Only proven notifying providers may use an indefinite readiness wait: Unix
-stream/seqpacket sockets, eventfd, inotify, pipes and recursively supported
-epoll watches. Mixed or unknown providers retain the bounded 1 ms fallback;
+stream/seqpacket sockets, eventfd, timerfd, inotify, pipes and recursively
+supported epoll watches. Mixed or unknown providers retain the bounded 1 ms fallback;
 allocation failure also falls back without extending the absolute deadline.
+An armed timerfd shortens the poll or epoll wait to its monotonic deadline,
+including through nested watches. Rearming or disarming publishes an ordinary
+readiness notification so waiters rescan with the new deadline.
 Publish notifications after provider/table locks are released, including
 epoll control changes and descriptor retirement. Inotify's locked VFS hooks
 only set a pending flag; `vfs_child_unlock()` flushes it after releasing the
