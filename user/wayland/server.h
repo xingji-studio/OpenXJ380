@@ -86,6 +86,28 @@ struct RequestInfo
     uint32_t object, opcode, size, argument_count, arguments[4];
 };
 Session *create(const Backend &backend);
+struct PresentationTime
+{
+    uint64_t nanoseconds, sequence;
+    uint32_t refresh, flags;
+};
+
+struct PresentationBackend
+{
+    uint32_t clock_id;
+    // Same publication contract as Backend.present. A nonzero ticket owns an
+    // observation of THIS immutable submission, not the latest display frame.
+    // A zero ticket explicitly means the submission was dropped (e.g. resize).
+    bool (*present)(void *, uint32_t surface, const Frame &, uint64_t *ticket);
+    // 0: pending, 1: displayed (fills time), 2: discarded, negative: failure.
+    // Terminal results consume the ticket. No callbacks may reenter the session.
+    int (*poll)(void *, uint64_t ticket, PresentationTime *time);
+    void (*cancel)(void *, uint64_t ticket);
+};
+// Enable before the first registry, only with real per-submission completion.
+// The current implementation advertises presentation-time v1.
+bool enable_presentation(Session *session, const PresentationBackend &backend);
+bool poll_presentation(Session *session);
 // Enable before feeding requests when the adapter honors Frame.decoration.
 bool enable_server_decorations(Session *session);
 // Optional legacy wl_drm discovery. The caller

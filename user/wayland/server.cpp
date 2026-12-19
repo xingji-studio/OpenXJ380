@@ -32,7 +32,9 @@ enum Kind { Display, Registry, Callback, Compositor, Shm, PoolObject, BufferObje
             DecorationManager,
             ToplevelDecoration,
             TextInputManager,
-            TextInputObject
+            TextInputObject,
+            PresentationManager,
+            PresentationFeedbackObject
 };
 constexpr const char *interfaces[] = {"wl_display",
                                       "wl_registry",
@@ -73,8 +75,11 @@ constexpr const char *interfaces[] = {"wl_display",
                                       "zxdg_decoration_manager_v1",
                                       "zxdg_toplevel_decoration_v1",
                                       "zwp_text_input_manager_v3",
-                                      "zwp_text_input_v3"};
-static_assert(sizeof(interfaces) / sizeof(interfaces[0]) == TextInputObject + 1, "protocol interface inventory");
+                                      "zwp_text_input_v3",
+                                      "wp_presentation",
+                                      "wp_presentation_feedback"};
+static_assert(sizeof(interfaces) / sizeof(interfaces[0]) == PresentationFeedbackObject + 1,
+              "protocol interface inventory");
 constexpr unsigned tree_depth_limit = 64;
 struct RectOp
 {
@@ -160,6 +165,17 @@ struct ViewportState
     bool    source_set, destination_set;
 };
 struct Surface;
+struct PresentationGroup
+{
+    PresentationGroup *next;
+    uint64_t ticket;
+    unsigned references;
+};
+struct PresentationFeedback
+{
+    uint64_t commit;
+    PresentationGroup *group;
+};
 struct Configure
 {
     uint32_t serial;
@@ -198,6 +214,7 @@ struct Surface
     Layout       layout, pending_layout;
     InputRegion  input, pending_input;
     uint32_t     subsurface, parent;
+    uint64_t     feedback_commit;
     uint32_t      viewport_object;
     ViewportState viewport, pending_viewport;
     bool         sub_role, synchronized;
@@ -233,7 +250,8 @@ constexpr Global globals[] = {
     {12, "zwp_text_input_manager_v3",         1,                       TextInputManager  },
     {13, "wl_subcompositor",                  1,                       Subcompositor     },
     {14, "wp_single_pixel_buffer_manager_v1", 1,                       SinglePixelManager},
-    {15, "wp_viewporter",                     1,                       Viewporter        }
+    {15, "wp_viewporter",                     1,                       Viewporter        },
+    {16, "wp_presentation",                   1,                       PresentationManager}
 };
 
 class Reader
@@ -336,6 +354,93 @@ struct Session
     uint64_t           popup_order;
     uint32_t           keyboard_press_serial;
     uint32_t           pointer_buttons, pointer_grab_surface;
+    PresentationBackend presentation;
+    PresentationGroup *presentation_groups;
+    uint64_t next_commit;
+    unsigned feedback_count;
+    bool destroying;
+
+    bool finish_feedback(uint32_t id, const PresentationTime *time)
+    {
+        Object *object = lookup(id, PresentationFeedbackObject);
+        if (!object) return true;
+        auto *feedback = static_cast<PresentationFeedback *>(object->data);
+        if (!feedback) return true; // Allocation failure is cleaned up by destroy().
+        bool success = true;
+        if (!destroying)
+        {
+            if (time)
+            {
+                for (uint32_t output = 2; success && output < object_limit; ++output)
+                    if (lookup(output, Output)) success = Event(id, 0).word(output).send(backend);
+                const uint64_t seconds = time->nanoseconds / 1000000000ULL;
+                success = success && Event(id, 1).word(uint32_t(seconds >> 32)).word(uint32_t(seconds))
+                    .word(uint32_t(time->nanoseconds % 1000000000ULL)).word(time->refresh)
+                    .word(uint32_t(time->sequence >> 32)).word(uint32_t(time->sequence)).word(time->flags).send(backend);
+            }
+            else success = Event(id, 2).send(backend);
+        }
+        if (feedback->group) --feedback->group->references;
+        free(feedback);
+        --feedback_count;
+        if (destroying)
+        {
+            free(objects[id]);
+            objects[id] = nullptr;
+        }
+        else success = deleted(id) && success;
+        return success;
+    }
+
+    bool discard_feedback(uint64_t commit, uint32_t surface = 0)
+    {
+        if (!feedback_count || (!commit && !surface)) return true;
+        bool success = true;
+        for (uint32_t id = 2; id < object_limit; ++id)
+        {
+            Object *object = lookup(id, PresentationFeedbackObject);
+            if (!object) continue;
+            auto *feedback = static_cast<PresentationFeedback *>(object->data);
+            // A submitted snapshot can still be displayed after a newer
+            // surface commit. Only its backend can decide its terminal result.
+            if ((surface && object->parent == surface) ||
+                (commit && feedback->commit == commit && !feedback->group))
+                success = finish_feedback(id, nullptr) && success;
+        }
+        return success;
+    }
+
+    bool poll_feedback()
+    {
+        PresentationGroup **link = &presentation_groups;
+        while (*link)
+        {
+            PresentationGroup *group = *link;
+            PresentationTime time{};
+            int status = group->references ? presentation.poll(backend.context, group->ticket, &time) : 0;
+            if (status < 0) return reject(1, 2, "native presentation observation failed");
+            if (status && status != 1 && status != 2) return reject(1, 2, "invalid presentation result");
+            if (status == 1 && (time.flags & ~15U)) return reject(1, 2, "invalid presentation flags");
+            if (group->references && !status)
+            {
+                link = &group->next;
+                continue;
+            }
+            if (!status) presentation.cancel(backend.context, group->ticket);
+            group->ticket = 0;
+            bool success = true;
+            for (uint32_t id = 2; id < object_limit; ++id)
+            {
+                Object *object = lookup(id, PresentationFeedbackObject);
+                if (object && static_cast<PresentationFeedback *>(object->data)->group == group)
+                    success = finish_feedback(id, status == 1 ? &time : nullptr) && success;
+            }
+            *link = group->next;
+            free(group);
+            if (!success) return false;
+        }
+        return true;
+    }
 
     void deactivate_text_input()
     {
@@ -577,6 +682,8 @@ struct Session
     }
     void free_snapshot(Surface *snapshot)
     {
+        if (!discard_feedback(snapshot->feedback_commit))
+            reject(1, 2, "presentation feedback output failed");
         while (snapshot->children)
         {
             CachedChild *child = snapshot->children;
@@ -593,6 +700,9 @@ struct Session
     bool merge_snapshot(Surface *older, Surface *newer)
     {
         if (older->callback_count + newer->callback_count > 32) return reject(1, 2, "cached callback limit");
+        if (!discard_feedback(older->feedback_commit)) return false;
+        older->feedback_commit = newer->feedback_commit;
+        newer->feedback_commit = 0;
         if (newer->attached)
         {
             release(older->current);
@@ -1227,6 +1337,7 @@ struct Session
             if (global.kind == ConstraintsManager && (!pointer_lock.lock || !seat_available())) continue;
             if (global.kind == DecorationManager && !server_decorations) continue;
             if (global.kind == TextInputManager && (!text_input.update || !seat_available())) continue;
+            if (global.kind == PresentationManager && !presentation.present) continue;
             if (!Event(id, 0).word(global.name).string(global.interface).word(global_version(global)).send(backend))
                 return false;
         }
@@ -1426,8 +1537,49 @@ struct Session
             frame.scale   = 1;
             frame.x = frame.y = 0;
         }
-        if (success && !backend.present(backend.context, id, frame))
+        // Group exactly the committed layers used in this immutable canvas.
+        // Pending requests and synchronized children not yet applied are absent.
+        PresentationGroup *group = nullptr;
+        if (success && feedback_count)
+        {
+            for (unsigned i = 0; i < count; ++i)
+            {
+                Surface *layer = surface(items[i].id);
+                if (items[i].x >= right || items[i].y >= bottom ||
+                    items[i].x + surface_width(layer) <= left || items[i].y + surface_height(layer) <= top) continue;
+                for (uint32_t feedback_id = 2; feedback_id < object_limit; ++feedback_id)
+                {
+                    Object *object = lookup(feedback_id, PresentationFeedbackObject);
+                    if (!object || object->parent != items[i].id) continue;
+                    auto *feedback = static_cast<PresentationFeedback *>(object->data);
+                    if (!feedback->commit || feedback->commit != layer->feedback_commit || feedback->group) continue;
+                    if (!group)
+                    {
+                        group = static_cast<PresentationGroup *>(calloc(1, sizeof(PresentationGroup)));
+                        if (!group) { success = reject(id, 2, "presentation group allocation failed"); break; }
+                        group->next = presentation_groups;
+                        presentation_groups = group;
+                    }
+                    feedback->group = group;
+                    ++group->references;
+                }
+                if (!success) break;
+            }
+        }
+        if (success && !(group ? presentation.present(backend.context, id, frame, &group->ticket)
+                              : backend.present(backend.context, id, frame)))
             success = reject(id, 2, "native presentation failed");
+        if (group && !group->ticket)
+        {
+            for (uint32_t feedback_id = 2; feedback_id < object_limit; ++feedback_id)
+            {
+                Object *object = lookup(feedback_id, PresentationFeedbackObject);
+                if (object && static_cast<PresentationFeedback *>(object->data)->group == group)
+                    success = finish_feedback(feedback_id, nullptr) && success;
+            }
+            presentation_groups = group->next;
+            free(group);
+        }
         free(canvas);
         retained_bytes -= canvas_bytes;
         for (unsigned i = 0; success && i < count; ++i)
@@ -1458,6 +1610,25 @@ struct Session
             ++cached_count;
         }
         Surface *cached = state->cached;
+        if (!discard_feedback(cached->feedback_commit)) return false;
+        cached->feedback_commit = 0;
+        for (uint32_t feedback_id = 2; feedback_count && feedback_id < object_limit; ++feedback_id)
+        {
+            Object *object = lookup(feedback_id, PresentationFeedbackObject);
+            if (object && object->parent == id)
+            {
+                auto *feedback = static_cast<PresentationFeedback *>(object->data);
+                if (!feedback->commit)
+                {
+                    if (!cached->feedback_commit)
+                    {
+                        if (++next_commit == 0) return reject(id, 2, "presentation commit counter exhausted");
+                        cached->feedback_commit = next_commit;
+                    }
+                    feedback->commit = cached->feedback_commit;
+                }
+            }
+        }
         Buffer  *buffer = state->attached ? state->pending : cached->attached ? cached->current : state->current;
         if (buffer && (buffer->width % state->pending_scale || buffer->height % state->pending_scale))
             return reject(id, 2, "buffer dimensions are not divisible by scale");
@@ -1515,6 +1686,9 @@ struct Session
         // time into an already cached parent content update.
         if (cached)
         {
+            if (!discard_feedback(state->feedback_commit)) { free_snapshot(cached); return false; }
+            state->feedback_commit = cached->feedback_commit;
+            cached->feedback_commit = 0;
             if (cached->attached)
             {
                 release(state->current);
@@ -1787,6 +1961,8 @@ struct Session
                 if (global.kind == Seat && !seat_available()) return reject(id, 0, "seat input is unavailable");
                 if (global.kind == DmabufFactory && !dmabuf_available()) return reject(id, 0, "GPU import is unavailable");
                 if (global.kind == Drm && !render_node[0]) return reject(id, 0, "DRM discovery is unavailable");
+                if (global.kind == PresentationManager && !presentation.present)
+                    return reject(id, 0, "presentation completion is unavailable");
                 if (global.kind == RelativeManager && (!relative_pointer_enabled || !seat_available()))
                     return reject(id, 0, "relative pointer input is unavailable");
                 if (global.kind == ConstraintsManager && (!pointer_lock.lock || !seat_available()))
@@ -1823,12 +1999,27 @@ struct Session
                            (version < 2 || Event(child, 3).word(1).send(backend));
                 }
                 if (global.kind == Output) return output(child, version);
+                if (global.kind == PresentationManager)
+                    return Event(child, 0).word(presentation.clock_id).send(backend);
                 if (global.kind == Seat)
                     return Event(child, 0).word(3).send(backend) &&
                            (version < 2 || Event(child, 1).string("XJ380 native seat").send(backend));
                 return true;
             }
             return reject(id, 0, "unknown global");
+        }
+        case PresentationManager:
+        {
+            if (!opcode && reader.done()) return deleted(id);
+            const uint32_t target = reader.word(), child = reader.word();
+            if (opcode != 1 || !reader.done() || !surface(target)) return malformed();
+            if (feedback_count == 256) return reject(id, 2, "presentation feedback limit");
+            Object *created = add(child, PresentationFeedbackObject, 1, target);
+            if (!created) return false;
+            created->data = calloc(1, sizeof(PresentationFeedback));
+            if (!created->data) return reject(id, 2, "presentation feedback allocation failed");
+            ++feedback_count;
+            return true;
         }
         case TextInputManager:
         {
@@ -2474,6 +2665,7 @@ struct Session
                 if (!clear_focus(id)) return false;
                 if (!retire_constraints(id)) return false;
                 backend.hide(backend.context, id);
+                if (!discard_feedback(0, id)) return false;
                 release(state->pending); release(state->current);
                 state->pending = state->current = nullptr;
                 clear_pixels(state);
@@ -2898,6 +3090,7 @@ struct Session
             return malformed();
         case Output: // v2 has no requests.
         case Callback:
+        case PresentationFeedbackObject: // Events are terminal; this object has no requests.
             return malformed();
         }
         return malformed();
@@ -2919,6 +3112,19 @@ Session *create(const Backend &backend)
     session->objects[1] = display;
     session->error = "";
     return session;
+}
+
+bool enable_presentation(Session *session, const PresentationBackend &backend)
+{
+    if (!session || session->failed || session->request.object || session->length || session->descriptor_count ||
+        !backend.present || !backend.poll || !backend.cancel) return false;
+    session->presentation = backend;
+    return true;
+}
+
+bool poll_presentation(Session *session)
+{
+    return session && !session->failed && session->poll_feedback();
 }
 
 bool enable_server_decorations(Session *session)
@@ -2990,6 +3196,16 @@ bool commit_text(Session *session, uint32_t surface, const char *utf8)
 void destroy(Session *session)
 {
     if (!session) return;
+    session->destroying = true;
+    for (uint32_t id = 2; id < object_limit; ++id)
+        if (session->lookup(id, PresentationFeedbackObject)) session->finish_feedback(id, nullptr);
+    while (session->presentation_groups)
+    {
+        auto *group = session->presentation_groups;
+        session->presentation_groups = group->next;
+        if (group->ticket) session->presentation.cancel(session->backend.context, group->ticket);
+        free(group);
+    }
     session->deactivate_text_input();
     if (session->active_lock)
         session->unlock_constraint(session->active_lock, session->object(session->active_lock), false);
