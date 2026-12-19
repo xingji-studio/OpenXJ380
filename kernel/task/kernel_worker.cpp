@@ -22,8 +22,8 @@ static size_t create_worker(void *entry, void *argument, const char *name, bool 
 {
     if (!entry || !name || !kernel_group || !kernel_group->thread_queue) return (size_t)-EINVAL;
     if (scheduler_disable_depth()) return (size_t)-EWOULDBLOCK;
-    const size_t bytes = (sizeof(struct thread_control_block) + 15ULL) & ~15ULL;
-    auto *task = static_cast<tcb_t>(aligned_alloc(16, bytes));
+    const size_t bytes = (sizeof(struct thread_control_block) + 63ULL) & ~63ULL;
+    auto *task = static_cast<tcb_t>(aligned_alloc(64, bytes));
     auto *group_node = static_cast<lock_node *>(malloc(sizeof(lock_node)));
     auto *schedule_node = static_cast<lock_node *>(malloc(sizeof(lock_node)));
     uint64_t stack = task && group_node && schedule_node ? alloc_frames(KERNEL_STACK_SIZE / PAGE_SIZE) : 0;
@@ -51,7 +51,7 @@ static size_t create_worker(void *entry, void *argument, const char *name, bool 
     task->fs_base = reinterpret_cast<uintptr_t>(task);
     task->str_cwd = "/";
     task->cwd = rootdir;
-    save_fpu_context(&task->fpu_context);
+    initialize_fpu_context(&task->fpu_context);
     auto *top = reinterpret_cast<uint64_t *>(task->kernel_stack);
     *--top = 0;
     *--top = 0;

@@ -1,3 +1,4 @@
+#include <cpu/fpu.h>
 #include <acpi/fadt.h>
 #include <acpi/runtime.h>
 #include <cpu/regio.h>
@@ -76,10 +77,10 @@ static void try_efi_reset(EFI_SYSTEM_TABLE *system_table, EFI_RESET_TYPE reset_t
             else if (runtime->ResetSystem == NULL) { failure = "UEFI ResetSystem skipped: entry point unavailable.\n"; }
             else
             {
-                alignas(16) uint8_t fpu_state[512];
-                __asm__ volatile("fxsave64 %0" : "=m"(fpu_state) : : "memory");
+                fpu_context_t fpu_state;
+                save_fpu_context(&fpu_state);
                 runtime->ResetSystem(reset_type, EFI_SUCCESS, 0, NULL);
-                __asm__ volatile("fxrstor64 %0" : : "m"(fpu_state) : "memory");
+                restore_fpu_context(&fpu_state);
                 failure = "UEFI ResetSystem returned unexpectedly.\n";
             }
         }

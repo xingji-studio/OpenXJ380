@@ -37,8 +37,8 @@ volatile int scheduler_is_ready = 0;
 
 static tcb_t alloc_zeroed_tcb(void)
 {
-    const size_t alloc_size = (sizeof(struct thread_control_block) + 15ULL) & ~15ULL;
-    tcb_t        task = (tcb_t)aligned_alloc(16, alloc_size);
+    const size_t alloc_size = (sizeof(struct thread_control_block) + 63ULL) & ~63ULL;
+    tcb_t        task = (tcb_t)aligned_alloc(64, alloc_size);
     if (task != NULL) memset(task, 0, sizeof(struct thread_control_block));
     return task;
 }
@@ -181,6 +181,7 @@ extern "C" void apu_entry(uint64_t cpu_id, uint64_t tr)
     apu_idle->cwd          = rootdir;
     apu_idle->fs           = 0x10;
     apu_idle->fs_base      = 0;
+    initialize_fpu_context(&apu_idle->fpu_context);
     scheduler_init_task(apu_idle);
 
     info->current_task    = apu_idle;

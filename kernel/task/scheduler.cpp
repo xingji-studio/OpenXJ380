@@ -9,6 +9,7 @@
 #include "proto.hpp"
 #include "smp/smp.h"
 #include "task/pcb.h"
+#include <syscall/syscall.h>
 
 extern lock_queue   *pcb_group_queue;
 extern XSK_SMP_INFO *xsi;
@@ -263,14 +264,17 @@ __attribute__((naked)) void save_registers()
                      // Preserve SIMD before any C scheduler code runs. Keep
                      // the original registers_t layout and align the call.
                      "mov r12, rsp\n\t"
-                     "sub rsp, 512\n\t"
-                     "and rsp, -16\n\t"
-                     "fxsave64 [rsp]\n\t"
+                     "sub rsp, 832\n\t"
+                     "and rsp, -64\n\t"
+                     "mov rdi, rsp\n\t"
+                     "call save_fpu_context\n\t"
                      "mov rdi, r12\n\t"
                      "mov rsi, rsp\n\t"
                      "call scheduler_irq_handle_fpu\n\t"
-                     "fxrstor64 [rsp]\n\t"
-                     "mov rsp, rax\n\t"
+                     "mov r13, rax\n\t"
+                     "mov rdi, rsp\n\t"
+                     "call restore_fpu_context\n\t"
+                     "mov rsp, r13\n\t"
                      "pop rax\n\t"
                      "mov ds, rax\n\t"
                      "pop rax\n\t"
@@ -909,6 +913,8 @@ static registers_t *schedule_frame_fpu(registers_t *reg, fpu_context_t *entry_fp
 
 extern "C" registers_t *timer_handle_fpu(registers_t *reg, fpu_context_t *entry_fpu)
 {
+    // Scan on the BSP only, outside run-queue locks, even if all users sleep.
+    if (scheduler_is_enabled() && get_current_cpu() == get_cpu(0)) syscall_alarm_tick();
     return schedule_frame_fpu(reg, entry_fpu, false);
 }
 

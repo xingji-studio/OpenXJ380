@@ -197,10 +197,13 @@ without changing scheduler nesting. Never add wall-clock sleep to these totals.
 The scheduler fairness fixture checks interval, process aggregation,
 saturation, and independence from wake-placement state.
 
-Exception, IRQ and syscall entry must preserve x87/MMX/MXCSR/XMM state before
+Exception, IRQ and syscall entry must preserve x87/MMX/MXCSR/XMM/YMM state before
 calling C: optimized kernel helpers, including page clearing for a lazy user
-fault, use SSE. Each nesting level owns a separate 16-byte-aligned 512-byte
-FXSAVE64 image on its kernel stack; the existing GPR frame offsets stay fixed.
+fault, use SSE. Each nesting level owns a separate 64-byte-aligned 832-byte
+image on its kernel stack; the existing GPR frame offsets stay fixed. The BSP
+selects FXSAVE64 or standard XSAVE with x87/SSE and optional AVX; every AP must
+support that format. AVX-512/AMX remain disabled. `fpu_layout.h` defines the
+shared allocation contract, including the legacy fallback.
 The timer publishes its entry image to the interrupted task before scheduling,
 then restores the selected task's image only after all C helpers return. A
 declined switch restores the private entry image. Do not move FPU save/restore
@@ -209,7 +212,7 @@ TCB or per-CPU scratch buffer: C code and nested entries can overwrite it.
 
 Fork and Linux clone must inherit that protected user entry image, not live
 kernel registers or the TCB image last published by a timer. The original GPR
-frame identifies the 512-byte image immediately below it, aligned down to 16.
+frame identifies the image immediately below it through `entry_fpu_context()`.
 Do not derive this address from a local copy of the GPR frame. Clone captures a
 private value before its preemptible preparation and copies it into the new
 TCB before publication. Native new-thread initialization keeps its separate
@@ -218,7 +221,7 @@ MXCSR and XMM state on Linux and one/four-CPU guests.
 
 A fresh Linux executable has a separate contract: its floating-point environment
 starts at the architectural default. `switch_task_to_user_mode` restores an
-aligned initial FXSAVE64 image only in the final IRQ-disabled assembly handoff,
+aligned initial FPU image only in the final IRQ-disabled assembly handoff,
 after stack construction, VFS work and boundary cleanup. No C helper may run
 between that restore and `iretq`. Fork/clone resume saved user contexts through
 their separate paths and must retain the caller's non-default environment.
@@ -821,11 +824,14 @@ separation, allocation failures and finite deadlines. Provider/lifetime fixtures
 check notification lock boundaries. `linux_poll_readiness.c` keeps producers
 alive until acknowledgement, so their exit cannot hide a missing notification.
 
-Linux signal delivery/return uses the private FXSAVE64 image immediately below
+Linux signal delivery/return uses the private FPU image immediately below
 the saved GPR frame in `handler.S`. Changing exception/syscall frame allocation
 or enabling additional XCR0 components requires updating that contract and its
-tests. The Linux frame contains only user addresses, sanitized FPU state and
-user-modifiable flags; native XAPI retains its existing signal-frame format.
+tests. XSAVE signal frames carry Linux software metadata and a trailing magic;
+return validates their sizes, features and reserved header before XRSTOR.
+Legacy frames remain supported and reset upper YMM state. The Linux frame
+contains only user addresses, sanitized FPU state and user-modifiable flags;
+native XAPI retains its existing signal-frame format.
 
 Returning from a signal can restore arbitrary RCX/R11 independently of RIP
 and RFLAGS. SYSRET consumes those two registers; use the full IRET restore

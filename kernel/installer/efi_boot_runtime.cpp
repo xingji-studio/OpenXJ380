@@ -3,6 +3,7 @@
 // operation. Buffers are allocated first; the masked firmware interval performs
 // only synchronous runtime calls, fixed copies and page/FPU-state restoration.
 #include <cpu/regio.h>
+#include <cpu/fpu.h>
 #include <efi/efi.h>
 #include <errno.h>
 #include <installer/efi_boot.h>
@@ -37,7 +38,7 @@ struct Workspace
     };
     CHAR16  name[10], order_name[10];
     uint8_t option[256], existing[4096], old_order[2048], new_order[2050];
-    alignas(16) uint8_t fpu[512];
+    fpu_context_t fpu;
 };
 
 class FirmwareScope {
@@ -62,7 +63,7 @@ class FirmwareScope {
             return;
         }
         previous = pml4->entries[0].value;
-        __asm__ volatile("fxsave64 %0" : "=m"(work.fpu) : : "memory");
+        save_fpu_context(&work.fpu);
         pml4->entries[0].value = pml4->entries[256].value;
         __asm__ volatile("mov %0, %%cr3" : : "r"(cr3) : "memory");
         active = true;
@@ -72,7 +73,7 @@ class FirmwareScope {
         if (!active) return;
         pml4->entries[0].value = previous;
         __asm__ volatile("mov %0, %%cr3" : : "r"(cr3) : "memory");
-        __asm__ volatile("fxrstor64 %0" : : "m"(work.fpu) : "memory");
+        restore_fpu_context(&work.fpu);
         enable_scheduler();
         __asm__ volatile("push %0; popfq" : : "r"(flags) : "memory", "cc");
     }

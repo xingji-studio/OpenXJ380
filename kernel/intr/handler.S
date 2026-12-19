@@ -1,4 +1,5 @@
 #include "handler.h"
+#include "../../include/cpu/fpu_layout.h"
 #include "../../include/apic/irq.h"
 
 .code64
@@ -30,8 +31,8 @@ OLDSS	=	0xb8
 CPU_CURRENT_TASK = 0x4c0
 CPU_SYSCALL_USER_RSP = 0x4e0
 CPU_SYSCALL_USER_RAX = 0x4e8
-THREAD_SYSCALL_STACK = 0xb48
-THREAD_SYSCALL_USER_RSP = 0xb50
+THREAD_SYSCALL_STACK = 0xc88
+THREAD_SYSCALL_USER_RSP = 0xc90
 
 Restore_all:
     // === 恢复调用现场 ===
@@ -97,9 +98,10 @@ Err_Code:
     // Keep a private image for every entry, including nested kernel faults.
     // R12's interrupted value is already in the unchanged X64_REGS frame.
     movq %rsp, %r12
-    subq $512, %rsp
-    andq $-16, %rsp
-    fxsave64 (%rsp)
+    subq $FPU_CONTEXT_BYTES, %rsp
+    andq $-FPU_CONTEXT_ALIGNMENT, %rsp
+    movq %rsp, %rdi
+    call save_fpu_context
 
     movq ERRCODE(%r12), %rsi    // 把错误码装进rsi，作为函数的第二个参数
     movq FUNC(%r12), %rdx
@@ -111,7 +113,8 @@ Err_Code:
     movq %r12, %rdi // 把原始寄存器帧装入rdi，作为函数的第一个参数
 
     callq *%rdx //调用服务程序 带*号表示调用的是绝对地址
-    fxrstor64 (%rsp)
+    movq %rsp, %rdi
+    call restore_fpu_context
     movq %r12, %rsp
     jmp ret_from_exception
 
@@ -394,9 +397,10 @@ ENTRY(syscall_handler)
     // This stack belongs to the syscall until it returns, even if it sleeps
     // and the scheduler temporarily runs another task or nested IRQ handler.
     movq %rsp, %r12
-    subq $512, %rsp
-    andq $-16, %rsp
-    fxsave64 (%rsp)
+    subq $FPU_CONTEXT_BYTES, %rsp
+    andq $-FPU_CONTEXT_ALIGNMENT, %rsp
+    movq %rsp, %rdi
+    call save_fpu_context
 
     movq %r12, %rdi
     movq %gs:CPU_CURRENT_TASK, %rax
@@ -410,7 +414,8 @@ ENTRY(syscall_handler)
     cli
     swapgs
     lfence
-    fxrstor64 (%rsp)
+    movq %rsp, %rdi
+    call restore_fpu_context
     movq %r12, %rsp
 
 ENTRY(ret_from_syscall)

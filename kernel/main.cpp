@@ -402,21 +402,10 @@ void init_cpu()
                          "movq %%rax, %%cr4\n\t" ::
                              : "rax");
 
-    uint32_t eax = 0;
-    uint32_t ebx = 0;
-    uint32_t ecx = 0;
-    uint32_t edx = 0;
-    __asm__ __volatile__("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(1), "c"(0));
-    if (ecx & (1U << 26))
+    if (!init_fpu_cpu())
     {
-        uint64_t cr4 = 0;
-        __asm__ __volatile__("movq %%cr4, %0" : "=r"(cr4));
-        cr4 |= (1ULL << 18); // CR4.OSXSAVE: allow xgetbv/xsetbv/xsave in user-visible CPU feature paths.
-        __asm__ __volatile__("movq %0, %%cr4" ::"r"(cr4) : "memory");
-
-        uint32_t xcr0_lo = 0x3; // x87 + SSE only; context switching still uses fxsave/fxrstor.
-        uint32_t xcr0_hi = 0;
-        __asm__ __volatile__("xsetbv" ::"c"(0), "a"(xcr0_lo), "d"(xcr0_hi) : "memory");
+        write_serial_string("FPU: incompatible CPU extended state layout.\n");
+        for (;;) asm volatile("cli; hlt");
     }
 
     if (has_fsgsbase())
@@ -749,8 +738,8 @@ extern "C" void KernelMain(const FrameBufferConfig &fbc, EFI_SYSTEM_TABLE &Syste
     boot_debug::returned(fbc, BootStep::Smp);
 
     boot_debug::begin(fbc, BootStep::IdleThread);
-    const size_t idle_alloc_size = (sizeof(struct thread_control_block) + 15ULL) & ~15ULL;
-    tcb_t idle_thread            = (tcb_t)aligned_alloc(16, idle_alloc_size);
+    const size_t idle_alloc_size = (sizeof(struct thread_control_block) + 63ULL) & ~63ULL;
+    tcb_t idle_thread            = (tcb_t)aligned_alloc(64, idle_alloc_size);
     if (idle_thread != NULL) memset(idle_thread, 0, sizeof(struct thread_control_block));
     if (idle_thread == NULL) while (true) { __asm__ volatile("hlt"); }
     idle_thread->task_level   = TASK_IDLE_LEVEL;

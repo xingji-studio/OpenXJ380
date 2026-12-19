@@ -60,6 +60,7 @@ static inline bool syscall_file_io_may_block(uint64_t number)
     case SYS_UNLINK:
     case SYS_UNLINKAT:
     case SYS_RENAME:
+    case SYS_RENAMEAT2:
     case SYS_RENAMEAT:
     case SYS_LINK:
     case SYS_LINKAT:
@@ -103,6 +104,9 @@ static inline bool syscall_file_io_may_block(uint64_t number)
     case SYS_PSELECT6:
     case SYS_FUTEX:
     case SYS_WAIT4:
+    case SYS_WAITID:
+    case SYS_PIDFD_OPEN:
+    case SYS_RT_SIGSUSPEND:
     // Provider startup may wait for network readiness. Keep timer delivery
     // live during that wait, including when no network device is present.
     case SYS_SOCKET:
@@ -113,6 +117,7 @@ static inline bool syscall_file_io_may_block(uint64_t number)
     case SYS_ACCEPT4:
     case SYS_SETSOCKOPT:
     case SYS_SCHED_GETPARAM:
+    case SYS_SCHED_SETSCHEDULER:
     case SYS_INOTIFY_INIT:
     case SYS_INOTIFY_INIT1:
     case SYS_INOTIFY_ADD_WATCH:

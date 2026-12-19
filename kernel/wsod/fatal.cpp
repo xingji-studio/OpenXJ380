@@ -6,6 +6,7 @@
 #include <proto.hpp>
 #include <task/scheduler.h>
 #include <wsod.h>
+#include <cpu/fpu.h>
 
 extern APIC_INFO     ApicInfo;
 extern XSK_SMP_INFO *xsi;
@@ -65,9 +66,9 @@ void capture(unsigned index, X64_REGS *regs)
     {
         s.regs     = *regs;
         s.has_regs = true;
-        // Err_Code keeps the original FXSAVE64 image immediately below the
-        // unchanged register frame, rounded down to a 16-byte boundary.
-        uint64_t image = ((uint64_t)regs - 512) & ~15ULL;
+        // The entry's aligned XSAVE image retains the legacy prefix consumed
+        // by the existing crash dump format.
+        uint64_t image = reinterpret_cast<uint64_t>(entry_fpu_context(regs));
         s.has_fxsave   = wsod_read_memory(image, s.fxsave, sizeof(s.fxsave));
     }
     asm volatile("mov %%cr0, %0" : "=r"(s.cr0));

@@ -25,6 +25,7 @@
 #include <task/poll.h>
 #include <task/eventfd.h>
 #include <task/exit_status.h>
+#include <task/pidfd.h>
 #include <task/fs_context.h>
 #include <task/linux_task_identity.h>
 #include <mm/lazyalloc.h>
@@ -2159,7 +2160,7 @@ sys_(waitid, int idtype, int id, void *info, int options, struct rusage *usage)
     constexpr int events = LINUX_WEXITED | LINUX_WSTOPPED | LINUX_WCONTINUED;
     if (!(options & events) || (options & ~(events | LINUX_WNOHANG | LINUX_WNOWAIT)))
         return SYSCALL_FAULT_(EINVAL);
-    if (idtype < 0 || idtype > 2 || (idtype == 1 && id <= 0) || (idtype == 2 && id < 0))
+    if (idtype < 0 || idtype > 3 || (idtype == 1 && id <= 0) || (idtype == 2 && id < 0))
         return SYSCALL_FAULT_(EINVAL);
     // Stop/continue transitions are not retained as parent wait events yet.
     // Report that limit instead of consuming an exit for an unsupported event.
@@ -2168,6 +2169,35 @@ sys_(waitid, int idtype, int id, void *info, int options, struct rusage *usage)
     pcb_t parent = get_current_task()->parent_group;
     if (!parent || !parent->child_pcb) return SYSCALL_FAULT_(ECHILD);
     auto *observer = linux_process_scope(parent);
+    FdOperation descriptor;
+    bool nonblocking = false;
+    if (idtype == 3) // P_PIDFD: pin the original open file across close/reuse.
+    {
+        int error = descriptor.acquire(id);
+        if (error) return SYSCALL_FAULT_(-error);
+        uint64_t target = 0, flags = 0;
+        error = pidfd_target(descriptor.get()->node, target);
+        if (error) return SYSCALL_FAULT_(-error);
+        error = descriptor.status_flags(flags);
+        if (error) return SYSCALL_FAULT_(-error);
+        nonblocking = flags & O_NONBLOCK;
+        id = 0;
+        // A descriptor stores a global identity. Convert it once while the
+        // registry pins the target; the ordinary child claim does the rest.
+        spin_lock(&pcb_group_queue->lock);
+        queue_foreach(pcb_group_queue, node)
+        {
+            pcb_t process = static_cast<pcb_t>(node->data);
+            if (process && process->pid == target)
+            {
+                id = linux_process_pid(process, observer);
+                break;
+            }
+        }
+        spin_unlock(&pcb_group_queue->lock);
+        if (!id) return SYSCALL_FAULT_(ECHILD);
+        idtype = 1;
+    }
     long pid = -1;
     size_t selected_group = 0;
     if (idtype == 1) pid = id;
@@ -2206,6 +2236,7 @@ sys_(waitid, int idtype, int id, void *info, int options, struct rusage *usage)
         }
         else if (!(options & LINUX_WNOHANG))
         {
+            if (nonblocking) return SYSCALL_FAULT_(EAGAIN);
             if (signals_pending_quick(get_current_task())) return SYSCALL_FAULT_(EINTR);
             scheduler_sleep_ns(1000000ULL);
             continue;
@@ -2231,6 +2262,11 @@ sys_(waitid, int idtype, int id, void *info, int options, struct rusage *usage)
         }
         return 0;
     }
+}
+
+sys_(pidfd_open, int pid, uint32_t flags)
+{
+    return uint64_t(pidfd_create(pid, flags));
 }
 
 sys_(sigret)
@@ -2399,6 +2435,49 @@ static bool linux_priority_has_visible_target_locked(pcb_t caller, const LinuxPi
         if (linux_priority_process_matches_locked(process, caller, observer, which, who)) return true;
     }
     return false;
+}
+
+static bool scheduler_affinity_target_exists(int tid);
+
+static bool scheduler_policy_known(int policy)
+{
+    // Linux priority ranges are properties of its public ABI, even when the
+    // underlying scheduler cannot grant a requested real-time policy.
+    return policy == 0 || policy == 1 || policy == 2 || policy == 3 || policy == 5 || policy == 6;
+}
+
+sys_(sched_get_priority_min, int policy)
+{
+    if (!scheduler_policy_known(policy)) return SYSCALL_FAULT_(EINVAL);
+    return policy == 1 || policy == 2 ? 1 : 0;
+}
+
+sys_(sched_get_priority_max, int policy)
+{
+    if (!scheduler_policy_known(policy)) return SYSCALL_FAULT_(EINVAL);
+    return policy == 1 || policy == 2 ? 99 : 0;
+}
+
+sys_(sched_setscheduler, int pid, int policy, const int *priority)
+{
+    if (pid < 0 || !priority) return SYSCALL_FAULT_(EINVAL);
+    int requested = 0;
+    if (!copy_from_user_pagedir(current_user_pagedir(), &requested, priority, sizeof(requested)))
+        return SYSCALL_FAULT_(EFAULT);
+    if (!scheduler_policy_known(policy) || policy == 6) return SYSCALL_FAULT_(EINVAL);
+    bool realtime = policy == 1 || policy == 2;
+    if (realtime ? requested < 1 || requested > 99 : requested != 0) return SYSCALL_FAULT_(EINVAL);
+    if (!scheduler_query_is_current(pid))
+    {
+        // Never resolve namespace-local IDs against the global task registry.
+        if (linux_process_scope(get_current_task()->parent_group)) return SYSCALL_FAULT_(ESRCH);
+        return SYSCALL_FAULT_(scheduler_affinity_target_exists(pid) ? EPERM : ESRCH);
+    }
+    // Every current task uses the normal EEVDF policy. A successful OTHER/0
+    // request is an idempotent operation; no real-time guarantees are claimed.
+    if (realtime) return SYSCALL_FAULT_(EPERM);
+    if (policy != 0) return SYSCALL_FAULT_(EOPNOTSUPP);
+    return 0;
 }
 
 sys_(sched_getparam, int pid, int *priority)
@@ -4806,6 +4885,65 @@ sys_(rt_sigtimedwait, sigset_t *set_user, void *info_user, const struct timespec
     }
 }
 
+sys_(rt_sigsuspend, const sigset_t *mask, size_t sigsetsize)
+{
+    if (sigsetsize != sizeof(sigset_t)) return SYSCALL_FAULT_(EINVAL);
+    tcb_t task = get_current_task();
+    if (!task || !task->parent_group) return SYSCALL_FAULT_(ESRCH);
+    sigset_t requested = 0, saved = 0;
+    if (!copy_from_user_pagedir(current_user_pagedir(), &requested, mask, sizeof(requested)))
+        return SYSCALL_FAULT_(EFAULT);
+    int error = signal_setmask(SIG_SETMASK, &requested, &saved);
+    if (error) return uint64_t(error);
+
+    // The run-queue wait rechecks pending signals under the waker's lock;
+    // a signal between this check and WAIT publication cannot be lost.
+    const uint32_t event = 0;
+    while (!signals_pending_quick(task)) scheduler_wait_event(&event, UINT64_MAX);
+    // Keep the temporary mask until return-to-user publishes the handler.
+    // Its signal frame carries the original mask for rt_sigreturn.
+    signal_finish_wait(saved, true);
+    return SYSCALL_FAULT_(EINTR);
+}
+
+void syscall_alarm_tick()
+{
+    if (!pcb_group_queue) return;
+    const uint64_t now = bootNanoTime();
+    // Pin every PCB through expiry publication and its thread-queue wake.
+    // This IRQ path only takes spin locks; it never allocates or runs handlers.
+    spin_lock(&pcb_group_queue->lock);
+    queue_foreach(pcb_group_queue, node)
+    {
+        pcb_t process = static_cast<pcb_t>(node->data);
+        if (!process || process->status == DEATH || process->status == OUT || process->status == ZOMBIE)
+            continue;
+        spin_lock(&process->alarm_lock);
+        bool expired = process->alarm_deadline_ns && now >= process->alarm_deadline_ns;
+        if (expired) process->alarm_deadline_ns = 0;
+        spin_unlock(&process->alarm_lock);
+        if (expired) signal_send_process(process, SIGALRM);
+    }
+    spin_unlock(&pcb_group_queue->lock);
+}
+
+sys_(alarm, uint32_t seconds)
+{
+    tcb_t task = get_current_task();
+    pcb_t process = task ? task->parent_group : NULL;
+    if (!process) return SYSCALL_FAULT_(ESRCH);
+    const uint64_t now = bootNanoTime();
+    const uint64_t duration = uint64_t(seconds) * 1000000000ULL;
+    spin_lock(&process->alarm_lock);
+    const uint64_t remaining = process->alarm_deadline_ns > now ? process->alarm_deadline_ns - now : 0;
+    process->alarm_deadline_ns = seconds ? (duration > UINT64_MAX - now ? UINT64_MAX : now + duration) : 0;
+    spin_unlock(&process->alarm_lock);
+    // Linux rounds to the nearest second but never reports zero for a
+    // nonzero remainder. Divide first so large deadlines cannot overflow.
+    uint64_t rounded = remaining / 1000000000ULL + (remaining % 1000000000ULL >= 500000000ULL);
+    return remaining && !rounded ? 1 : rounded;
+}
+
 sys_(rt_sigaction, int sig, sigaction_t *action, sigaction_t *oldaction, size_t sigsetsize)
 {
     if (sigsetsize < sizeof(sigset_t)) return SYSCALL_FAULT_(EINVAL);
@@ -6637,6 +6775,17 @@ sys_(renameat, int olddirfd, char *oldpath, int newdirfd, char *newpath)
     free(resolved_old);
     free(resolved_new);
     return ret;
+}
+
+sys_(renameat2, int olddirfd, char *oldpath, int newdirfd, char *newpath, uint32_t flags)
+{
+    constexpr uint32_t no_replace = 1, exchange = 2, whiteout = 4;
+    if ((flags & ~(no_replace | exchange | whiteout)) ||
+        ((flags & exchange) && (flags & (no_replace | whiteout)))) return SYSCALL_FAULT_(EINVAL);
+    // Reuse the retained VFS/native-ext4 rename path. Flagged operations need
+    // atomic backend support; a lookup followed by rename cannot emulate it.
+    if (flags) return SYSCALL_FAULT_(EOPNOTSUPP);
+    return sys_renameat(olddirfd, oldpath, newdirfd, newpath, 0, 0, regs);
 }
 
 sys_(symlink, char *name, char *nw)

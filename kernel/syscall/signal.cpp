@@ -1,4 +1,5 @@
 #include <proto.hpp>
+#include <cpu/fpu_signal.h>
 #include <cpu/longm.h>
 #include <mm/uaccess.h>
 #include <syscall/seccomp.h>
@@ -107,9 +108,7 @@ static uint64_t unmaskable(tcb_t task)
 
 static void *entry_fpstate(X64_REGS *regs)
 {
-    // Both Err_Code and syscall_entry in handler.S save a private FXSAVE64
-    // image immediately below this unchanged GPR frame, aligned down to 16.
-    return (void *)(((uint64_t)regs - 512) & ~15ULL);
+    return entry_fpu_context(regs);
 }
 }
 
@@ -478,17 +477,16 @@ static bool deliver_linux_signal(X64_REGS *regs, const sigaction_t &action, cons
     uint64_t sp = alternate ? (uint64_t)task->sas_ss_sp + task->sas_ss_size : regs->rsp;
     // Preserve the interrupted AMD64 red zone and give the handler the normal
     // SysV stack alignment. Keep the separately addressed FXSAVE image aligned.
-    if (sp < 128 + sizeof(frame) + 512 + 80) return false;
-    uint64_t base = ((sp - 128 - sizeof(frame) - 512 - 64) & ~15ULL) - 8;
+    if (sp < 128 + sizeof(frame) + FPU_SIGNAL_MAX_BYTES + 80) return false;
+    uint64_t base = ((sp - 128 - sizeof(frame) - FPU_SIGNAL_MAX_BYTES - 64) & ~15ULL) - 8;
     uint64_t fp = (base + sizeof(frame) + 63) & ~63ULL;
     m.fpstate = (struct fpstate *)fp;
-    uint8_t fpstate[512] __attribute__((aligned(16))) = {};
-    // FXSAVE leaves reserved bytes untouched; never expose stack padding.
-    memcpy(fpstate, saved_fpu, 416);
-    fpstate[5] = 0; // Reserved FXSAVE header byte is not written by the CPU.
+    uint8_t fpstate[FPU_SIGNAL_MAX_BYTES];
+    unsigned fpstate_size = export_fpu_signal(fpstate, static_cast<const fpu_context_t *>(saved_fpu));
+    if (fpu_xsave_mask) frame.context.flags |= 1; // UC_FP_XSTATE.
     page_directory_t *directory = task->parent_group->pagedir;
     if (!signal_copy_to_user(directory, (void *)base, &frame, sizeof(frame)) ||
-        !signal_copy_to_user(directory, (void *)fp, fpstate, sizeof(fpstate))) return false;
+        !signal_copy_to_user(directory, (void *)fp, fpstate, fpstate_size)) return false;
     if (alternate) task->sas_ss_flags |= SS_ONSTACK;
     task->blocked |= action.sa_mask;
     if (!(action.sa_flags & SIG_NOMASK)) task->blocked |= signal_bit(task, sig);
@@ -683,14 +681,17 @@ uint64_t signal_return(struct X64_REGS *regs)
         signal_frame_t &m = frame.context.machine.arch;
         if (check_user_overflow(m.rip, 1) || check_user_overflow(m.rsp, 1) ||
             (m.cs & 3) != 3 || (m.ss & 3) != 3) return (uint64_t)-EINVAL;
-        uint8_t fpstate[512] __attribute__((aligned(16)));
+        uint8_t fpstate[FPU_SIGNAL_MAX_BYTES];
         if (m.fpstate)
         {
-            if (!signal_copy_from_user(directory, fpstate, m.fpstate, sizeof(fpstate))) return (uint64_t)-EFAULT;
-            uint32_t mask = ((uint32_t *)entry_fpstate(regs))[7];
-            ((uint32_t *)fpstate)[6] &= mask ? mask : 0xffbf;
-            memcpy(entry_fpstate(regs), fpstate, sizeof(fpstate));
+            if (!signal_copy_from_user(directory, fpstate, m.fpstate, 512)) return (uint64_t)-EFAULT;
+            unsigned size = fpu_signal_frame_size(fpstate);
+            if (!size) return (uint64_t)-EINVAL;
+            if (size > 512 && !signal_copy_from_user(directory, fpstate + 512,
+                reinterpret_cast<const uint8_t *>(m.fpstate) + 512, size - 512)) return (uint64_t)-EFAULT;
+            if (!import_fpu_signal(entry_fpu_context(regs), fpstate, size)) return (uint64_t)-EINVAL;
         }
+        else initialize_fpu_context(entry_fpu_context(regs));
         task->blocked = frame.context.mask & ~unmaskable(task);
         // The alternate stack settings are restored by rt_sigreturn, including
         // a nested handler returning to an already active alternate stack.

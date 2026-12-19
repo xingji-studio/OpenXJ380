@@ -22,6 +22,7 @@
 #include <syscall/linux_sandbox_dispatch.h>
 #include <syscall/native_launch_policy.h>
 #include <syscall/file_io_scope.h>
+#include <syscall/unknown.h>
 #include <task/termination.h>
 #include <user/linux_trace.h>
 #include <task/poll.h>
@@ -66,6 +67,8 @@ static const char *debug_syscall_name(uint64_t nr)
     case SYS_MADVISE: return "madvise";
     case SYS_RT_SIGACTION: return "rt_sigaction";
     case SYS_RT_SIGPROCMASK: return "rt_sigprocmask";
+    case SYS_RT_SIGSUSPEND: return "rt_sigsuspend";
+    case SYS_ALARM: return "alarm";
     case SYS_RT_SIGTIMEDWAIT: return "rt_sigtimedwait";
     case SYS_RT_TGSIGQUEUEINFO: return "rt_tgsigqueueinfo";
     case SYS_ACCESS: return "access";
@@ -92,6 +95,7 @@ static const char *debug_syscall_name(uint64_t nr)
     case SYS_EXIT: return "exit";
     case SYS_WAIT4: return "wait4";
     case SYS_WAITID: return "waitid";
+    case SYS_PIDFD_OPEN: return "pidfd_open";
     case SYS_UNAME: return "uname";
     case SYS_FCNTL: return "fcntl";
     case SYS_FLOCK: return "flock";
@@ -130,6 +134,7 @@ static const char *debug_syscall_name(uint64_t nr)
     case SYS_STATFS: return "statfs";
     case SYS_MKDIRAT: return "mkdirat";
     case SYS_RENAMEAT: return "renameat";
+    case SYS_RENAMEAT2: return "renameat2";
     case SYS_LINKAT: return "linkat";
     case SYS_SYMLINKAT: return "symlinkat";
     case SYS_CLOCK_GETTIME: return "clock_gettime";
@@ -334,6 +339,15 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
     case SYS_SCHED_GETPARAM:
         regs->rax = (uint64_t)sys_sched_getparam((int)regs->rdi, (int *)regs->rsi, 0, 0, 0, 0, regs);
         break;
+    case SYS_SCHED_SETSCHEDULER:
+        regs->rax = sys_sched_setscheduler((int)regs->rdi, (int)regs->rsi, (const int *)regs->rdx, 0, 0, 0, regs);
+        break;
+    case SYS_SCHED_GET_PRIORITY_MIN:
+        regs->rax = sys_sched_get_priority_min((int)regs->rdi, 0, 0, 0, 0, 0, regs);
+        break;
+    case SYS_SCHED_GET_PRIORITY_MAX:
+        regs->rax = sys_sched_get_priority_max((int)regs->rdi, 0, 0, 0, 0, 0, regs);
+        break;
     case SYS_SCHED_GETSCHEDULER:
         regs->rax = (uint64_t)sys_sched_getscheduler((int)regs->rdi, 0, 0, 0, 0, 0, regs);
         break;
@@ -498,6 +512,12 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
         regs->rax = (uint64_t)sys_rt_sigaction(regs->rdi, (sigaction_t *)regs->rsi, (sigaction_t *)regs->rdx, regs->r10,
                                                0, 0, regs);
         break;
+    case SYS_ALARM:
+        regs->rax = sys_alarm(uint32_t(regs->rdi), 0, 0, 0, 0, 0, regs);
+        break;
+    case SYS_RT_SIGSUSPEND:
+        regs->rax = sys_rt_sigsuspend((const sigset_t *)regs->rdi, regs->rsi, 0, 0, 0, 0, regs);
+        break;
     case SYS_RT_SIGPROCMASK:
         regs->rax =
             (uint64_t)sys_rt_sigprocmask(regs->rdi, (sigset_t *)regs->rsi, (sigset_t *)regs->rdx, 0, 0, 0, regs);
@@ -593,6 +613,9 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
                               (struct rusage *)regs->r8, 0, regs);
         break;
     case SYS_KILL: regs->rax = (uint64_t)sys_kill(regs->rdi, regs->rsi, 0, 0, 0, 0, regs); break;
+    case SYS_PIDFD_OPEN:
+        regs->rax = sys_pidfd_open(regs->rdi, regs->rsi, 0, 0, 0, 0, regs);
+        break;
     case SYS_UNAME: regs->rax = (uint64_t)sys_uname((struct utsname *)regs->rdi, 0, 0, 0, 0, 0, regs); break;
     case SYS_CHMOD: regs->rax = (uint64_t)sys_chmod((char *)regs->rdi, regs->rsi, 0, 0, 0, 0, regs); break;
     case SYS_FCHMOD: regs->rax = (uint64_t)sys_fchmod(regs->rdi, regs->rsi, 0, 0, 0, 0, regs); break;
@@ -725,6 +748,9 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
     case SYS_UNLINKAT: regs->rax = (uint64_t)sys_unlinkat(regs->rdi, regs->rsi, regs->rdx, 0, 0, 0, regs); break;
     case SYS_RENAMEAT:
         regs->rax = (uint64_t)sys_renameat(regs->rdi, (char *)regs->rsi, regs->rdx, (char *)regs->r10, 0, 0, regs);
+        break;
+    case SYS_RENAMEAT2:
+        regs->rax = sys_renameat2(regs->rdi, (char *)regs->rsi, regs->rdx, (char *)regs->r10, regs->r8, 0, regs);
         break;
     case SYS_LINKAT:
         regs->rax = (uint64_t)sys_linkat(regs->rdi, (char *)regs->rsi, regs->rdx, (char *)regs->r10, regs->r8, 0, regs);
@@ -931,9 +957,7 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
 
     default:
         regs->rax = (uint64_t)-ENOSYS;
-        write_serial_string("Unknown syscall index: ");
-        write_serial_dec(syscall_number);
-        write_serial_string("\n");
+        syscall_log_unknown(syscall_number);
         break;
     }
 #if CONFIG_TRACE_LINUX_VM

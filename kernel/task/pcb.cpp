@@ -105,13 +105,13 @@ static bool fd_table_unref(pcb_t pcb);
 
 static tcb_t alloc_zeroed_tcb(void)
 {
-    static_assert(offsetof(struct thread_control_block, syscall_stack) == 0xb48,
+    static_assert(offsetof(struct thread_control_block, syscall_stack) == 0xc88,
                   "Update kernel/intr/handler.S THREAD_SYSCALL_STACK when changing TCB layout");
-    static_assert(offsetof(struct thread_control_block, syscall_user_rsp) == 0xb50,
+    static_assert(offsetof(struct thread_control_block, syscall_user_rsp) == 0xc90,
                   "Update kernel/intr/handler.S THREAD_SYSCALL_USER_RSP when changing TCB layout");
 
-    const size_t alloc_size = (sizeof(struct thread_control_block) + 15ULL) & ~15ULL;
-    tcb_t        task = (tcb_t)aligned_alloc(16, alloc_size);
+    const size_t alloc_size = (sizeof(struct thread_control_block) + 63ULL) & ~63ULL;
+    tcb_t        task = (tcb_t)aligned_alloc(64, alloc_size);
     if (task != NULL)
     {
         memset(task, 0, sizeof(struct thread_control_block));
@@ -1692,10 +1692,6 @@ static uint64_t build_user_stack(tcb_t task, uint64_t sp, uint64_t entry_point, 
 // Architectural reset image for a fresh Linux executable. Restored only in the
 // final IRQ-disabled handoff: stack/VFS preparation and C cleanup can use SSE.
 // Fork and clone resume their saved user images through separate entry paths.
-alignas(16) static const uint32_t linux_exec_initial_fpu[128] = {
-    0x0000037f, 0, 0, 0, 0, 0, 0x00001f80,
-};
-
 static void switch_task_to_user_mode(tcb_t task)
 {
     if (task == NULL || task->parent_group == NULL)
@@ -1787,9 +1783,16 @@ static void switch_task_to_user_mode(tcb_t task)
     write_kgsbase((uint64_t)get_current_cpu());
     write_gsbase(0);
 
+    initialize_fpu_context(&task->fpu_context);
     __asm__ volatile("test %9, %9\n"
                      "jz 1f\n"
-                     "fxrstor64 %10\n"
+                     "mov %11, %%eax\n"
+                     "test %%eax, %%eax\n"
+                     "jz 2f\n"
+                     "xor %%edx, %%edx\n"
+                     "xrstor64 %10\n"
+                     "jmp 1f\n"
+                     "2: fxrstor64 %10\n"
                      "1:\n"
                      "mov %0, %%es\n"
                      "mov %0, %%ds\n"
@@ -1808,8 +1811,8 @@ static void switch_task_to_user_mode(tcb_t task)
                        "r"(argc),
                        "r"((uint64_t)argv),
                        "r"(entry_rdx), "r"(uint64_t(task->parent_group->linux_abi)),
-                       "m"(linux_exec_initial_fpu)
-                     : "memory");
+                       "m"(task->fpu_context), "m"(fpu_xsave_mask)
+                     : "rax", "rdx", "cc", "memory");
 }
 
 void switch_to_user_mode()
@@ -2208,11 +2211,10 @@ static inline bool clone_tls_is_valid(uint64_t flags, uint64_t tls)
 
 static inline const fpu_context_t *syscall_entry_fpu(const X64_REGS *registers)
 {
-    // handler.S preserves the user FXSAVE64 image immediately below the GPR
-    // frame, aligned down to 16 bytes. Kernel execution and timer switches may
-    // overwrite live registers and the scheduler's TCB image, not this image.
-    static_assert(sizeof(fpu_context_t) == 512, "FXSAVE64 syscall entry ABI");
-    return reinterpret_cast<const fpu_context_t *>((reinterpret_cast<uint64_t>(registers) - 512) & ~15ULL);
+    // handler.S preserves the aligned user FPU image below the GPR frame.
+    // Kernel execution and timer switches may overwrite live registers and
+    // the scheduler's TCB image, not this image.
+    return entry_fpu_context(registers);
 }
 
 // Clone state is private to the preparing caller. No pointers to its register
@@ -3592,7 +3594,7 @@ size_t create_kernel_thread(void *_start, void *args, char *name, pcb_t pcb)
     new_task->fs              = 0x10;
     new_task->status          = CREATE;
     new_task->main            = (uint64_t)_start;
-    save_fpu_context(&new_task->fpu_context);
+    initialize_fpu_context(&new_task->fpu_context);
 
     new_task->winnum  = 0;
     new_task->hasfscr = false;
@@ -3787,7 +3789,7 @@ static size_t prepare_application_thread(void *entry, void *arguments, int argc,
             prepare_clone_context(task, clone, creator);
             memcpy(&task->fpu_context, &clone->user_fpu, sizeof(task->fpu_context));
         }
-        else save_fpu_context(&task->fpu_context);
+        else initialize_fpu_context(&task->fpu_context);
         tid = alloc_tid();
         task->tid = tid;
         result_tid = tid;
