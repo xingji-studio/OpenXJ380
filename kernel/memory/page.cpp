@@ -1176,7 +1176,7 @@ bool page_map_new_user_page(page_directory_t *directory, uint64_t addr, uint64_t
 {
     if (directory == NULL || directory->table == NULL || (addr & (PAGE_SIZE - 1)) || addr < PAGE_SIZE ||
         check_user_overflow(addr, PAGE_SIZE) || frame == 0 || (frame & ~PTE_ADDR_MASK) ||
-        (flags & (PTE_PRESENT | PTE_USER)) != (PTE_PRESENT | PTE_USER)) return false;
+        !(flags & PTE_USER) || !page_leaf_mapped(frame | flags)) return false;
 
     page_table_t *table = directory->table;
     page_table_entry_t *created[3] = {};

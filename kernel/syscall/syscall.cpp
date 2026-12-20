@@ -65,6 +65,9 @@ static const char *debug_syscall_name(uint64_t nr)
     case SYS_MUNMAP: return "munmap";
     case SYS_BRK: return "brk";
     case SYS_MADVISE: return "madvise";
+    case SYS_MLOCK: return "mlock";
+    case SYS_MUNLOCK: return "munlock";
+    case SYS_SCHED_SETAFFINITY: return "sched_setaffinity";
     case SYS_RT_SIGACTION: return "rt_sigaction";
     case SYS_RT_SIGPROCMASK: return "rt_sigprocmask";
     case SYS_RT_SIGSUSPEND: return "rt_sigsuspend";
@@ -507,6 +510,15 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
         break;
     case SYS_SCHED_GETAFFINITY:
         regs->rax = (uint64_t)sys_sched_getaffinity(regs->rdi, regs->rsi, (void *)regs->rdx, 0, 0, 0, regs);
+        break;
+    case SYS_SCHED_SETAFFINITY:
+        regs->rax = (uint64_t)sys_sched_setaffinity(regs->rdi, regs->rsi, (const void *)regs->rdx, 0, 0, 0, regs);
+        break;
+    case SYS_MLOCK:
+        regs->rax = (uint64_t)sys_mlock((const void *)regs->rdi, regs->rsi, 0, 0, 0, 0, regs);
+        break;
+    case SYS_MUNLOCK:
+        regs->rax = (uint64_t)sys_munlock((const void *)regs->rdi, regs->rsi, 0, 0, 0, 0, regs);
         break;
     case SYS_GETCPU:
         regs->rax = (uint64_t)sys_getcpu((uint32_t *)regs->rdi, (uint32_t *)regs->rsi, (void *)regs->rdx,

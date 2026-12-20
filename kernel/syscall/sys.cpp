@@ -113,7 +113,8 @@ bool linux_scoped_fs_syscall_allowed(uint64_t number)
     case SYS_GETUID: case SYS_GETEUID: case SYS_GETGID: case SYS_GETEGID: case SYS_UMASK:
     case SYS_GETRESUID: case SYS_GETRESGID: case SYS_CAPGET: case SYS_CAPSET:
     case SYS_GETPRIORITY: case SYS_SETPRIORITY:
-    case SYS_SCHED_GETPARAM: case SYS_SCHED_GETSCHEDULER: case SYS_SCHED_GETAFFINITY:
+    case SYS_SCHED_GETPARAM: case SYS_SCHED_GETSCHEDULER: case SYS_SCHED_SETAFFINITY: case SYS_SCHED_GETAFFINITY:
+    case SYS_MLOCK: case SYS_MUNLOCK:
     case SYS_PRLIMIT64:
     case SYS_GETTIMEOFDAY: case SYS_CLOCK_GETTIME: case SYS_CLOCK_GETRES:
     case SYS_NANOSLEEP: case SYS_CLOCK_NANOSLEEP:
@@ -4840,6 +4841,67 @@ sys_(sched_getaffinity, int pid, size_t cpusetsize, void *mask)
     bool ok = copy_to_user_pagedir(current_user_pagedir(), mask, kbuf, bytes);
     free(kbuf);
     return ok ? bytes : SYSCALL_FAULT_(EFAULT);
+}
+
+sys_(sched_setaffinity, int pid, size_t cpusetsize, const void *mask)
+{
+    if (pid < 0) return SYSCALL_FAULT_(EINVAL);
+    tcb_t task = get_current_task();
+    if (!task || !task->parent_group) return SYSCALL_FAULT_(ESRCH);
+
+    if (!scheduler_query_is_current(pid))
+    {
+        if (task_fs_is_restricted(task) || linux_process_scope(task->parent_group) ||
+            !scheduler_affinity_target_exists(pid))
+            return SYSCALL_FAULT_(ESRCH);
+        return SYSCALL_FAULT_(EPERM);
+    }
+
+    size_t processors = get_cpu_num();
+    if (!processors) return SYSCALL_FAULT_(EINVAL);
+    size_t bytes = ((processors + 63) / 64) * sizeof(uint64_t);
+    if (cpusetsize < bytes) return SYSCALL_FAULT_(EINVAL);
+    if (!mask) return SYSCALL_FAULT_(EFAULT);
+
+    uint8_t *requested = (uint8_t *)calloc(1, bytes);
+    if (!requested) return SYSCALL_FAULT_(ENOMEM);
+    if (!copy_from_user_pagedir(current_user_pagedir(), requested, mask, bytes))
+    {
+        free(requested);
+        return SYSCALL_FAULT_(EFAULT);
+    }
+
+    bool any_cpu = false;
+    bool current_cpu = false;
+    for (size_t cpu = 0; cpu < processors; ++cpu)
+    {
+        if (!(requested[cpu / 8] & (1U << (cpu % 8)))) continue;
+        any_cpu = true;
+        current_cpu |= cpu == task->cpu_id;
+    }
+    free(requested);
+
+    if (!any_cpu) return SYSCALL_FAULT_(EINVAL);
+    // Published threads stay on their assigned scheduler queue. Their current
+    // CPU is therefore already a stable affinity when the requested mask
+    // contains it; changing queues requires a separate migration protocol.
+    return current_cpu ? 0 : SYSCALL_FAULT_(EOPNOTSUPP);
+}
+
+sys_(mlock, const void *address, size_t length)
+{
+    if (!length) return 0;
+    if (!user_range_mapped(current_user_pagedir(), address, length)) return SYSCALL_FAULT_(EFAULT);
+    // XJ380 has no swap or pageable reclaim. Validated user pages are already
+    // resident, so Linux's lock request needs no additional pin state.
+    return 0;
+}
+
+sys_(munlock, const void *address, size_t length)
+{
+    if (!length) return 0;
+    if (!user_range_mapped(current_user_pagedir(), address, length)) return SYSCALL_FAULT_(EFAULT);
+    return 0;
 }
 
 sys_(getcpu, uint32_t *cpu, uint32_t *node, void *cache)

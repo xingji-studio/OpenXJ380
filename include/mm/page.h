@@ -103,6 +103,7 @@ void page_map_to(page_directory_t *directory, uint64_t addr, uint64_t frame, uin
 
 // Map a new low-half user page in an exclusively prepared address space or
 // under the preemptible VM writer gate of a live process.
+// A non-present PROT_NONE leaf must retain an owned or shared frame.
 // Never overwrites an existing entry; leaves frame ownership with the caller
 // on failure, including intermediate page-table allocation failures. Retiring
 // newly created tables completes remote invalidation before frame reclamation.

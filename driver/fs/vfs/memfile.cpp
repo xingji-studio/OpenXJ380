@@ -161,14 +161,20 @@ void *map_file(void *handle, void *address, size_t offset, size_t length, size_t
     if ((offset & (PAGE_SIZE - 1)) || (protection & ~size_t(7))) return failure(EINVAL);
     unsigned kind = flags & 3;
     if (kind != 1 && kind != 2) return failure(EINVAL);
-    if (!protection) return failure(EOPNOTSUPP);
+    if (!protection && kind != MAP_PRIVATE) return failure(EOPNOTSUPP);
     // File-EOF faults need retained VMA backing metadata. Do not create an
     // anonymous zero page in place of the required SIGBUS beyond file EOF.
     uint64_t backed = page_count(file->bytes) * PAGE_SIZE;
     if (offset >= backed || length > backed - offset) return failure(EOPNOTSUPP);
-    uint64_t pte_flags = PTE_PRESENT | PTE_USER;
-    if (protection & PROT_WRITE) pte_flags |= PTE_WRITEABLE;
-    if (!(protection & PROT_EXEC)) pte_flags |= PTE_NO_EXECUTE;
+    // A private PROT_NONE mapping retains its snapshot without granting access.
+    // mprotect can expose selected pages later, even after the FD is closed.
+    uint64_t pte_flags = PTE_USER;
+    if (protection)
+    {
+        pte_flags |= PTE_PRESENT;
+        if (protection & PROT_WRITE) pte_flags |= PTE_WRITEABLE;
+        if (!(protection & PROT_EXEC)) pte_flags |= PTE_NO_EXECUTE;
+    }
     auto *directory = get_current_task()->parent_group->pagedir;
     size_t done = 0;
     while (done < length)

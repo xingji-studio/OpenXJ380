@@ -379,7 +379,10 @@
 #define SYS_FREMOVEXATTR 199
 #define SYS_TIME 201
 #define SYS_FUTEX 202
+#define SYS_SCHED_SETAFFINITY 203
 #define SYS_SCHED_GETAFFINITY 204
+#define SYS_MLOCK 149
+#define SYS_MUNLOCK 150
 #define SYS_EPOLL_CREATE 213
 #define SYS_GETDENTS64 217
 
@@ -760,7 +763,10 @@ sys_(epoll_create1, int flags);
 sys_(epoll_ctl, int epfd, int op, int fd, struct epoll_event *event);
 sys_(epoll_wait, int epfd, struct epoll_event *events, int maxevents, int timeout);
 sys_(epoll_pwait, int epfd, struct epoll_event *events, int maxevents, int timeout, sigset_t *sigmask, size_t sigsetsize);
+sys_(sched_setaffinity, int pid, size_t cpusetsize, const void *mask);
 sys_(sched_getaffinity, int pid, size_t cpusetsize, void *mask);
+sys_(mlock, const void *address, size_t length);
+sys_(munlock, const void *address, size_t length);
 sys_(getcpu, uint32_t *cpu, uint32_t *node, void *cache);
 sys_(rt_sigprocmask, int how, sigset_t *set, sigset_t *oldset);
 sys_(rt_sigsuspend, const sigset_t *mask, size_t sigsetsize);
