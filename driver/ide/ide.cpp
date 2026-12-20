@@ -611,8 +611,11 @@ void ide_setup(void)
             device.map         = (mapf)empty;
             device.max_size    = __UINT64_MAX__;
             snprintf(device.drive_name, sizeof(device.drive_name), "ide%u", index);
-            int id = device.write && disk.flush_command ? regist_durable_block_device(NULL, device)
-                                                        : regist_device(NULL, device);
+            // ide_detect_device accepts only peripheral type 5 for ATAPI.
+            int id;
+            if (disk.device_type == IDE_DEVICE_ATAPI) id = regist_optical_block_device(NULL, device);
+            else if (disk.flush_command) id = regist_durable_block_device(NULL, device);
+            else id = regist_device(NULL, device);
             if (id < 0) continue;
             disk.drive_id              = id;
             BlockSourceHardware source = {};

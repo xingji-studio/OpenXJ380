@@ -170,7 +170,7 @@ static bool blk_user_buffer_valid(const void *buffer, size_t length) {
 }
 
 static int register_device(const char *path, device_t vd, bool slice, uint32_t parent, uint64_t offset,
-                           bool flush_supported = false) {
+                           bool flush_supported = false, BlockMediaType media = BlockMediaType::Generic) {
     DeviceManagementGuard publication;
     if (!publication.ready()) return -EBUSY;
     int i = id_alloc(dev_allocator);
@@ -178,7 +178,7 @@ static int register_device(const char *path, device_t vd, bool slice, uint32_t p
     if (vd.type == DEVICE_BLOCK)
     {
         int error = slice ? block_access_register_slice(i, parent, offset, vd.size) :
-                            block_access_register_whole(i, vd.size, flush_supported);
+                            block_access_register_whole(i, vd.size, flush_supported, media);
         if (error) { id_free(dev_allocator, i); return error; }
     }
     device_ctl[i]         = vd;
@@ -204,6 +204,12 @@ int regist_device(const char *path, device_t vd) {
 int regist_durable_block_device(const char *path, device_t vd) {
     if (vd.type != DEVICE_BLOCK || !vd.read || !vd.write || !vd.ioctl) return -EINVAL;
     return register_device(path, vd, false, 0, 0, true);
+}
+
+int regist_optical_block_device(const char *path, device_t vd)
+{
+    if (vd.type != DEVICE_BLOCK || !vd.read || vd.write || vd.write_vbuf) return -EINVAL;
+    return register_device(path, vd, false, 0, 0, false, BlockMediaType::Optical);
 }
 
 int regist_partition_device(const char *path, device_t vd, uint32_t parent, uint64_t offset) {

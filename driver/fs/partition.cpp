@@ -44,7 +44,17 @@ struct PartitionGptIdentity
 };
 static PartitionGptIdentity partition_gpt_disks[256];
 static bool partition_inventory_complete = true;
+static char partition_inventory_error[80];
 extern BOOT_CONFIG *EFI_BC;
+
+static void partition_inventory_failed(const device_t &disk, const char *reason)
+{
+    // Keep the first failing device visible even when release builds have no UART output.
+    if (partition_inventory_complete)
+        snprintf(partition_inventory_error, sizeof(partition_inventory_error), "GPT inventory incomplete (%s: %s)",
+                 disk.drive_name, reason);
+    partition_inventory_complete = false;
+}
 
 size_t partition_read(int part, uint8_t *buf, size_t number, size_t lba);
 size_t partition_write(int part, uint8_t *buf, size_t number, size_t lba);
@@ -130,6 +140,13 @@ static void partition_scan_single_device(size_t vdisk_id, bool auto_mount)
     device_t *disk = get_device(vdisk_id);
     if (disk == NULL || disk->type != DEVICE_BLOCK || disk->flag < 1) return;
     if (partition_name_is_slice(disk->drive_name)) return;
+    // Hybrid CDs carry a 512-byte disk layout for USB writers. On an optical
+    // drive LBA 1 is a different offset. Leave the whole device for ISO9660.
+    if (block_access_is_optical(vdisk_id))
+    {
+        pr_info("PART: skipping optical drive %s\n", disk->drive_name);
+        return;
+    }
 
     char buf[50];
     sprintf(buf, "/dev/%s", disk->drive_name);
@@ -137,7 +154,7 @@ static void partition_scan_single_device(size_t vdisk_id, bool auto_mount)
     vfs_node_t device = vfs_open(buf);
     if (device == NULL)
     {
-        partition_inventory_complete = false;
+        partition_inventory_failed(*disk, "device open failed");
         pr_info("part: Partition scan failed, device %s not found.\n", disk->drive_name);
         return;
     }
@@ -147,7 +164,7 @@ static void partition_scan_single_device(size_t vdisk_id, bool auto_mount)
     vfs_close(device);
     if (!parsed)
     {
-        partition_inventory_complete = false;
+        partition_inventory_failed(*disk, "partition scan failed");
         return;
     }
 
@@ -414,7 +431,7 @@ static bool parse_gpt_partitions(vfs_node_t device, struct GPT_DPT *gpt, device_
     // Legacy enumeration retains its tolerant behavior. A bound root requires
     // strict primary GPT checks and a complete, non-overlapping inventory.
     identity.complete = partition_gpt_is_strict(device, gpt, reinterpret_cast<const uint8_t *>(dptes), dptes_size, disk);
-    if (!identity.complete) partition_inventory_complete = false;
+    if (!identity.complete) partition_inventory_failed(disk, "GPT validation failed");
 
     for (size_t j = 0; j < gpt->num_partition_entries; j++)
     {
@@ -503,7 +520,12 @@ bool parser_block_device(vfs_node_t device, device_t disk, size_t vdisk_id)
         }
         delay_ms_hp(10);
     }
-    if (!read_ok) { free(mbr); return false; }
+    if (!read_ok)
+    {
+        partition_inventory_failed(disk, "MBR read failed");
+        free(mbr);
+        return false;
+    }
     // for(int i=0;i<disk.sector_size*4;i++)
     // {
     //     if(i%32==0 && i!=0)
@@ -537,6 +559,7 @@ bool parser_block_device(vfs_node_t device, device_t disk, size_t vdisk_id)
             memset(gpt, 0, disk.sector_size);
             if (!partition_read_exact(device, disk, gpt, 1 * disk.sector_size, disk.sector_size, "GPT header"))
             {
+                partition_inventory_failed(disk, "GPT header read failed");
                 free(gpt);
                 free(mbr);
                 return false;
@@ -545,6 +568,8 @@ bool parser_block_device(vfs_node_t device, device_t disk, size_t vdisk_id)
                              gpt->signature, gpt->revision, gpt->header_size, gpt->partition_entry_lba,
                              gpt->num_partition_entries, gpt->size_of_partition_entry);
             bool parsed = parse_gpt_partitions(device, gpt, disk, vdisk_id);
+            if (!parsed && memcmp(gpt->signature, GPT_HEADER_SIGNATURE, 8))
+                partition_inventory_failed(disk, "missing GPT signature");
             free(gpt);
             if (!parsed) { free(mbr); return false; }
         }
@@ -676,7 +701,7 @@ bool partition_boot_disk_present(const XJ_ROOT_BINDING *binding)
     for (unsigned id = 0; id < 256; ++id)
     {
         const device_t *entry = get_device(id);
-        if (!entry || entry->flag < 1 || entry->type != DEVICE_BLOCK) continue;
+        if (!entry || entry->flag < 1 || entry->type != DEVICE_BLOCK || block_access_is_optical(id)) continue;
         const device_t disk = *entry;
         if (partition_name_is_slice(disk.drive_name) || disk.sector_size < 512 || disk.sector_size > sizeof(sector) ||
             (disk.sector_size & (disk.sector_size - 1)) || disk.size / disk.sector_size < 2)
@@ -695,6 +720,7 @@ void partition_init()
 {
     memset(partition_gpt_disks, 0, sizeof(partition_gpt_disks));
     partition_inventory_complete = true;
+    partition_inventory_error[0] = '\0';
     for (size_t i = 0; i < 256; i++)
     {
         if (device_ctl[i].flag >= 1 && device_ctl[i].type == DEVICE_BLOCK)
@@ -938,7 +964,7 @@ static int partition_mount_bound_root(const XJ_ROOT_BINDING &binding)
     int error = partition_select_bound_root(binding, index);
     if (error)
     {
-        const char *reason = partition_inventory_complete ? "partition selection" : "GPT inventory incomplete";
+        const char *reason = partition_inventory_complete ? "partition selection" : partition_inventory_error;
         char detail[128];
         if (error == -ENOENT)
         {

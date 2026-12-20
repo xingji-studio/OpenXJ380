@@ -515,6 +515,13 @@ have Linux-filesystem/EFI partition types. Labels and partition ordering are
 not selection criteria. A missing, wrong, duplicate or malformed binding fails
 closed: no other disk, FAT marker volume, ESP or label fallback is attempted.
 
+AHCI and IDE identify ATAPI CD/DVD drives by peripheral type 5. The kernel
+skips these drives during boot disk detection and partition scanning, then
+probes them for read-only ISO 9660 mounts after the root is mounted. A hybrid
+installer ISO can place a GPT header at byte 512 even though optical LBA 1
+starts at byte 2048. USB disks and unclassified devices still undergo normal
+partition checks regardless of sector size, read-only status or ISO contents.
+
 Before any flush, RECOVER write or recovery checkpoint, the native mount checks
 the filesystem UUID and `/system/kernel.krl` length/CRC32C. A dirty journal is
 validated using its complete surviving recovery overlay rather than untrusted
