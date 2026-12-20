@@ -5,6 +5,7 @@ extern "C" {
 #endif
 #include "../../include/errno.h"
 #include "../../include/device.h"
+#include "../../include/device_inventory.h"
 #include "../../include/krlibc.h"
 #include "../../include/mm/page.h"
 #include "../../include/pci/pci.h"

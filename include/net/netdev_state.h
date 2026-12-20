@@ -39,6 +39,7 @@ struct NetdevInfo
 // layout remains unchanged for modules using the original Ethernet ABI.
 netdev_t *netdev_register(const NetdevRegistration *registration);
 netdev_t *netdev_find(uint32_t id);
+const pci_device_t *netdev_controller(netdev_t *device);
 int netdev_get_info(netdev_t *device, NetdevInfo *info);
 int netdev_select(netdev_t *device);
 bool netdev_link_up(netdev_t *device);

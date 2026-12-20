@@ -4,6 +4,8 @@ extern "C"{
 #include "../../include/net/netdev_rx.h"
 #include "../../include/proto.hpp"
 }
+#include "../pci_ethernet.h"
+
 // Global device array
 e1000_device_t *e1000_devices[MAX_E1000_DEVICES];
 int e1000_device_count = 0;
@@ -98,9 +100,8 @@ static int e1000_get_mac_address(e1000_device_t *dev) {
     return 0;
 }
 static inline void *alloc_frames_bytes(uint64_t bytes) {
-    uint64_t addr = (uint64_t)phys_to_virt(
-        alloc_frames((bytes + PAGE_SIZE - 1) / PAGE_SIZE));
-    return (void *)addr;
+    uint64_t address = alloc_frames((bytes + PAGE_SIZE - 1) / PAGE_SIZE);
+    return address ? phys_to_virt(address) : nullptr;
 }
 
 static inline void free_frames_bytes(void *ptr, uint64_t bytes) {
@@ -198,17 +199,20 @@ static int e1000_init_tx(e1000_device_t *dev) {
 }
 
 // Reset the E1000 device
-static void e1000_reset(e1000_device_t *dev) {
-    // Set reset bit
+static bool e1000_reset(e1000_device_t *dev)
+{
+    e1000_write32(dev, E1000_IMC, 0xffffffff);
+    e1000_write32(dev, E1000_RCTL, 0);
+    e1000_write32(dev, E1000_TCTL, 0);
     uint32_t ctrl = e1000_read32(dev, E1000_CTRL);
     e1000_write32(dev, E1000_CTRL, ctrl | E1000_CTRL_RST);
-
-    // Wait for reset to complete
-    for (int i = 0; i < 1000; i++) {
-        if (!(e1000_read32(dev, E1000_CTRL) & E1000_CTRL_RST)) {
-            break;
-        }
-    }
+    uint64_t start = nanoTime();
+    do
+    {
+        if (!(e1000_read32(dev, E1000_CTRL) & E1000_CTRL_RST)) return true;
+    } while (nanoTime() - start < 100000000ULL);
+    printk("e1000: Reset timed out\n");
+    return false;
 }
 
 static int e1000_init(pci_device_t *pci, void *mmio_base) {
@@ -223,7 +227,11 @@ static int e1000_init(pci_device_t *pci, void *mmio_base) {
     dev->mtu = E1000_MTU;
 
     // Reset device
-    e1000_reset(dev);
+    if (!e1000_reset(dev))
+    {
+        free(dev);
+        return -ETIMEDOUT;
+    }
 
     uint32_t ctrl = e1000_read32(dev, E1000_CTRL);
     ctrl |= E1000_CTRL_ASDE | E1000_CTRL_SLU;
@@ -231,7 +239,7 @@ static int e1000_init(pci_device_t *pci, void *mmio_base) {
     e1000_write32(dev, E1000_CTRL, ctrl);
 
     // Get MAC address
-    if (e1000_get_mac_address(dev) != 0) {
+    if (e1000_get_mac_address(dev) != 0 || !ethernet::valid_mac(dev->mac)) {
         printk("e1000: Failed to get MAC address\n");
         free(dev);
         return -1;
@@ -239,6 +247,19 @@ static int e1000_init(pci_device_t *pci, void *mmio_base) {
 
     printk("e1000: MAC address: %02x:%02x:%02x:%02x:%02x:%02x\n", dev->mac[0],
            dev->mac[1], dev->mac[2], dev->mac[3], dev->mac[4], dev->mac[5]);
+
+    // The 82574L can retain firmware MRQC/RXCSUM settings after a reset.
+    // Use queue zero and 16-byte legacy descriptors with software checksums.
+    if (pci->device_id == E1000_DEVICE_ID_82574L)
+    {
+        e1000_write32(dev, E1000_MRQC, 0);
+        e1000_write32(dev, E1000_RXCSUM, 0);
+        e1000_write32(dev, E1000_RFCTL, 0);
+        e1000_write32(dev, E1000_RCTL, 0);
+        e1000_write32(dev, E1000_RA, dev->mac[0] | (dev->mac[1] << 8) | (dev->mac[2] << 16) |
+                                       (uint32_t(dev->mac[3]) << 24));
+        e1000_write32(dev, E1000_RA + 4, dev->mac[4] | (dev->mac[5] << 8) | (1U << 31));
+    }
 
     if (e1000_init_tx(dev) != 0) {
         printk("e1000: Failed to initialize TX\n");
@@ -261,8 +282,17 @@ static int e1000_init(pci_device_t *pci, void *mmio_base) {
     (void)e1000_read32(dev, E1000_ICR);
 
     // Store device and register with network framework
+    if (!ethernet::publish(pci, dev, dev->mac, e1000_send, e1000_receive, &e1000_rx_ops))
+    {
+        // If reset fails the controller may still own the DMA buffers.
+        if (!e1000_reset(dev)) return -ETIMEDOUT;
+        for (auto *buffer : dev->rx_buffers) free_frames_bytes(buffer, E1000_RX_BUFFER_SIZE);
+        free_frames_bytes(dev->rx_descs, E1000_NUM_RX_DESC * sizeof(e1000_rx_desc) + 15);
+        free_frames_bytes(dev->tx_descs, E1000_NUM_TX_DESC * sizeof(e1000_tx_desc) + 15);
+        free(dev);
+        return -ENOSPC;
+    }
     e1000_devices[e1000_device_count++] = dev;
-    regist_netdev_with_rx_irq(dev, dev->mac, dev->mtu, e1000_send, e1000_receive, pci, &e1000_rx_ops);
 
     return 0;
 }
@@ -426,38 +456,17 @@ e1000_device_t *e1000_get_device(uint32_t index) {
 uint32_t e1000_get_device_count(void) { return e1000_device_count; }
 
 // PCI Driver Interface
-static int e1000_pci_probe(pci_device_t *pci_dev, uint32_t vendor_device_id) {
-    (void)vendor_device_id;
-    if (pci_dev->device_id != 0x100e && pci_dev->device_id != 0x100f) {
-        return 0;
-    }
-
+static int e1000_pci_probe(pci_device_t *pci_dev)
+{
+    if (e1000_device_count >= MAX_E1000_DEVICES) return -ENOSPC;
     printk("e1000: Found Intel E1000 network controller\n");
 
-    // Find MMIO BAR
-    uint64_t mmio_base = 0;
-    uint64_t mmio_size = 0;
-    for (int i = 0; i < 6; i++) {
-        if (pci_dev->bars[i].size > 0 && pci_dev->bars[i].mmio) {
-            mmio_base = pci_dev->bars[i].address;
-            mmio_size = pci_dev->bars[i].size;
-            break;
-        }
-    }
-
-    if (mmio_base == 0) {
-        printk("e1000: No MMIO BAR found\n");
-        return -1;
-    }
-
-    printk("e1000: MMIO BAR base=0x%llx size=0x%llx\n", mmio_base, mmio_size);
-
-    // PCI MMIO is already reachable through the kernel's direct physical mapping.
-    void *mmio_vaddr = (void *)phys_to_virt(mmio_base);
-
-    uint32_t command = pci_read_command(pci_dev, PCI_CONF_COMMAND) & 0xffffU;
-    pci_write_command(pci_dev, PCI_CONF_COMMAND,
-                      command | PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER | PCI_RCMD_DISABLE_INTR);
+    // BAR0 is the register aperture. Other MMIO BARs can contain flash or MSI-X.
+    const auto &bar = pci_dev->bars[0];
+    if (!bar.mmio || !bar.address || bar.size < E1000_MRQC + 4) return -ENODEV;
+    printk("e1000: MMIO BAR base=0x%llx size=0x%llx\n", bar.address, bar.size);
+    void *mmio_vaddr = phys_to_virt(bar.address);
+    ethernet::enable(pci_dev, PCI_COMMAND_MEMORY);
     return e1000_init(pci_dev, mmio_vaddr);
 }
 
@@ -519,13 +528,10 @@ __attribute__((used)) __attribute__((visibility("default"))) int dlstart(void)
 {
     return 0;
 }
-extern "C"
-__attribute__((used)) __attribute__((visibility("default"))) int dlmain(void){
-    pci_device_t *e1000_dev = pci_find_class(0x020000);
-    if(!e1000_dev)
-    {
-        printk("No E1000 Device\n");
-        return -ENODEV;
-    }
-    return e1000_pci_probe(e1000_dev,0);
+extern "C" __attribute__((used, visibility("default"))) int dlmain()
+{
+    int result = ethernet::probe("e1000", 0x8086, E1000_DEVICE_ID_82540EM, e1000_pci_probe);
+    int second = ethernet::probe("e1000", 0x8086, E1000_DEVICE_ID_82545EM, e1000_pci_probe);
+    int express = ethernet::probe("e1000e", 0x8086, E1000_DEVICE_ID_82574L, e1000_pci_probe);
+    return result ? result : (second ? second : express);
 }

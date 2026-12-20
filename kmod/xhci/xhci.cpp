@@ -2873,6 +2873,29 @@ int xhci_usb_enumerate_device(xhci_controller *xhci, usb_hub *parent_hub,
         xhci->hid_devices_present = true;
     }
 
+    // Include unclaimed devices as well. A driver may retain a disconnected
+    // slot, so the inventory owns only a copy of its public identity.
+    XapiDeviceInfo info = {};
+    info.kind = XDEVICE_USB;
+    info.id = slot->slot_id;
+    info.segment = xhci->pci_dev->segment;
+    info.bus = xhci->pci_dev->bus;
+    info.slot = xhci->pci_dev->slot;
+    info.function = xhci->pci_dev->func;
+    info.vendor_id = usbdev->vendor_id;
+    info.product_id = usbdev->product_id;
+    info.device_class = usbdev->device_desc.bDeviceClass;
+    info.subclass = usbdev->device_desc.bDeviceSubClass;
+    info.protocol = usbdev->device_desc.bDeviceProtocol;
+    if (!info.device_class && usbdev->interface_count)
+    {
+        info.device_class = usbdev->interfaces[0].interface_class;
+        info.subclass = usbdev->interfaces[0].interface_subclass;
+        info.protocol = usbdev->interfaces[0].interface_protocol;
+    }
+    strncpy(info.name, usbdev->topology, sizeof(info.name) - 1);
+    inventory_publish(usbdev, &info);
+
     if (device_out) {
         *device_out = usbdev;
     }

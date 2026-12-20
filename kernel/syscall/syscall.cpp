@@ -1,3 +1,4 @@
+#include <device_inventory.h>
 #include <net/xnet_provider.h>
 #include <user/permissions.h>
 #include <mm/uaccess.h>
@@ -875,6 +876,8 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
     case XAPI_MAP_MEMORY: regs->rax = do_xapi_MapMemory(regs->rdi, regs->rsi, regs->rdx); break;
     case XAPI_REMOVEDIR: sys_rmdir(regs->rdi, 0, 0, 0, 0, 0, regs); break;
     case XAPI_FLUSH_TIME: regs->rax = (uint64_t)-ENOSYS; break;
+    case XAPI_LIST_PCI: regs->rax = do_xapi_ListPCI(regs->rdi, regs->rsi); break;
+    case XAPI_LIST_DEVICES: regs->rax = do_xapi_ListDevices(regs->rdi, regs->rsi); break;
     case XAPI_GET_TASK_LIST: regs->rax = (uint64_t)-ENOSYS; break;
     case XAPI_KILL_PROCESS: regs->rax = (uint64_t)-ENOSYS; break;
     case XAPI_AUTH_BEGIN:

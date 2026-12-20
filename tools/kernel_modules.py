@@ -21,6 +21,8 @@ WIFI_FIRMWARE_PINS = WIFI_SOURCE_DIR / "firmware-pins.json"
 
 DRIVER_SOURCES = {
     "e1000": ("e1000.cpp",),
+    "pcnet": ("pcnet.cpp",),
+    "vmxnet3": ("vmxnet3.cpp",),
     "rtl8139": ("rtl8139.cpp",),
     "virtio-net": ("virtio_net.cpp",),
     "wifi": ("wifi.cpp", "models.cpp", "firmware.cpp", "pcie.cpp", "boot8260.cpp", "mvm8260.cpp", "scan8260.cpp",

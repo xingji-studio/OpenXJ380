@@ -123,6 +123,12 @@ netdev_t *netdev_find(uint32_t id)
 }
 EXPORT_SYMBOL(netdev_find);
 
+const pci_device_t *netdev_controller(netdev_t *device)
+{
+    auto *entry = registered_device(device);
+    return entry ? entry->pci : nullptr;
+}
+
 int netdev_get_info(netdev_t *device, NetdevInfo *info)
 {
     if (!info) return -EINVAL;

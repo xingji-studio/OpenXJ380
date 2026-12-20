@@ -47,3 +47,13 @@ extern "C" INT64 xapi_RequestSpecialPermission(uint64_t spid)
 {
     return (INT64)enter_syscall(XAPI_REQUEST_SPECIAL_PERMISSION, spid, 0, 0, 0, 0, 0);
 }
+
+extern "C" int64_t xapi_ListPCI(XapiPciDevice *devices, uint64_t capacity)
+{
+    return (int64_t)enter_syscall(XAPI_LIST_PCI, (uint64_t)devices, capacity, 0, 0, 0, 0);
+}
+
+extern "C" int64_t xapi_ListDevices(XapiDeviceInfo *devices, uint64_t capacity)
+{
+    return (int64_t)enter_syscall(XAPI_LIST_DEVICES, (uint64_t)devices, capacity, 0, 0, 0, 0);
+}

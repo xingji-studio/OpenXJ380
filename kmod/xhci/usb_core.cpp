@@ -461,6 +461,7 @@ void usb_disconnect_device(usb_device *usbdev) {
         return;
     }
 
+    inventory_remove(usbdev);
     if (usbdev->child_hub) {
         usb_hub *hub = usbdev->child_hub;
         usb_unregister_hub(hub);
