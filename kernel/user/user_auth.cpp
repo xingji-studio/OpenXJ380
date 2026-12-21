@@ -11,6 +11,7 @@
 #include <errno.h>
 #include <krlibc.h>
 #include <proto.hpp>
+#include <stdio.h>
 
 extern void user_auth_session_started() __attribute__((weak));
 
@@ -154,21 +155,26 @@ int read_file(const char *path, void *data, size_t capacity, size_t *bytes)
     return valid ? 0 : -EIO;
 }
 
+bool zero_contents(vfs_node_t node)
+{
+    uint8_t zero[512] = {};
+    for (size_t offset = 0; offset < node->size; offset += sizeof(zero))
+    {
+        size_t count = node->size - offset;
+        if (count > sizeof(zero)) count = sizeof(zero);
+        if (vfs_write(node, zero, offset, count) != count) return false;
+    }
+    return true;
+}
+
 bool write_file(const char *path, const void *data, size_t bytes)
 {
     vfs_node_t node = vfs_open_no_follow(path);
     if (!node && missing_error() == -ENOENT && !vfs_mkfile(path)) node = vfs_open_no_follow(path);
     if (!node) return false;
-    bool valid = exact_node(node, path);
     // Clear the previous logical file before shrinking, including the legacy
     // plaintext tail. This is not a physical secure-erase guarantee for disks.
-    uint8_t zero[512] = {};
-    for (size_t offset = 0; valid && offset < node->size; offset += sizeof(zero))
-    {
-        size_t count = node->size - offset;
-        if (count > sizeof(zero)) count = sizeof(zero);
-        valid = vfs_write(node, zero, offset, count) == count;
-    }
+    bool valid = exact_node(node, path) && zero_contents(node);
     if (valid) valid = !vfs_resize(node, bytes);
     if (valid) valid = vfs_write(node, (void *)data, 0, bytes) == bytes;
     if (valid && ext4fs_owns_node(node)) valid = !ext4fs_sync(node);
@@ -627,4 +633,174 @@ void user_auth_process_exit(process_control_block *process)
     if (guard.error) return;
     for (SessionSlot &slot : slots)
         if (slot.pid == process->pid) auth_erase(&slot, sizeof(slot));
+}
+
+namespace
+{
+// No remote identifiers are ever used as path components. The snapshot is
+// published under the same recoverable mutex as local session changes.
+struct OnlineSnapshot
+{
+    uint32_t magic, digest;
+    char owner[64];
+    SxahOnlineAccount account;
+};
+
+bool online_directory(const char *path, bool create)
+{
+    vfs_node_t node = vfs_open_no_follow(path);
+    if (!node && create && missing_error() == -ENOENT && !vfs_mkdir(path)) node = vfs_open_no_follow(path);
+    if (!node) return false;
+    bool valid = exact_node(node, path, true);
+    return !vfs_close(node) && valid;
+}
+
+int installation_id(uint8_t *out)
+{
+    const char *path = "/config/xingji-account/installation-id";
+    if (!online_directory("/config", true) || !online_directory("/config/xingji-account", true)) return -EIO;
+    size_t bytes = 0;
+    int error = read_file(path, out, 16, &bytes);
+    if (error == -ENOENT)
+    {
+        error = auth_random(out, 16);
+        if (error) return error;
+        out[6] = (out[6] & 0x0f) | 0x40;
+        out[8] = (out[8] & 0x3f) | 0x80;
+        return write_file(path, out, 16) ? 0 : -EIO;
+    }
+    return !error && bytes == 16 && (out[6] >> 4) == 4 && (out[8] >> 6) == 2 ? 0 : -EIO;
+}
+
+bool online_fields_valid(const SxahOnlineAccount &account)
+{
+    return account.size == sizeof(account) && account.version == SXAH_ONLINE_VERSION &&
+           memchr(account.refresh, 0, sizeof(account.refresh)) && memchr(account.subject, 0, sizeof(account.subject)) &&
+           memchr(account.username, 0, sizeof(account.username)) && memchr(account.device, 0, sizeof(account.device));
+}
+}
+
+static int clear_online_avatar(const char *path)
+{
+    vfs_node_t node = vfs_open_no_follow(path);
+    if (!node) return missing_error() == -ENOENT ? 0 : -EIO;
+    // Keep the fixed-size allocation and erase the actual pixels and URL.
+    // A zero-length FAT truncate can leave a stale first-cluster reference.
+    bool ok = exact_node(node, path) && node->size <= sizeof(SxahOnlineAvatar) && zero_contents(node);
+    if (ok && ext4fs_owns_node(node)) ok = !ext4fs_sync(node);
+    return !vfs_close(node) && ok ? 0 : -EIO;
+}
+
+static int exchange_avatar(uint32_t operation, const char *path, const SxahOnlineAccount &stored, SxahOnlineAvatar *avatar)
+{
+    // A delayed download cannot replace another login's thumbnail. Rotation
+    // may advance the revision while retaining the same subject and image.
+    if (!stored.subject[0] || !stored.refresh[0] || stored.revision != avatar->revision ||
+        strncmp(stored.subject, avatar->subject, sizeof(avatar->subject))) return -ESTALE;
+    if (operation == SXAH_ONLINE_AVATAR_SAVE)
+    {
+        if (!avatar->path[0]) return clear_online_avatar(path);
+        if (!memchr(avatar->path, 0, sizeof(avatar->path))) return -EINVAL;
+        avatar->digest = checksum(avatar, sizeof(*avatar), offsetof(SxahOnlineAvatar, digest));
+        return write_file(path, avatar, sizeof(*avatar)) ? 0 : -EIO;
+    }
+    size_t bytes = 0;
+    int error = read_file(path, avatar, sizeof(*avatar), &bytes);
+    if (error) return error;
+    if (!bytes || !avatar->size) return -ENOENT;
+    if (bytes != sizeof(*avatar) || avatar->size != sizeof(*avatar) || avatar->version != SXAH_ONLINE_VERSION ||
+        avatar->digest != checksum(avatar, bytes, offsetof(SxahOnlineAvatar, digest)) ||
+        !memchr(avatar->path, 0, sizeof(avatar->path)) || avatar->revision > stored.revision ||
+        strncmp(stored.subject, avatar->subject, sizeof(avatar->subject))) return -EBADMSG;
+    return 0;
+}
+
+static int exchange_online_record(uint32_t operation, SxahOnlineAccount *account, SxahOnlineAvatar *avatar)
+{
+    Guard guard;
+    if (guard.error) return guard.error;
+    UserInfo user = {};
+    uint64_t session = 0, pid = 0;
+    if (!caller_session(&user, &session, &pid) || !valid_name(user.name)) return -EACCES;
+    // A desktop process from a previous login must not regain authority when
+    // the same local username signs in again. Kernel launches may have no tag.
+    const uint64_t principal = get_current_task()->parent_group->linux_session_principal;
+    if (principal && principal != session) return -EACCES;
+    StorageScope scope;
+    if (operation == SXAH_ONLINE_INSTALLATION) return installation_id(account->installation);
+
+    char home[96], base[112], folder[144], path[176];
+    snprintf(home, sizeof(home), "/users/%s", user.name);
+    snprintf(base, sizeof(base), "%s/credentails", home);
+    snprintf(folder, sizeof(folder), "%s/xingji-account", base);
+    snprintf(path, sizeof(path), "%s/session.dat", folder);
+    if (!online_directory("/users", false) || !online_directory(home, false)) return -EIO;
+    const bool create = !avatar && operation != SXAH_ONLINE_LOAD;
+    const char *parents[] = {base, folder};
+    OnlineSnapshot stored = {};
+    Erase wipe = {&stored, sizeof(stored)};
+    size_t bytes = 0;
+    bool exists = true;
+    for (const char *parent : parents)
+    {
+        if (online_directory(parent, create)) continue;
+        if (create || missing_error() != -ENOENT) return -EIO;
+        exists = false;
+        break;
+    }
+    int error = exists ? read_file(path, &stored, sizeof(stored), &bytes) : -ENOENT;
+    if (error && error != -ENOENT) return error;
+    // Never fall back to a previous refresh token, even on a torn disk write.
+    // A corrupt record can only be replaced by explicit local sign-out.
+    const uint32_t magic = 0x31414358;
+    if (!error && (bytes != sizeof(stored) || stored.magic != magic ||
+                   stored.digest != checksum(&stored, sizeof(stored), offsetof(OnlineSnapshot, digest)) ||
+                   !memchr(stored.owner, 0, sizeof(stored.owner)) || strcmp(stored.owner, user.name) ||
+                   !online_fields_valid(stored.account) || !stored.account.revision))
+    {
+        if (operation != SXAH_ONLINE_CLEAR) return -EBADMSG;
+        stored.account.revision = 0;
+    }
+    char avatar_path[176];
+    snprintf(avatar_path, sizeof(avatar_path), "%s/avatar.dat", folder);
+    if (avatar) return exchange_avatar(operation, avatar_path, stored.account, avatar);
+    if (operation == SXAH_ONLINE_LOAD)
+    {
+        *account = stored.account;
+        account->size = sizeof(*account);
+        account->version = SXAH_ONLINE_VERSION;
+        return 0;
+    }
+    if (account->revision != stored.account.revision) return -ESTALE;
+    if (operation == SXAH_ONLINE_CLEAR)
+    {
+        auth_erase(account, sizeof(*account));
+        account->size = sizeof(*account);
+        account->version = SXAH_ONLINE_VERSION;
+    }
+    if (!online_fields_valid(*account) || stored.account.revision == ~uint64_t(0)) return -EINVAL;
+    bool discard_avatar = operation == SXAH_ONLINE_CLEAR || strcmp(stored.account.subject, account->subject);
+    account->revision = stored.account.revision + 1;
+    stored.magic = magic;
+    memset(stored.owner, 0, sizeof(stored.owner));
+    strcpy(stored.owner, user.name);
+    stored.account = *account;
+    stored.digest = checksum(&stored, sizeof(stored), offsetof(OnlineSnapshot, digest));
+    if (!write_file(path, &stored, sizeof(stored))) return -EIO;
+    if (discard_avatar) clear_online_avatar(avatar_path);
+    return 0;
+}
+
+int user_online_account(uint32_t operation, SxahOnlineAccount *account)
+{
+    if (!account || account->size != sizeof(*account) || account->version != SXAH_ONLINE_VERSION ||
+        operation < SXAH_ONLINE_LOAD || operation > SXAH_ONLINE_CLEAR) return -EINVAL;
+    return exchange_online_record(operation, account, nullptr);
+}
+
+int user_online_avatar(uint32_t operation, SxahOnlineAvatar *avatar)
+{
+    if (!avatar || avatar->size != sizeof(*avatar) || avatar->version != SXAH_ONLINE_VERSION ||
+        (operation != SXAH_ONLINE_AVATAR_LOAD && operation != SXAH_ONLINE_AVATAR_SAVE)) return -EINVAL;
+    return exchange_online_record(operation, nullptr, avatar);
 }

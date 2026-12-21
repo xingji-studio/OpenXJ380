@@ -732,10 +732,25 @@ static bool system_path(const char *path)
 
 static bool account_store_path(const char *path, bool ancestors)
 {
+    if (under(path, "/config/xingji-account") || (ancestors && equal_fold(path, "/config"))) return true;
+    if (prefix_fold(path, "/users/"))
+    {
+        const char *suffix = strchr(path + strlen("/users/"), '/');
+        if (suffix && (under(suffix, "/credentails/xingji-account") ||
+                       (ancestors && equal_fold(suffix, "/credentails")))) return true;
+    }
     return equal_fold(path, "/system/config/usereg.dat") ||
            equal_fold(path, "/system/config/usereg.dat.pending") ||
            equal_fold(path, "/system/config/usereg.dat.commit") ||
            (ancestors && (equal_fold(path, "/system/config") || equal_fold(path, "/system") || equal_fold(path, "/")));
+}
+
+// The executable identity used by the online-account service must not be
+// replaceable with ordinary NV rights, including by moving its parent.
+static bool account_client_path(const char *path, bool ancestors)
+{
+    return under(path, "/apps/system/ctrlmenu") ||
+           (ancestors && (equal_fold(path, "/apps/system") || equal_fold(path, "/apps")));
 }
 
 static bool network_store_path(const char *path, bool ancestors)
@@ -768,6 +783,7 @@ static bool path_access(const char *path, bool directory, int operation, uint8_t
     bool read = operation == IME_FILE_READ || operation == IME_FILE_READ_WRITE;
     bool metadata = operation == IME_FILE_STAT || operation == IME_FILE_LIST;
     if (!write && !read && !metadata) return false;
+    if (write && account_client_path(path, operation == IME_FILE_REMOVE) && !(mask & XPERM_SW)) return false;
     // Native network profiles include Wi-Fi PSKs and are consumed by kernel
     // services. They are not user data, even for applications with NV access.
     if (network_store_path(path, false) && (read || write)) return false;
@@ -1228,6 +1244,7 @@ static bool file_transfer(vfs_node_t node, const char *destination, bool hard_li
     spin_lock(&permission_lock);
     pcb_t process = task->parent_group;
     uint8_t mask = mask_of(&process->permission_user);
+    if (!(mask & XPERM_SW) && (account_client_path(source, true) || account_client_path(target, true))) allowed = false;
     memcpy(application, process->permission_directory, sizeof(application));
     memcpy(username, process->permission_user.name, sizeof(username));
     spin_unlock(&permission_lock);

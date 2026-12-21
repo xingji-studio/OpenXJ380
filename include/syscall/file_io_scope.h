@@ -4,6 +4,7 @@
 #include <xauth.h>
 #include <proto.hpp>
 #include <syscall/syscall.h>
+#include <syscall/sxah_online_account.h>
 #include <task/scheduler.h>
 
 extern bool no_interrupt;
@@ -124,6 +125,7 @@ static inline bool syscall_file_io_may_block(uint64_t number)
     case SYS_EPOLL_CTL:
     case SYS_EPOLL_WAIT:
     case SYS_EPOLL_PWAIT:
+    case SXAH_ONLINE_ACCOUNT:
     case XAPI_AUTH_BEGIN:
     case XAPI_AUTH_FINISH:
     case XAPI_ACCOUNT_INFO:
