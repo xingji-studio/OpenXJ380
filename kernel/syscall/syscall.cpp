@@ -835,6 +835,9 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
     case XAPI_DISPLAY_SET_MODE:
         regs->rax = (uint64_t)(int64_t)do_xapi_DisplaySetMode(regs->rdi);
         break;
+    case XAPI_DISPLAY_CONFIRM_MODE:
+        regs->rax = (uint64_t)(int64_t)do_xapi_DisplayConfirmMode(regs->rdi);
+        break;
     case XAPI_DISPLAY_GET_CHANGE_STATUS:
         regs->rax = (uint64_t)(int64_t)do_xapi_DisplayGetChangeStatus(regs->rdi);
         break;

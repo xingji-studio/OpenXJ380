@@ -2,6 +2,11 @@
 #include <efi/efi.h>
 #include <efi/fbc.h>
 #include <errno.h>
+#ifndef XJ_DISPLAY_MODE_NO_MODULE_EXPORTS
+#include <fs/vfs/vfs.h>
+#include <krlibc.h>
+#include <stdio.h>
+#endif
 #include <graphics/display_mode.h>
 #ifndef XJ_DISPLAY_MODE_NO_MODULE_EXPORTS
 #include <dlinker.h>
@@ -151,6 +156,39 @@ static uint32_t collect_edid_dimensions(uint32_t (*dimensions)[2])
     return count;
 }
 
+static bool collect_edid_preferred_dimensions(uint32_t *width, uint32_t *height)
+{
+    if (!width || !height || !gop_probe_available()) return false;
+    const XJ_GOP_PROBE_EDID_LIST *lists[] = {&EFI_BC->gop_probe.active, &EFI_BC->gop_probe.discovered};
+    for (const XJ_GOP_PROBE_EDID_LIST *list : lists)
+    {
+        for (unsigned pass = 0; pass < 2; ++pass)
+        {
+            for (uint32_t index = 0; index < list->captured && index < XJ_GOP_PROBE_EDIDS; ++index)
+            {
+                const XJ_GOP_PROBE_EDID &record = list->edids[index];
+                if ((record.selected_gop != 0) != (pass == 0) || !edid_record_valid(record)) continue;
+                for (unsigned offset = 54; offset + 17 < 126; offset += 18)
+                {
+                    if (record.data[offset] == 0 && record.data[offset + 1] == 0) continue;
+                    const uint32_t candidate_width =
+                        uint32_t(record.data[offset + 2]) | uint32_t(record.data[offset + 4] & 0xf0U) << 4;
+                    const uint32_t candidate_height =
+                        uint32_t(record.data[offset + 5]) | uint32_t(record.data[offset + 7] & 0xf0U) << 4;
+                    if (candidate_width && candidate_height && candidate_width <= 16384 && candidate_height <= 16384 &&
+                        uint64_t(candidate_width) * candidate_height <= 8U * 1024 * 1024)
+                    {
+                        *width = candidate_width;
+                        *height = candidate_height;
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
 static uint32_t edid_mode_count()
 {
     uint32_t dimensions[kEdidModeMax][2]{};
@@ -174,6 +212,10 @@ static bool edid_mode_at(uint32_t index, XJDisplayMode *mode)
     mode->height = dimensions[index][1];
     mode->stride = mode->width;
     mode->pixel_format = fbc_addr != nullptr ? static_cast<uint32_t>(fbc_addr->pixel_format) : 0;
+    uint32_t preferred_width = 0, preferred_height = 0;
+    if (collect_edid_preferred_dimensions(&preferred_width, &preferred_height) &&
+        preferred_width == mode->width && preferred_height == mode->height)
+        mode->flags |= XJ_DISPLAY_MODE_PREFERRED;
     return true;
 }
 
@@ -430,6 +472,129 @@ int display_mode_get_edid_mode(uint32_t index, XJDisplayMode *mode)
     return edid_mode_at(index, mode) ? 0 : -EINVAL;
 }
 
+#ifndef XJ_DISPLAY_MODE_NO_MODULE_EXPORTS
+namespace
+{
+constexpr const char *kDisplayModeConfigPath = "/config/graphics/display.conf";
+constexpr size_t      kDisplayModeConfigMax = 256;
+
+static bool display_mode_regular_file(vfs_node_t node)
+{
+    return node != nullptr && !(node->type & (file_dir | file_symlink | file_block)) && !node->linkto;
+}
+
+static bool display_mode_directory(vfs_node_t node)
+{
+    return node != nullptr && (node->type & file_dir) && !(node->type & file_symlink) && !node->linkto;
+}
+
+static int parse_display_mode_config(const char *text, size_t length, uint32_t *width, uint32_t *height,
+                                     uint32_t *is_default)
+{
+    if (!text || !width || !height || !is_default || length == 0 || length >= kDisplayModeConfigMax) return -EINVAL;
+    *width = *height = 0;
+    *is_default = 0;
+    bool have_mode = false, have_width = false, have_height = false;
+    size_t offset = 0;
+    while (offset < length)
+    {
+        size_t end = offset;
+        while (end < length && text[end] != '\n' && text[end] != '\r') ++end;
+        const size_t line_length = end - offset;
+        if (line_length >= 64) return -E2BIG;
+        char line[64] = {};
+        memcpy(line, text + offset, line_length);
+        if (line_length >= 5 && !strncmp(line, "mode=", 5))
+        {
+            const char *value = line + 5;
+            if (!strcmp(value, "default")) *is_default = 1;
+            else if (!strcmp(value, "fixed")) *is_default = 0;
+            else return -EINVAL;
+            have_mode = true;
+        }
+        else if (line_length == 9 && !strncmp(line, "version=1", 9))
+        {
+            // The version is fixed for this small text format.
+        }
+        else if (line_length >= 6 && !strncmp(line, "width=", 6))
+        {
+            const int value = atoi(line + 6);
+            if (value <= 0 || value > 16384) return -EINVAL;
+            *width = static_cast<uint32_t>(value);
+            have_width = true;
+        }
+        else if (line_length >= 7 && !strncmp(line, "height=", 7))
+        {
+            const int value = atoi(line + 7);
+            if (value <= 0 || value > 16384) return -EINVAL;
+            *height = static_cast<uint32_t>(value);
+            have_height = true;
+        }
+        else if (line_length != 0 && line[0] != '#')
+            return -EINVAL;
+        while (end < length && (text[end] == '\n' || text[end] == '\r')) ++end;
+        offset = end;
+    }
+    if (!have_mode || !have_width || !have_height || uint64_t(*width) * *height > 8U * 1024 * 1024) return -EINVAL;
+    return 0;
+}
+}
+
+int display_mode_load_persistent(uint32_t *width, uint32_t *height, uint32_t *is_default)
+{
+    if (!width || !height || !is_default) return -EFAULT;
+    vfs_node_t node = vfs_open(kDisplayModeConfigPath);
+    if (!node) return -ENOENT;
+    if (!display_mode_regular_file(node) || node->size == 0 || node->size >= kDisplayModeConfigMax)
+    {
+        vfs_close(node);
+        return -EINVAL;
+    }
+    char text[kDisplayModeConfigMax] = {};
+    const size_t bytes = vfs_read(node, text, 0, node->size);
+    vfs_close(node);
+    if (bytes == 0 || bytes >= kDisplayModeConfigMax) return -EIO;
+    return parse_display_mode_config(text, bytes, width, height, is_default);
+}
+
+int display_mode_save_persistent(uint32_t width, uint32_t height, uint32_t is_default)
+{
+    if (!width || !height || width > 16384 || height > 16384 || uint64_t(width) * height > 8U * 1024 * 1024)
+        return -EINVAL;
+
+    vfs_node_t directory = vfs_open("/config/graphics");
+    if (!display_mode_directory(directory))
+    {
+        if (directory) vfs_close(directory);
+        if (vfs_mkdir("/config/graphics") != 0) return -EIO;
+        directory = vfs_open("/config/graphics");
+    }
+    if (!display_mode_directory(directory))
+    {
+        if (directory) vfs_close(directory);
+        return -EIO;
+    }
+    vfs_close(directory);
+
+    char text[128];
+    const int length = snprintf(text, sizeof(text), "version=1\nmode=%s\nwidth=%u\nheight=%u\n",
+                                is_default ? "default" : "fixed", width, height);
+    if (length <= 0 || static_cast<size_t>(length) >= sizeof(text)) return -E2BIG;
+    vfs_node_t node = vfs_open(kDisplayModeConfigPath);
+    if (!node && vfs_mkfile(kDisplayModeConfigPath) == 0) node = vfs_open(kDisplayModeConfigPath);
+    if (!display_mode_regular_file(node))
+    {
+        if (node) vfs_close(node);
+        return -EIO;
+    }
+    const bool ok = vfs_resize(node, 0) == 0 && vfs_resize(node, length) == 0 &&
+                    vfs_write(node, text, 0, static_cast<size_t>(length)) == static_cast<size_t>(length);
+    vfs_close(node);
+    if (!ok) return -EIO;
+    return 0;
+}
+#endif
+
 void display_mode_set_backend_catalog(const XJDisplayMode *modes, uint32_t count)
 {
     if (modes == nullptr || count == 0)
@@ -480,5 +645,7 @@ EXPORT_SYMBOL(display_mode_set_runtime_available);
 EXPORT_SYMBOL(display_mode_set_current);
 EXPORT_SYMBOL(display_mode_get_edid_mode_count);
 EXPORT_SYMBOL(display_mode_get_edid_mode);
+EXPORT_SYMBOL(display_mode_load_persistent);
+EXPORT_SYMBOL(display_mode_save_persistent);
 EXPORT_SYMBOL(display_mode_set_backend_catalog);
 #endif
