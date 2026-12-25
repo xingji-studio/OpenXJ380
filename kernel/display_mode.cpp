@@ -10,6 +10,19 @@ extern BOOT_CONFIG *EFI_BC;
 
 namespace
 {
+static uint32_t g_runtime_available;
+static uint32_t g_runtime_current = 0xffffffffU;
+
+static bool runtime_modes_available()
+{
+    return __atomic_load_n(&g_runtime_available, __ATOMIC_ACQUIRE) != 0;
+}
+
+static uint32_t runtime_current_mode()
+{
+    return __atomic_load_n(&g_runtime_current, __ATOMIC_ACQUIRE);
+}
+
 static bool gop_probe_available()
 {
     return EFI_BC != nullptr && (EFI_BC->boot_flags & BOOT_FLAG_GOP_PROBE) != 0 &&
@@ -24,6 +37,8 @@ static bool gop_mode_valid(const XJ_GOP_PROBE_MODE &mode)
 
 static bool current_mode_matches(const XJDisplayMode &mode)
 {
+    const uint32_t runtime_current = runtime_current_mode();
+    if (runtime_current != 0xffffffffU) return mode.mode_id == runtime_current;
     return fbc_addr != nullptr && mode.width == fbc_addr->horizontal_resolution &&
            mode.height == fbc_addr->vertical_resolution && mode.stride == fbc_addr->pixels_per_scan_line &&
            mode.pixel_format == static_cast<uint32_t>(fbc_addr->pixel_format);
@@ -37,6 +52,7 @@ static void fill_current_mode(XJDisplayMode *mode)
     mode->struct_size = sizeof(*mode);
     mode->mode_id = 0;
     mode->flags = XJ_DISPLAY_MODE_CURRENT | XJ_DISPLAY_MODE_BOOT_ONLY;
+    if (runtime_modes_available()) mode->flags |= XJ_DISPLAY_MODE_RUNTIME;
     if (fbc_addr == nullptr) return;
     mode->width = fbc_addr->horizontal_resolution;
     mode->height = fbc_addr->vertical_resolution;
@@ -85,6 +101,7 @@ int display_mode_get(uint32_t index, XJDisplayMode *mode)
         mode->struct_size = sizeof(*mode);
         mode->mode_id = raw;
         mode->flags = XJ_DISPLAY_MODE_BOOT_ONLY;
+        if (runtime_modes_available()) mode->flags |= XJ_DISPLAY_MODE_RUNTIME;
         mode->width = probe.width;
         mode->height = probe.height;
         mode->stride = probe.stride;
@@ -126,4 +143,18 @@ int display_mode_current(XJDisplayMode *mode)
     }
     fill_current_mode(mode);
     return fbc_addr != nullptr ? 0 : -ENODEV;
+}
+
+void display_mode_set_runtime_available(uint32_t available)
+{
+    __atomic_store_n(&g_runtime_available, available ? 1U : 0U, __ATOMIC_RELEASE);
+    if (!available) __atomic_store_n(&g_runtime_current, 0xffffffffU, __ATOMIC_RELEASE);
+}
+
+int display_mode_set_current(uint32_t mode_id)
+{
+    XJDisplayMode mode{};
+    if (display_mode_find(mode_id, &mode) < 0) return -EINVAL;
+    __atomic_store_n(&g_runtime_current, mode_id, __ATOMIC_RELEASE);
+    return 0;
 }
