@@ -16,6 +16,20 @@ namespace
 static uint32_t g_runtime_available;
 static uint32_t g_runtime_current = 0xffffffffU;
 
+// Some VMware firmware revisions expose only the current GOP mode. The SVGA
+// runtime backend can still switch among these conservative modes, so keep a
+// small fallback catalog for firmware that does not provide a usable list.
+struct RuntimeFallbackMode
+{
+    uint32_t width;
+    uint32_t height;
+};
+
+static constexpr RuntimeFallbackMode k_runtime_fallback_modes[] = {
+    {800, 600}, {1024, 768}, {1280, 720}, {1280, 768}, {1366, 768}, {1600, 900}, {1920, 1080},
+};
+static constexpr uint32_t k_runtime_fallback_mode_id = 0x80000000U;
+
 static bool runtime_modes_available()
 {
     return __atomic_load_n(&g_runtime_available, __ATOMIC_ACQUIRE) != 0;
@@ -60,7 +74,9 @@ static void fill_current_mode(XJDisplayMode *mode)
     mode->abi_version = XJ_DISPLAY_MODE_ABI_VERSION;
     mode->struct_size = sizeof(*mode);
     mode->mode_id = 0;
-    mode->flags = XJ_DISPLAY_MODE_CURRENT | XJ_DISPLAY_MODE_BOOT_ONLY;
+    mode->flags = XJ_DISPLAY_MODE_BOOT_ONLY;
+    const uint32_t runtime_current = runtime_current_mode();
+    if (runtime_current == 0xffffffffU || runtime_current == 0) mode->flags |= XJ_DISPLAY_MODE_CURRENT;
     if (fbc_addr == nullptr) return;
     mode->width = fbc_addr->horizontal_resolution;
     mode->height = fbc_addr->vertical_resolution;
@@ -69,11 +85,10 @@ static void fill_current_mode(XJDisplayMode *mode)
     if (runtime_modes_available() && runtime_mode_supported(mode->width, mode->height))
         mode->flags |= XJ_DISPLAY_MODE_RUNTIME;
 }
-}
 
-uint32_t display_mode_count()
+static uint32_t gop_mode_count()
 {
-    if (!gop_probe_available()) return fbc_addr != nullptr ? 1U : 0U;
+    if (!gop_probe_available()) return 0;
 
     uint32_t count = 0;
     const uint32_t captured = EFI_BC->gop_probe.captured_modes > XJ_GOP_PROBE_MODES
@@ -84,17 +99,9 @@ uint32_t display_mode_count()
     return count;
 }
 
-int display_mode_get(uint32_t index, XJDisplayMode *mode)
+static bool gop_mode_at(uint32_t index, XJDisplayMode *mode)
 {
-    if (mode == nullptr) return -EFAULT;
-    if (index >= display_mode_count()) return -EINVAL;
-
-    if (!gop_probe_available())
-    {
-        if (index != 0) return -EINVAL;
-        fill_current_mode(mode);
-        return 0;
-    }
+    if (!gop_probe_available() || mode == nullptr) return false;
 
     const uint32_t captured = EFI_BC->gop_probe.captured_modes > XJ_GOP_PROBE_MODES
                                   ? XJ_GOP_PROBE_MODES
@@ -118,9 +125,99 @@ int display_mode_get(uint32_t index, XJDisplayMode *mode)
         if (runtime_modes_available() && runtime_mode_supported(mode->width, mode->height))
             mode->flags |= XJ_DISPLAY_MODE_RUNTIME;
         if (current_mode_matches(*mode)) mode->flags |= XJ_DISPLAY_MODE_CURRENT;
-        return 0;
+        return true;
     }
-    return -EINVAL;
+    return false;
+}
+
+static bool mode_has_dimensions(uint32_t width, uint32_t height)
+{
+    const uint32_t count = gop_mode_count();
+    for (uint32_t index = 0; index < count; ++index)
+    {
+        XJDisplayMode mode{};
+        if (gop_mode_at(index, &mode) && mode.width == width && mode.height == height) return true;
+    }
+    if (!gop_probe_available() && fbc_addr != nullptr)
+        return fbc_addr->horizontal_resolution == width && fbc_addr->vertical_resolution == height;
+    return count == 0 && fbc_addr != nullptr && fbc_addr->horizontal_resolution == width &&
+           fbc_addr->vertical_resolution == height;
+}
+
+static uint32_t runtime_fallback_mode_count()
+{
+    if (!runtime_modes_available()) return 0;
+    uint32_t count = 0;
+    for (const RuntimeFallbackMode &fallback : k_runtime_fallback_modes)
+    {
+        if (!runtime_mode_supported(fallback.width, fallback.height) ||
+            mode_has_dimensions(fallback.width, fallback.height))
+            continue;
+        ++count;
+    }
+    return count;
+}
+
+static bool runtime_fallback_mode_at(uint32_t index, XJDisplayMode *mode)
+{
+    if (!runtime_modes_available() || mode == nullptr) return false;
+    uint32_t ordinal = 0;
+    for (uint32_t raw = 0; raw < sizeof(k_runtime_fallback_modes) / sizeof(k_runtime_fallback_modes[0]); ++raw)
+    {
+        const RuntimeFallbackMode &fallback = k_runtime_fallback_modes[raw];
+        if (!runtime_mode_supported(fallback.width, fallback.height) ||
+            mode_has_dimensions(fallback.width, fallback.height))
+            continue;
+        if (ordinal++ != index) continue;
+        *mode = {};
+        mode->abi_version = XJ_DISPLAY_MODE_ABI_VERSION;
+        mode->struct_size = sizeof(*mode);
+        mode->mode_id = k_runtime_fallback_mode_id | raw;
+        mode->flags = XJ_DISPLAY_MODE_RUNTIME;
+        mode->width = fallback.width;
+        mode->height = fallback.height;
+        mode->stride = fallback.width;
+        mode->pixel_format = fbc_addr != nullptr ? static_cast<uint32_t>(fbc_addr->pixel_format) : 0;
+        if (current_mode_matches(*mode)) mode->flags |= XJ_DISPLAY_MODE_CURRENT;
+        return true;
+    }
+    return false;
+}
+}
+
+uint32_t display_mode_count()
+{
+    uint32_t count = gop_mode_count();
+    if (count == 0 && fbc_addr != nullptr) count = 1;
+    count += runtime_fallback_mode_count();
+    return count > XJ_DISPLAY_MODE_MAX ? XJ_DISPLAY_MODE_MAX : count;
+}
+
+int display_mode_get(uint32_t index, XJDisplayMode *mode)
+{
+    if (mode == nullptr) return -EFAULT;
+    if (index >= display_mode_count()) return -EINVAL;
+
+    const uint32_t gop_count = gop_mode_count();
+    const bool     has_firmware_fallback = gop_count == 0 && fbc_addr != nullptr;
+    if (has_firmware_fallback)
+    {
+        if (index == 0)
+        {
+            fill_current_mode(mode);
+            return 0;
+        }
+        --index;
+    }
+    else if (index < gop_count)
+    {
+        return gop_mode_at(index, mode) ? 0 : -EINVAL;
+    }
+    else
+    {
+        index -= gop_count;
+    }
+    return runtime_fallback_mode_at(index, mode) ? 0 : -EINVAL;
 }
 
 int display_mode_find(uint32_t mode_id, XJDisplayMode *mode)
