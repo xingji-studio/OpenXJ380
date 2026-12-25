@@ -15,6 +15,9 @@ namespace
 {
 static uint32_t g_runtime_available;
 static uint32_t g_runtime_current = 0xffffffffU;
+static XJDisplayMode g_backend_modes[2][XJ_DISPLAY_MODE_MAX];
+static uint32_t      g_backend_mode_count;
+static uint32_t      g_backend_mode_active;
 
 // Some VMware firmware revisions expose only the current GOP mode. The SVGA
 // runtime backend can still switch among these conservative modes, so keep a
@@ -62,6 +65,9 @@ static bool current_mode_matches(const XJDisplayMode &mode)
 {
     const uint32_t runtime_current = runtime_current_mode();
     if (runtime_current != 0xffffffffU) return mode.mode_id == runtime_current;
+    if (mode.source == XJ_DISPLAY_MODE_SOURCE_BACKEND)
+        return fbc_addr != nullptr && mode.width == fbc_addr->horizontal_resolution &&
+               mode.height == fbc_addr->vertical_resolution;
     return fbc_addr != nullptr && mode.width == fbc_addr->horizontal_resolution &&
            mode.height == fbc_addr->vertical_resolution && mode.stride == fbc_addr->pixels_per_scan_line &&
            mode.pixel_format == static_cast<uint32_t>(fbc_addr->pixel_format);
@@ -75,6 +81,8 @@ static void fill_current_mode(XJDisplayMode *mode)
     mode->struct_size = sizeof(*mode);
     mode->mode_id = 0;
     mode->flags = XJ_DISPLAY_MODE_BOOT_ONLY;
+    mode->source = XJ_DISPLAY_MODE_SOURCE_GOP;
+    mode->validation = XJ_DISPLAY_MODE_VALIDATION_FIRMWARE;
     const uint32_t runtime_current = runtime_current_mode();
     if (runtime_current == 0xffffffffU || runtime_current == 0) mode->flags |= XJ_DISPLAY_MODE_CURRENT;
     if (fbc_addr == nullptr) return;
@@ -117,11 +125,14 @@ static bool gop_mode_at(uint32_t index, XJDisplayMode *mode)
         mode->abi_version = XJ_DISPLAY_MODE_ABI_VERSION;
         mode->struct_size = sizeof(*mode);
         mode->mode_id = raw;
-        mode->flags = XJ_DISPLAY_MODE_BOOT_ONLY;
+        mode->flags = XJ_DISPLAY_MODE_BOOT_ONLY | XJ_DISPLAY_MODE_VALIDATED;
+        mode->source = XJ_DISPLAY_MODE_SOURCE_GOP;
+        mode->validation = XJ_DISPLAY_MODE_VALIDATION_FIRMWARE;
         mode->width = probe.width;
         mode->height = probe.height;
         mode->stride = probe.stride;
         mode->pixel_format = probe.format;
+        if (current_mode_matches(*mode)) mode->flags |= XJ_DISPLAY_MODE_NATIVE;
         if (runtime_modes_available() && runtime_mode_supported(mode->width, mode->height))
             mode->flags |= XJ_DISPLAY_MODE_RUNTIME;
         if (current_mode_matches(*mode)) mode->flags |= XJ_DISPLAY_MODE_CURRENT;
@@ -173,7 +184,9 @@ static bool runtime_fallback_mode_at(uint32_t index, XJDisplayMode *mode)
         mode->abi_version = XJ_DISPLAY_MODE_ABI_VERSION;
         mode->struct_size = sizeof(*mode);
         mode->mode_id = k_runtime_fallback_mode_id | raw;
-        mode->flags = XJ_DISPLAY_MODE_RUNTIME;
+        mode->flags = XJ_DISPLAY_MODE_RUNTIME | XJ_DISPLAY_MODE_CANDIDATE;
+        mode->source = XJ_DISPLAY_MODE_SOURCE_GENERATED;
+        mode->validation = XJ_DISPLAY_MODE_VALIDATION_NONE;
         mode->width = fallback.width;
         mode->height = fallback.height;
         mode->stride = fallback.width;
@@ -187,6 +200,8 @@ static bool runtime_fallback_mode_at(uint32_t index, XJDisplayMode *mode)
 
 uint32_t display_mode_count()
 {
+    const uint32_t backend_count = __atomic_load_n(&g_backend_mode_count, __ATOMIC_ACQUIRE);
+    if (backend_count) return backend_count;
     uint32_t count = gop_mode_count();
     if (count == 0 && fbc_addr != nullptr) count = 1;
     count += runtime_fallback_mode_count();
@@ -197,6 +212,17 @@ int display_mode_get(uint32_t index, XJDisplayMode *mode)
 {
     if (mode == nullptr) return -EFAULT;
     if (index >= display_mode_count()) return -EINVAL;
+
+    const uint32_t backend_count = __atomic_load_n(&g_backend_mode_count, __ATOMIC_ACQUIRE);
+    if (backend_count)
+    {
+        if (index >= backend_count) return -EINVAL;
+        const uint32_t active = __atomic_load_n(&g_backend_mode_active, __ATOMIC_ACQUIRE) & 1U;
+        *mode = g_backend_modes[active][index];
+        if (current_mode_matches(*mode)) mode->flags |= XJ_DISPLAY_MODE_CURRENT;
+        else mode->flags &= ~XJ_DISPLAY_MODE_CURRENT;
+        return 0;
+    }
 
     const uint32_t gop_count = gop_mode_count();
     const bool     has_firmware_fallback = gop_count == 0 && fbc_addr != nullptr;
@@ -256,7 +282,11 @@ int display_mode_current(XJDisplayMode *mode)
 void display_mode_set_runtime_available(uint32_t available)
 {
     __atomic_store_n(&g_runtime_available, available ? 1U : 0U, __ATOMIC_RELEASE);
-    if (!available) __atomic_store_n(&g_runtime_current, 0xffffffffU, __ATOMIC_RELEASE);
+    if (!available)
+    {
+        __atomic_store_n(&g_runtime_current, 0xffffffffU, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_backend_mode_count, 0U, __ATOMIC_RELEASE);
+    }
 }
 
 int display_mode_set_current(uint32_t mode_id)
@@ -267,6 +297,47 @@ int display_mode_set_current(uint32_t mode_id)
     return 0;
 }
 
+void display_mode_set_backend_catalog(const XJDisplayMode *modes, uint32_t count)
+{
+    if (modes == nullptr || count == 0)
+    {
+        __atomic_store_n(&g_runtime_current, 0xffffffffU, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_backend_mode_count, 0U, __ATOMIC_RELEASE);
+        return;
+    }
+    // Provider publication follows a hardware query or a completed recovery.
+    // Re-evaluate the current record from the active framebuffer instead of
+    // carrying a stale mode id from the previous provider generation.
+    __atomic_store_n(&g_runtime_current, 0xffffffffU, __ATOMIC_RELEASE);
+    const uint32_t active = __atomic_load_n(&g_backend_mode_active, __ATOMIC_RELAXED) & 1U;
+    const uint32_t publish = active ^ 1U;
+    uint32_t valid_count = 0;
+    for (uint32_t index = 0; index < count && valid_count < XJ_DISPLAY_MODE_MAX; ++index)
+    {
+        const XJDisplayMode &candidate = modes[index];
+        if (candidate.width == 0 || candidate.height == 0 || candidate.stride < candidate.width ||
+            candidate.width > 16384 || candidate.height > 16384 ||
+            uint64_t(candidate.width) * candidate.height > 8U * 1024 * 1024 ||
+            candidate.pixel_format > PixelBlueGreenRedReserved8BitPerColor)
+            continue;
+        g_backend_modes[publish][valid_count] = candidate;
+        g_backend_modes[publish][valid_count].abi_version = XJ_DISPLAY_MODE_ABI_VERSION;
+        g_backend_modes[publish][valid_count].struct_size = sizeof(XJDisplayMode);
+        g_backend_modes[publish][valid_count].flags &= ~(XJ_DISPLAY_MODE_BOOT_ONLY | XJ_DISPLAY_MODE_CANDIDATE);
+        g_backend_modes[publish][valid_count].flags |= XJ_DISPLAY_MODE_RUNTIME | XJ_DISPLAY_MODE_VALIDATED;
+        g_backend_modes[publish][valid_count].source = XJ_DISPLAY_MODE_SOURCE_BACKEND;
+        g_backend_modes[publish][valid_count].validation = XJ_DISPLAY_MODE_VALIDATION_BACKEND;
+        ++valid_count;
+    }
+    if (valid_count == 0)
+    {
+        __atomic_store_n(&g_backend_mode_count, 0U, __ATOMIC_RELEASE);
+        return;
+    }
+    __atomic_store_n(&g_backend_mode_active, publish, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_backend_mode_count, valid_count, __ATOMIC_RELEASE);
+}
+
 #ifndef XJ_DISPLAY_MODE_NO_MODULE_EXPORTS
 EXPORT_SYMBOL(display_mode_count);
 EXPORT_SYMBOL(display_mode_get);
@@ -274,4 +345,5 @@ EXPORT_SYMBOL(display_mode_find);
 EXPORT_SYMBOL(display_mode_current);
 EXPORT_SYMBOL(display_mode_set_runtime_available);
 EXPORT_SYMBOL(display_mode_set_current);
+EXPORT_SYMBOL(display_mode_set_backend_catalog);
 #endif
