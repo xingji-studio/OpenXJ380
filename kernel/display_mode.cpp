@@ -23,6 +23,12 @@ static uint32_t runtime_current_mode()
     return __atomic_load_n(&g_runtime_current, __ATOMIC_ACQUIRE);
 }
 
+static bool runtime_mode_supported(uint32_t width, uint32_t height)
+{
+    return width != 0 && height != 0 && width <= 16384 && height <= 16384 &&
+           uint64_t(width) * height <= 8U * 1024 * 1024;
+}
+
 static bool gop_probe_available()
 {
     return EFI_BC != nullptr && (EFI_BC->boot_flags & BOOT_FLAG_GOP_PROBE) != 0 &&
@@ -52,12 +58,13 @@ static void fill_current_mode(XJDisplayMode *mode)
     mode->struct_size = sizeof(*mode);
     mode->mode_id = 0;
     mode->flags = XJ_DISPLAY_MODE_CURRENT | XJ_DISPLAY_MODE_BOOT_ONLY;
-    if (runtime_modes_available()) mode->flags |= XJ_DISPLAY_MODE_RUNTIME;
     if (fbc_addr == nullptr) return;
     mode->width = fbc_addr->horizontal_resolution;
     mode->height = fbc_addr->vertical_resolution;
     mode->stride = fbc_addr->pixels_per_scan_line;
     mode->pixel_format = fbc_addr->pixel_format;
+    if (runtime_modes_available() && runtime_mode_supported(mode->width, mode->height))
+        mode->flags |= XJ_DISPLAY_MODE_RUNTIME;
 }
 }
 
@@ -101,11 +108,12 @@ int display_mode_get(uint32_t index, XJDisplayMode *mode)
         mode->struct_size = sizeof(*mode);
         mode->mode_id = raw;
         mode->flags = XJ_DISPLAY_MODE_BOOT_ONLY;
-        if (runtime_modes_available()) mode->flags |= XJ_DISPLAY_MODE_RUNTIME;
         mode->width = probe.width;
         mode->height = probe.height;
         mode->stride = probe.stride;
         mode->pixel_format = probe.format;
+        if (runtime_modes_available() && runtime_mode_supported(mode->width, mode->height))
+            mode->flags |= XJ_DISPLAY_MODE_RUNTIME;
         if (current_mode_matches(*mode)) mode->flags |= XJ_DISPLAY_MODE_CURRENT;
         return 0;
     }
