@@ -3,7 +3,9 @@
 #include <efi/fbc.h>
 #include <errno.h>
 #include <graphics/display_mode.h>
+#ifndef XJ_DISPLAY_MODE_NO_MODULE_EXPORTS
 #include <dlinker.h>
+#endif
 
 extern const FrameBufferConfig *fbc_addr;
 
@@ -168,9 +170,11 @@ int display_mode_set_current(uint32_t mode_id)
     return 0;
 }
 
+#ifndef XJ_DISPLAY_MODE_NO_MODULE_EXPORTS
 EXPORT_SYMBOL(display_mode_count);
 EXPORT_SYMBOL(display_mode_get);
 EXPORT_SYMBOL(display_mode_find);
 EXPORT_SYMBOL(display_mode_current);
 EXPORT_SYMBOL(display_mode_set_runtime_available);
 EXPORT_SYMBOL(display_mode_set_current);
+#endif
