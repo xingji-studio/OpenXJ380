@@ -3,6 +3,7 @@
 #include <efi/fbc.h>
 #include <errno.h>
 #include <graphics/display_mode.h>
+#include <dlinker.h>
 
 extern const FrameBufferConfig *fbc_addr;
 
@@ -166,3 +167,10 @@ int display_mode_set_current(uint32_t mode_id)
     __atomic_store_n(&g_runtime_current, mode_id, __ATOMIC_RELEASE);
     return 0;
 }
+
+EXPORT_SYMBOL(display_mode_count);
+EXPORT_SYMBOL(display_mode_get);
+EXPORT_SYMBOL(display_mode_find);
+EXPORT_SYMBOL(display_mode_current);
+EXPORT_SYMBOL(display_mode_set_runtime_available);
+EXPORT_SYMBOL(display_mode_set_current);
