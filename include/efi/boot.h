@@ -5,6 +5,7 @@
 #include <smp/smp.h>
 #include <efi/root_binding.h>
 #include <efi/installer_handoff.h>
+#include <efi/boot_gop_probe.h>
 
 #define BOOT_FLAG_SAFE_MODE        (1ULL << 0)
 #define BOOT_FLAG_VERBOSE          (1ULL << 1)
@@ -47,6 +48,8 @@ typedef struct
     XJ_INSTALLER_HANDOFF installer_handoff;
     // Optional physical RSDP address. Read only with BOOT_FLAG_ACPI_ROOT.
     uint64_t acpi_rsdp;
+    // Optional GOP mode catalogue. Read only with BOOT_FLAG_GOP_PROBE.
+    XJ_GOP_PROBE gop_probe;
 } BOOT_CONFIG;
 
 #define BOOT_CONFIG_LEGACY_BYTES __builtin_offsetof(BOOT_CONFIG, root_binding)

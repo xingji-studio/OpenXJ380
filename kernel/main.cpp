@@ -592,6 +592,10 @@ extern "C" void KernelMain(const FrameBufferConfig &fbc, EFI_SYSTEM_TABLE &Syste
         memcpy(&g_kernel_boot_config.acpi_rsdp,
                (const unsigned char *)BootConfigIn + __builtin_offsetof(BOOT_CONFIG, acpi_rsdp),
                sizeof(g_kernel_boot_config.acpi_rsdp));
+    if ((g_kernel_boot_config.boot_flags & BOOT_FLAG_GOP_PROBE) != 0)
+        memcpy(&g_kernel_boot_config.gop_probe,
+               (const unsigned char *)BootConfigIn + __builtin_offsetof(BOOT_CONFIG, gop_probe),
+               sizeof(g_kernel_boot_config.gop_probe));
     BOOT_CONFIG &BootConfig = g_kernel_boot_config;
     boot_debug::returned(fbc, BootStep::BootConfig);
 

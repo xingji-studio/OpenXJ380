@@ -1,0 +1,112 @@
+#include <efi/boot.h>
+#include <efi/efi.h>
+#include <efi/fbc.h>
+#include <errno.h>
+#include <graphics/display_mode.h>
+
+extern const FrameBufferConfig *fbc_addr;
+
+extern BOOT_CONFIG *EFI_BC;
+
+namespace
+{
+static bool gop_probe_available()
+{
+    return EFI_BC != nullptr && (EFI_BC->boot_flags & BOOT_FLAG_GOP_PROBE) != 0 &&
+           EFI_BC->gop_probe.version == XJ_GOP_PROBE_VERSION;
+}
+
+static bool gop_mode_valid(const XJ_GOP_PROBE_MODE &mode)
+{
+    return (mode.query_status & EFI_ERROR_MASK) == 0 && mode.width != 0 && mode.height != 0 &&
+           mode.stride >= mode.width && mode.format <= PixelBlueGreenRedReserved8BitPerColor;
+}
+
+static bool current_mode_matches(const XJDisplayMode &mode)
+{
+    return fbc_addr != nullptr && mode.width == fbc_addr->horizontal_resolution &&
+           mode.height == fbc_addr->vertical_resolution && mode.stride == fbc_addr->pixels_per_scan_line;
+}
+
+static void fill_current_mode(XJDisplayMode *mode)
+{
+    if (mode == nullptr) return;
+    *mode = {};
+    mode->abi_version = XJ_DISPLAY_MODE_ABI_VERSION;
+    mode->struct_size = sizeof(*mode);
+    mode->mode_id = 0;
+    mode->flags = XJ_DISPLAY_MODE_CURRENT | XJ_DISPLAY_MODE_BOOT_ONLY;
+    if (fbc_addr == nullptr) return;
+    mode->width = fbc_addr->horizontal_resolution;
+    mode->height = fbc_addr->vertical_resolution;
+    mode->stride = fbc_addr->pixels_per_scan_line;
+    mode->pixel_format = fbc_addr->pixel_format;
+}
+}
+
+uint32_t display_mode_count()
+{
+    if (!gop_probe_available()) return fbc_addr != nullptr ? 1U : 0U;
+
+    uint32_t count = 0;
+    const uint32_t captured = EFI_BC->gop_probe.captured_modes > XJ_GOP_PROBE_MODES
+                                  ? XJ_GOP_PROBE_MODES
+                                  : EFI_BC->gop_probe.captured_modes;
+    for (uint32_t i = 0; i < captured; ++i)
+        if (gop_mode_valid(EFI_BC->gop_probe.modes[i])) ++count;
+    return count;
+}
+
+int display_mode_get(uint32_t index, XJDisplayMode *mode)
+{
+    if (mode == nullptr) return -EFAULT;
+    if (index >= display_mode_count()) return -EINVAL;
+
+    if (!gop_probe_available())
+    {
+        if (index != 0) return -EINVAL;
+        fill_current_mode(mode);
+        return 0;
+    }
+
+    const uint32_t captured = EFI_BC->gop_probe.captured_modes > XJ_GOP_PROBE_MODES
+                                  ? XJ_GOP_PROBE_MODES
+                                  : EFI_BC->gop_probe.captured_modes;
+    uint32_t ordinal = 0;
+    for (uint32_t raw = 0; raw < captured; ++raw)
+    {
+        const XJ_GOP_PROBE_MODE &probe = EFI_BC->gop_probe.modes[raw];
+        if (!gop_mode_valid(probe)) continue;
+        if (ordinal++ != index) continue;
+
+        *mode = {};
+        mode->abi_version = XJ_DISPLAY_MODE_ABI_VERSION;
+        mode->struct_size = sizeof(*mode);
+        mode->mode_id = raw;
+        mode->flags = XJ_DISPLAY_MODE_BOOT_ONLY;
+        mode->width = probe.width;
+        mode->height = probe.height;
+        mode->stride = probe.stride;
+        mode->pixel_format = probe.format;
+        if (current_mode_matches(*mode)) mode->flags |= XJ_DISPLAY_MODE_CURRENT;
+        return 0;
+    }
+    return -EINVAL;
+}
+
+int display_mode_current(XJDisplayMode *mode)
+{
+    if (mode == nullptr) return -EFAULT;
+    const uint32_t count = display_mode_count();
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        XJDisplayMode candidate{};
+        if (display_mode_get(i, &candidate) == 0 && (candidate.flags & XJ_DISPLAY_MODE_CURRENT) != 0)
+        {
+            *mode = candidate;
+            return 0;
+        }
+    }
+    fill_current_mode(mode);
+    return fbc_addr != nullptr ? 0 : -ENODEV;
+}
