@@ -25,7 +25,8 @@ static bool gop_mode_valid(const XJ_GOP_PROBE_MODE &mode)
 static bool current_mode_matches(const XJDisplayMode &mode)
 {
     return fbc_addr != nullptr && mode.width == fbc_addr->horizontal_resolution &&
-           mode.height == fbc_addr->vertical_resolution && mode.stride == fbc_addr->pixels_per_scan_line;
+           mode.height == fbc_addr->vertical_resolution && mode.stride == fbc_addr->pixels_per_scan_line &&
+           mode.pixel_format == static_cast<uint32_t>(fbc_addr->pixel_format);
 }
 
 static void fill_current_mode(XJDisplayMode *mode)
