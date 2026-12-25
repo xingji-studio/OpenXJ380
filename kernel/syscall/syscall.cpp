@@ -823,6 +823,21 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
     case XAPI_EXECVE:
         regs->rax = (uint64_t)process_execve((char *)regs->rdi, (char **)regs->rsi, (char **)regs->rdx);
         break;
+    case XAPI_DISPLAY_GET_MODE_COUNT:
+        regs->rax = (uint64_t)(int64_t)do_xapi_DisplayGetModeCount();
+        break;
+    case XAPI_DISPLAY_GET_MODE:
+        regs->rax = (uint64_t)(int64_t)do_xapi_DisplayGetMode(regs->rdi, regs->rsi);
+        break;
+    case XAPI_DISPLAY_GET_CURRENT:
+        regs->rax = (uint64_t)(int64_t)do_xapi_DisplayGetCurrent(regs->rdi);
+        break;
+    case XAPI_DISPLAY_SET_MODE:
+        regs->rax = (uint64_t)(int64_t)do_xapi_DisplaySetMode(regs->rdi);
+        break;
+    case XAPI_DISPLAY_GET_CHANGE_STATUS:
+        regs->rax = (uint64_t)(int64_t)do_xapi_DisplayGetChangeStatus(regs->rdi);
+        break;
     case XAPI_CREATE_WINDOW: case XAPI_SET_WINDOW_TITLE: case XAPI_CLOSE_WINDOW: case XAPI_SET_ICON:
     case XAPI_GET_WIN_SZIE: case XAPI_DRAW_POINT: case XAPI_DRAW_LINE: case XAPI_DRAW_RECT:
     case XAPI_DRAW_RECT_FILL: case XAPI_DRAW_TEXT: case XAPI_DRAW_TEXT_L: case XAPI_DRAW_TEXT_SW:
