@@ -18,6 +18,7 @@ static uint32_t g_runtime_current = 0xffffffffU;
 static XJDisplayMode g_backend_modes[2][XJ_DISPLAY_MODE_MAX];
 static uint32_t      g_backend_mode_count;
 static uint32_t      g_backend_mode_active;
+static constexpr uint32_t kEdidModeMax = XJ_DISPLAY_MODE_MAX;
 
 // Some VMware firmware revisions expose only the current GOP mode. The SVGA
 // runtime backend can still switch among these conservative modes, so keep a
@@ -53,6 +54,127 @@ static bool gop_probe_available()
 {
     return EFI_BC != nullptr && (EFI_BC->boot_flags & BOOT_FLAG_GOP_PROBE) != 0 &&
            EFI_BC->gop_probe.version == XJ_GOP_PROBE_VERSION;
+}
+
+static bool edid_record_valid(const XJ_GOP_PROBE_EDID &record)
+{
+    if (record.captured < 128 || record.captured > XJ_GOP_PROBE_EDID_BYTES) return false;
+    static constexpr unsigned char kEdidHeader[] = {0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00};
+    for (unsigned index = 0; index < sizeof(kEdidHeader); ++index)
+        if (record.data[index] != kEdidHeader[index]) return false;
+    unsigned checksum = 0;
+    for (unsigned index = 0; index < 128; ++index) checksum += record.data[index];
+    return (checksum & 0xffU) == 0;
+}
+
+static void add_edid_dimensions(uint32_t (*dimensions)[2], uint32_t *count, uint32_t width, uint32_t height)
+{
+    if (!dimensions || !count || *count >= kEdidModeMax || !width || !height || width > 16384 || height > 16384 ||
+        uint64_t(width) * height > 8U * 1024 * 1024)
+        return;
+    for (uint32_t index = 0; index < *count; ++index)
+        if (dimensions[index][0] == width && dimensions[index][1] == height) return;
+    dimensions[*count][0] = width;
+    dimensions[*count][1] = height;
+    ++*count;
+}
+
+static void parse_edid_record(const XJ_GOP_PROBE_EDID &record, uint32_t (*dimensions)[2], uint32_t *count)
+{
+    if (!edid_record_valid(record)) return;
+
+    // Established timings are useful when a monitor omits the corresponding
+    // standard-timing entries. Only dimensions are retained because the
+    // runtime backend currently changes pixel size, not refresh timing.
+    const unsigned char established = record.data[35];
+    if (established & (1U << 0)) add_edid_dimensions(dimensions, count, 800, 600);
+    if (established & (1U << 1)) add_edid_dimensions(dimensions, count, 800, 600);
+    if (established & (1U << 2)) add_edid_dimensions(dimensions, count, 640, 480);
+    if (established & (1U << 3)) add_edid_dimensions(dimensions, count, 640, 480);
+    if (established & (1U << 4)) add_edid_dimensions(dimensions, count, 640, 480);
+    if (established & (1U << 5)) add_edid_dimensions(dimensions, count, 640, 480);
+    if (established & (1U << 6)) add_edid_dimensions(dimensions, count, 720, 400);
+    if (established & (1U << 7)) add_edid_dimensions(dimensions, count, 720, 400);
+    const unsigned char established2 = record.data[36];
+    if (established2 & (1U << 0)) add_edid_dimensions(dimensions, count, 1280, 1024);
+    if (established2 & (1U << 1)) add_edid_dimensions(dimensions, count, 1024, 768);
+    if (established2 & (1U << 2)) add_edid_dimensions(dimensions, count, 1024, 768);
+    if (established2 & (1U << 3)) add_edid_dimensions(dimensions, count, 1024, 768);
+    if (established2 & (1U << 4)) add_edid_dimensions(dimensions, count, 832, 624);
+    if (established2 & (1U << 5)) add_edid_dimensions(dimensions, count, 800, 600);
+    if (established2 & (1U << 6)) add_edid_dimensions(dimensions, count, 800, 600);
+    if (established2 & (1U << 7)) add_edid_dimensions(dimensions, count, 800, 600);
+
+    // EDID 1.3 standard timings occupy eight two-byte records. The aspect
+    // ratio encoding changed in older revisions, so use the conservative 4:3
+    // interpretation before revision 3.
+    for (unsigned offset = 38; offset < 54; offset += 2)
+    {
+        const unsigned char horizontal = record.data[offset];
+        const unsigned char timing = record.data[offset + 1];
+        if ((horizontal == 0x01 && timing == 0x01) || (horizontal == 0x00 && timing == 0x00)) continue;
+        const uint32_t width = (uint32_t(horizontal) + 31U) * 8U;
+        const unsigned aspect = record.data[19] >= 3 ? (timing >> 6) : 1U;
+        uint32_t height = width * 3U / 4U;
+        if (aspect == 0) height = width * 10U / 16U;
+        else if (aspect == 2) height = width * 4U / 5U;
+        else if (aspect == 3) height = width * 9U / 16U;
+        add_edid_dimensions(dimensions, count, width, height);
+    }
+
+    // Four base-block detailed timing descriptors include the native mode and
+    // the common preferred 1920x1080 timing. Pixel clock zero identifies a
+    // monitor descriptor rather than a display timing.
+    for (unsigned offset = 54; offset + 17 < 126; offset += 18)
+    {
+        if (record.data[offset] == 0 && record.data[offset + 1] == 0) continue;
+        const uint32_t width = uint32_t(record.data[offset + 2]) | uint32_t(record.data[offset + 4] & 0xf0U) << 4;
+        const uint32_t height = uint32_t(record.data[offset + 5]) | uint32_t(record.data[offset + 7] & 0xf0U) << 4;
+        add_edid_dimensions(dimensions, count, width, height);
+    }
+}
+
+static uint32_t collect_edid_dimensions(uint32_t (*dimensions)[2])
+{
+    if (!gop_probe_available() || !dimensions) return 0;
+    uint32_t count = 0;
+    const XJ_GOP_PROBE_EDID_LIST *lists[] = {&EFI_BC->gop_probe.active, &EFI_BC->gop_probe.discovered};
+    for (const XJ_GOP_PROBE_EDID_LIST *list : lists)
+    {
+        // Prefer the EDID attached to the active GOP, then accept additional
+        // valid connectors reported by firmware.
+        for (unsigned pass = 0; pass < 2; ++pass)
+            for (uint32_t index = 0; index < list->captured && index < XJ_GOP_PROBE_EDIDS; ++index)
+                if ((list->edids[index].selected_gop != 0) == (pass == 0))
+                    parse_edid_record(list->edids[index], dimensions, &count);
+    }
+    return count;
+}
+
+static uint32_t edid_mode_count()
+{
+    uint32_t dimensions[kEdidModeMax][2]{};
+    return collect_edid_dimensions(dimensions);
+}
+
+static bool edid_mode_at(uint32_t index, XJDisplayMode *mode)
+{
+    if (!mode) return false;
+    uint32_t dimensions[kEdidModeMax][2]{};
+    const uint32_t count = collect_edid_dimensions(dimensions);
+    if (index >= count) return false;
+    *mode = {};
+    mode->abi_version = XJ_DISPLAY_MODE_ABI_VERSION;
+    mode->struct_size = sizeof(*mode);
+    mode->mode_id = 0x20000000U | index;
+    mode->flags = XJ_DISPLAY_MODE_VALIDATED;
+    mode->source = XJ_DISPLAY_MODE_SOURCE_EDID;
+    mode->validation = XJ_DISPLAY_MODE_VALIDATION_EDID;
+    mode->width = dimensions[index][0];
+    mode->height = dimensions[index][1];
+    mode->stride = mode->width;
+    mode->pixel_format = fbc_addr != nullptr ? static_cast<uint32_t>(fbc_addr->pixel_format) : 0;
+    return true;
 }
 
 static bool gop_mode_valid(const XJ_GOP_PROBE_MODE &mode)
@@ -297,6 +419,17 @@ int display_mode_set_current(uint32_t mode_id)
     return 0;
 }
 
+uint32_t display_mode_get_edid_mode_count()
+{
+    return edid_mode_count();
+}
+
+int display_mode_get_edid_mode(uint32_t index, XJDisplayMode *mode)
+{
+    if (!mode) return -EFAULT;
+    return edid_mode_at(index, mode) ? 0 : -EINVAL;
+}
+
 void display_mode_set_backend_catalog(const XJDisplayMode *modes, uint32_t count)
 {
     if (modes == nullptr || count == 0)
@@ -345,5 +478,7 @@ EXPORT_SYMBOL(display_mode_find);
 EXPORT_SYMBOL(display_mode_current);
 EXPORT_SYMBOL(display_mode_set_runtime_available);
 EXPORT_SYMBOL(display_mode_set_current);
+EXPORT_SYMBOL(display_mode_get_edid_mode_count);
+EXPORT_SYMBOL(display_mode_get_edid_mode);
 EXPORT_SYMBOL(display_mode_set_backend_catalog);
 #endif
