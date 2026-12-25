@@ -95,6 +95,22 @@ int display_mode_get(uint32_t index, XJDisplayMode *mode)
     return -EINVAL;
 }
 
+int display_mode_find(uint32_t mode_id, XJDisplayMode *mode)
+{
+    if (mode == nullptr) return -EFAULT;
+    const uint32_t count = display_mode_count();
+    for (uint32_t index = 0; index < count; ++index)
+    {
+        XJDisplayMode candidate{};
+        if (display_mode_get(index, &candidate) == 0 && candidate.mode_id == mode_id)
+        {
+            *mode = candidate;
+            return 0;
+        }
+    }
+    return -EINVAL;
+}
+
 int display_mode_current(XJDisplayMode *mode)
 {
     if (mode == nullptr) return -EFAULT;
