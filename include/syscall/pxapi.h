@@ -402,6 +402,14 @@ uint64_t message_ask(uint64_t msg_type_p, uint64_t hdatap, uint64_t ldatap, uint
 // Process-lifetime global screen capture protection.
 #define XAPI_SET_SECRET           7486
 
+// Display mode discovery and runtime transactions. Keep this block outside
+// the established permission and launch ranges below.
+#define XAPI_DISPLAY_GET_MODE_COUNT    7512
+#define XAPI_DISPLAY_GET_MODE          7513
+#define XAPI_DISPLAY_GET_CURRENT       7514
+#define XAPI_DISPLAY_SET_MODE          7515
+#define XAPI_DISPLAY_GET_CHANGE_STATUS 7516
+
 #define XAPI_LIFT_PERMISSIONS 7496
 #define XAPI_GET_CURRENT_PERMISSIONS 7497
 #define XAPI_REQUEST_PERMISSIONS 7498
