@@ -118,6 +118,7 @@ bool linux_scoped_fs_syscall_allowed(uint64_t number)
     case SYS_PRLIMIT64:
     case SYS_GETTIMEOFDAY: case SYS_CLOCK_GETTIME: case SYS_CLOCK_GETRES:
     case SYS_NANOSLEEP: case SYS_CLOCK_NANOSLEEP:
+    case SYS_GETITIMER: case SYS_ALARM: case SYS_SETITIMER:
     case SYS_RT_SIGACTION: case SYS_RT_SIGPROCMASK: case SYS_RT_SIGRETURN: case SYS_RT_SIGTIMEDWAIT:
     case SYS_RT_TGSIGQUEUEINFO: case SYS_SIGALTSTACK:
     case SYS_PRCTL: case SYS_ARCH_PRCTL: case SYS_SECCOMP:
@@ -729,6 +730,9 @@ static size_t ioctl_arg_size(int request)
     case TIOCGWINSZ:
     case TIOCSWINSZ:
         return sizeof(struct winsize);
+    case FS_IOC_GETFLAGS:
+    case FS_IOC_SETFLAGS:
+        return sizeof(unsigned long);
     case TIOCGPTN:
     case TIOCSPTLCK:
     case TIOCGPTLCK:
@@ -765,6 +769,7 @@ static bool ioctl_writes_user(int request)
     case linux_tcgets2:
     case TCGETS:
     case FIONREAD:
+    case FS_IOC_GETFLAGS:
     case TIOCGWINSZ:
     case TIOCGPTN:
     case TIOCGPTLCK:
@@ -799,6 +804,7 @@ static bool ioctl_reads_user(int request)
     case TIOCSPTLCK:
     case TIOCSPGRP:
     case FIONBIO:
+    case FS_IOC_SETFLAGS:
     case KDSETMODE:
     case KDSKBMODE:
     case VT_SETMODE:
@@ -5010,6 +5016,35 @@ sys_(rt_sigsuspend, const sigset_t *mask, size_t sigsetsize)
     return SYSCALL_FAULT_(EINTR);
 }
 
+static uint64_t alarm_deadline(uint64_t now, uint64_t duration)
+{
+    if (!duration) return 0;
+    return duration > UINT64_MAX - now ? UINT64_MAX : now + duration;
+}
+
+static bool alarm_timeval_ns(const timeval &value, uint64_t &ns)
+{
+    if (value.tv_sec < 0 || value.tv_usec < 0 || value.tv_usec >= 1000000) return false;
+    const uint64_t fraction = uint64_t(value.tv_usec) * 1000;
+    const uint64_t seconds = uint64_t(value.tv_sec);
+    ns = seconds > (UINT64_MAX - fraction) / 1000000000ULL
+        ? UINT64_MAX : seconds * 1000000000ULL + fraction;
+    return true;
+}
+
+static timeval alarm_ns_timeval(uint64_t ns)
+{
+    return {long(ns / 1000000000ULL), long(ns % 1000000000ULL / 1000)};
+}
+
+// Caller holds alarm_lock. A due but still armed timer has a nonzero remainder.
+static LinuxItimerval alarm_snapshot(pcb_t process, uint64_t now)
+{
+    const uint64_t deadline = process->alarm_deadline_ns;
+    const uint64_t remaining = !deadline ? 0 : deadline > now ? deadline - now : 1;
+    return {alarm_ns_timeval(process->alarm_interval_ns), alarm_ns_timeval(remaining && remaining < 1000 ? 1000 : remaining)};
+}
+
 void syscall_alarm_tick()
 {
     if (!pcb_group_queue) return;
@@ -5024,7 +5059,14 @@ void syscall_alarm_tick()
             continue;
         spin_lock(&process->alarm_lock);
         bool expired = process->alarm_deadline_ns && now >= process->alarm_deadline_ns;
-        if (expired) process->alarm_deadline_ns = 0;
+        if (expired)
+        {
+            const uint64_t interval = process->alarm_interval_ns;
+            // Advance to the next future period in constant time, even if
+            // many periods elapsed before the scheduler serviced this timer.
+            process->alarm_deadline_ns = interval && now != UINT64_MAX
+                ? alarm_deadline(now, interval - (now - process->alarm_deadline_ns) % interval) : 0;
+        }
         spin_unlock(&process->alarm_lock);
         if (expired) signal_send_process(process, SIGALRM);
     }
@@ -5040,12 +5082,52 @@ sys_(alarm, uint32_t seconds)
     const uint64_t duration = uint64_t(seconds) * 1000000000ULL;
     spin_lock(&process->alarm_lock);
     const uint64_t remaining = process->alarm_deadline_ns > now ? process->alarm_deadline_ns - now : 0;
-    process->alarm_deadline_ns = seconds ? (duration > UINT64_MAX - now ? UINT64_MAX : now + duration) : 0;
+    process->alarm_deadline_ns = alarm_deadline(now, duration);
+    process->alarm_interval_ns = 0;
     spin_unlock(&process->alarm_lock);
     // Linux rounds to the nearest second but never reports zero for a
     // nonzero remainder. Divide first so large deadlines cannot overflow.
     uint64_t rounded = remaining / 1000000000ULL + (remaining % 1000000000ULL >= 500000000ULL);
     return remaining && !rounded ? 1 : rounded;
+}
+
+sys_(getitimer, int which, LinuxItimerval *value)
+{
+    if (which < 0 || which > 2) return SYSCALL_FAULT_(EINVAL);
+    if (which != 0) return SYSCALL_FAULT_(ENOSYS); // CPU-time interval timers need a separate accounting path.
+    tcb_t task = get_current_task();
+    pcb_t process = task ? task->parent_group : nullptr;
+    if (!process) return SYSCALL_FAULT_(ESRCH);
+    const uint64_t now = bootNanoTime();
+    spin_lock(&process->alarm_lock);
+    const LinuxItimerval current = alarm_snapshot(process, now);
+    spin_unlock(&process->alarm_lock);
+    return copy_to_user_pagedir(current_user_pagedir(), value, &current, sizeof(current)) ? 0 : SYSCALL_FAULT_(EFAULT);
+}
+
+sys_(setitimer, int which, const LinuxItimerval *value, LinuxItimerval *old_value)
+{
+    if (which < 0 || which > 2) return SYSCALL_FAULT_(EINVAL);
+    if (which != 0) return SYSCALL_FAULT_(ENOSYS);
+    tcb_t task = get_current_task();
+    pcb_t process = task ? task->parent_group : nullptr;
+    if (!process) return SYSCALL_FAULT_(ESRCH);
+    auto *directory = current_user_pagedir();
+    LinuxItimerval requested{};
+    // Linux treats NULL as a zeroed itimerval (disarm).
+    if (value && !copy_from_user_pagedir(directory, &requested, value, sizeof(requested))) return SYSCALL_FAULT_(EFAULT);
+    uint64_t duration, interval;
+    if (!alarm_timeval_ns(requested.value, duration) || !alarm_timeval_ns(requested.interval, interval))
+        return SYSCALL_FAULT_(EINVAL);
+
+    const uint64_t now = bootNanoTime();
+    spin_lock(&process->alarm_lock);
+    const LinuxItimerval previous = alarm_snapshot(process, now);
+    process->alarm_deadline_ns = alarm_deadline(now, duration);
+    process->alarm_interval_ns = duration ? interval : 0;
+    spin_unlock(&process->alarm_lock);
+    if (old_value && !copy_to_user_pagedir(directory, old_value, &previous, sizeof(previous))) return SYSCALL_FAULT_(EFAULT);
+    return 0;
 }
 
 sys_(rt_sigaction, int sig, sigaction_t *action, sigaction_t *oldaction, size_t sigsetsize)

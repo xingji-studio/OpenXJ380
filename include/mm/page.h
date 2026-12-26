@@ -108,6 +108,9 @@ void page_map_to(page_directory_t *directory, uint64_t addr, uint64_t frame, uin
 // on failure, including intermediate page-table allocation failures. Retiring
 // newly created tables completes remote invalidation before frame reclamation.
 bool page_map_new_user_page(page_directory_t *directory, uint64_t addr, uint64_t frame, uint64_t flags);
+// With the MM writer scope held, allocate zeroed pages for an unused range.
+// On failure, remove every leaf installed by this call and release its frame.
+bool page_map_new_user_range(page_directory_t *directory, uint64_t addr, uint64_t length, uint64_t flags);
 
 /**
  * 映射一组物理地址 (对应的虚拟地址用hhdm计算)

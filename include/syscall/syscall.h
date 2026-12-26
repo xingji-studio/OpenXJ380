@@ -260,6 +260,7 @@
 #define SYS_MSYNC  26
 #define SYS_MINCORE 27
 #define SYS_MADVISE 28
+#define SYS_SHMGET 29
 
 #define SYS_DUP       32
 #define SYS_DUP2      33
@@ -268,7 +269,9 @@
 #define SYS_PAUSE     34
 #define SYS_NANOSLEEP 35
 
+#define SYS_GETITIMER 36
 #define SYS_ALARM 37
+#define SYS_SETITIMER 38
 
 #define SYS_GETPID 39
 #define SYS_SENDFILE 40
@@ -388,6 +391,7 @@
 
 #define SYS_SET_TID_ADDRESS 218
 #define SYS_FADVISE64 221
+#define SYS_TIMER_CREATE 222
 
 #define SYS_CLOCK_GETTIME 228
 #define SYS_CLOCK_GETRES 229
@@ -399,6 +403,7 @@
 #define SYS_TGKILL 234
 #define SYS_UTIMES 235
 #define SYS_WAITID 247
+#define SYS_IOPRIO_SET 251
 #define SYS_PIDFD_OPEN 434
 
 #define SYS_OPENAT 257
@@ -557,6 +562,11 @@ typedef struct {
 struct timeval {
     long tv_sec;
     long tv_usec;
+};
+struct LinuxItimerval
+{
+    timeval interval;
+    timeval value;
 };
 struct rusage {
     struct timeval ru_utime;
@@ -771,6 +781,8 @@ sys_(getcpu, uint32_t *cpu, uint32_t *node, void *cache);
 sys_(rt_sigprocmask, int how, sigset_t *set, sigset_t *oldset);
 sys_(rt_sigsuspend, const sigset_t *mask, size_t sigsetsize);
 sys_(alarm, uint32_t seconds);
+sys_(getitimer, int which, LinuxItimerval *value);
+sys_(setitimer, int which, const LinuxItimerval *value, LinuxItimerval *old_value);
 void syscall_alarm_tick();
 sys_(rt_tgsigqueueinfo, int tgid, int tid, int sig, const void *info);
 sys_(kill, int pid, int sig);

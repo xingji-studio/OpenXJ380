@@ -111,6 +111,12 @@
 #define TIOCGICOUNT 0x545D
 #define FIOQSIZE    0x5460
 
+// Linux filesystem inode flags used by desktop indexers such as Baloo.
+// Keep the native ABI value (an x86_64 long-sized argument) so Linux ELF
+// callers can use the standard FS_IOC_GETFLAGS/SETFLAGS requests.
+#define FS_IOC_GETFLAGS _IOR('f', 1, long)
+#define FS_IOC_SETFLAGS _IOW('f', 2, long)
+
 #define TIOCPKT_DATA       0
 #define TIOCPKT_FLUSHREAD  1
 #define TIOCPKT_FLUSHWRITE 2

@@ -183,9 +183,10 @@ struct process_control_block
     int32_t linux_ptrace_wait_pid;
     int32_t linux_ptrace_wait_status;
     uint32_t linux_ptrace_wait_pending;
-    // One-shot alarm is private to the process: fork resets it, exec retains it.
+    // ITIMER_REAL (also used by alarm): fork resets it, exec retains it.
     spin_t alarm_lock;
     uint64_t alarm_deadline_ns;
+    uint64_t alarm_interval_ns;
 };
 #ifndef CONFIG_USER_ELF_HEADER_START
 #define CONFIG_USER_ELF_HEADER_START 0x0000300000000000UL

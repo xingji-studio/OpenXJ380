@@ -1495,14 +1495,37 @@ static void resize_node(void *context, uint64_t size)
     mutation_result(mount, error);
 }
 
-static int ioctl_node(void *context, size_t request, void *)
+static int ioctl_node(void *context, size_t request, void *arg)
 {
+    Node *handle = static_cast<Node *>(context);
+    if (!handle) return failure(-EINVAL);
+    if (request == FS_IOC_GETFLAGS)
+    {
+        Guard guard(Guard::Read);
+        if (operation_has_failed() || handle->mount->io_failed) return failure(-EIO);
+        if (!arg) return failure(-EFAULT);
+        *static_cast<unsigned long *>(arg) = handle->inode.flags;
+        return 0;
+    }
+    if (request == FS_IOC_SETFLAGS)
+    {
+        Guard guard(Guard::Read);
+        if (operation_has_failed() || handle->mount->io_failed) return failure(-EIO);
+        if (!arg) return failure(-EFAULT);
+        unsigned long requested = *static_cast<unsigned long *>(arg);
+        // The native ext4 writer deliberately does not expose arbitrary inode
+        // flag mutation.  Accept an idempotent SETFLAGS for Linux callers, but
+        // never claim a different on-disk flag set was persisted.
+        if (requested > 0xffffffffUL || uint32_t(requested) != handle->inode.flags)
+            return failure(-EOPNOTSUPP);
+        return 0;
+    }
     if (request != IOBLKSYNC) return failure(-EOPNOTSUPP);
     Guard guard;
-    Mount *mount = ((Node *)context)->mount;
+    Mount *mount = handle->mount;
     if (!mount->writable) return 0;
     int error = mutable_mount(mount);
-    if (!error) error = flush_shared_files(mount, static_cast<Node *>(context)->inode.number);
+    if (!error) error = flush_shared_files(mount, handle->inode.number);
     if (!error) error = mount->writer->sync();
     return mutation_result(mount, error);
 }

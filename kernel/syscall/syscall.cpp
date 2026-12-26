@@ -72,6 +72,11 @@ static const char *debug_syscall_name(uint64_t nr)
     case SYS_RT_SIGPROCMASK: return "rt_sigprocmask";
     case SYS_RT_SIGSUSPEND: return "rt_sigsuspend";
     case SYS_ALARM: return "alarm";
+    case SYS_GETITIMER: return "getitimer";
+    case SYS_SETITIMER: return "setitimer";
+    case SYS_SHMGET: return "shmget";
+    case SYS_TIMER_CREATE: return "timer_create";
+    case SYS_IOPRIO_SET: return "ioprio_set";
     case SYS_RT_SIGTIMEDWAIT: return "rt_sigtimedwait";
     case SYS_RT_TGSIGQUEUEINFO: return "rt_tgsigqueueinfo";
     case SYS_ACCESS: return "access";
@@ -539,6 +544,18 @@ extern "C" uint64_t c_syscall_handler(struct X64_REGS *regs, uint64_t user_rsp)
         break;
     case SYS_ALARM:
         regs->rax = sys_alarm(uint32_t(regs->rdi), 0, 0, 0, 0, 0, regs);
+        break;
+    case SYS_GETITIMER:
+        regs->rax = sys_getitimer(int(regs->rdi), (LinuxItimerval *)regs->rsi, 0, 0, 0, 0, regs);
+        break;
+    case SYS_SETITIMER:
+        regs->rax = sys_setitimer(int(regs->rdi), (const LinuxItimerval *)regs->rsi,
+                                 (LinuxItimerval *)regs->rdx, 0, 0, 0, regs);
+        break;
+    case SYS_TIMER_CREATE: // POSIX signal timers are distinct from timerfd and ITIMER_REAL.
+    case SYS_SHMGET:       // System V IPC objects are not implemented.
+    case SYS_IOPRIO_SET:   // No per-task I/O priority scheduler.
+        regs->rax = uint64_t(-ENOSYS);
         break;
     case SYS_RT_SIGSUSPEND:
         regs->rax = sys_rt_sigsuspend((const sigset_t *)regs->rdi, regs->rsi, 0, 0, 0, 0, regs);

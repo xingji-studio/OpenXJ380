@@ -25,6 +25,7 @@
 #include <syscall/syscall.h>
 #include <syscall/fd_lifetime.h>
 #include <device.h>
+#include <mm/lazyalloc.h>
 #include <task/poll.h>
 #include <task/fs_context.h>
 #include <task/inotify.h>
@@ -2787,7 +2788,10 @@ size_t vfs_write_fast(vfs_node_t file, void *addr, size_t offset, size_t size) {
 
 errno_t vfs_ioctl(vfs_node_t device, size_t options, void *arg) {
     permissions_clear_file_error();
-    if (!vfs_check_access(device, NULL, IME_FILE_WRITE)) return VFS_STATUS_FAILED;
+    // FS_IOC_GETFLAGS is a metadata read and must work on a read-only open
+    // descriptor.  SETFLAGS and all native mutating ioctls retain write access.
+    int required_access = options == FS_IOC_GETFLAGS ? IME_FILE_READ : IME_FILE_WRITE;
+    if (!vfs_check_access(device, NULL, required_access)) return VFS_STATUS_FAILED;
     if (device == NULL) return VFS_STATUS_FAILED;
     do_update(device);
     if (device->type == file_dir) return VFS_STATUS_FAILED;
@@ -2959,24 +2963,26 @@ ssize_t vfs_readlink_scoped(vfs_node_t root, vfs_node_t node, char *buf, size_t 
 }
 
 void *general_map(vfs_read_t read_callback, void *file, uint64_t addr, uint64_t len, uint64_t prot,
-                  uint64_t flags, uint64_t offset) {
+                  uint64_t flags, uint64_t offset)
+{
     UNUSED(flags);
-    pcb_t current_task        = get_current_task()->parent_group;
-    // current_task->mmap_start += (len + PAGE_SIZE - 1) & (~(PAGE_SIZE - 1));
+    const uint64_t base = addr & ~(PAGE_SIZE - 1);
+    const uint64_t displacement = addr - base;
+    if (!len || len > uint64_t(-1) - displacement - (PAGE_SIZE - 1)) return reinterpret_cast<void *>(-EINVAL);
+    const uint64_t span = (len + displacement + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+    const uint64_t pt_flags = PTE_USER | PTE_WRITEABLE | PTE_PRESENT | ((prot & PROT_EXEC) ? 0 : PTE_NO_EXECUTE);
+    MmOperationScope operation;
+    auto *directory = get_current_directory();
+    if (!page_map_new_user_range(directory, base, span, pt_flags)) return reinterpret_cast<void *>(-ENOMEM);
 
-    uint64_t pt_flags = PTE_USER | PTE_WRITEABLE | PTE_PRESENT;
-
-    if (prot & PROT_READ) pt_flags |= PTE_PRESENT;
-    if (prot & PROT_WRITE) pt_flags |= PTE_WRITEABLE;
-    if (!(prot & PROT_EXEC)) pt_flags |= PTE_NO_EXECUTE;
-
-    page_map_range_to_random(get_current_directory(), addr & (~(PAGE_SIZE - 1)),
-                             (len + PAGE_SIZE - 1) & (~(PAGE_SIZE - 1)), pt_flags);
-
-    ssize_t ret = read_callback(file, (void *)addr, offset, len);
-    if (ret < 0) return (void *)-ENOMEM;
-
-    return (void *)addr;
+    // File readers may write directly to the mapping; never give them a hole.
+    const ssize_t ret = read_callback(file, reinterpret_cast<void *>(addr), offset, len);
+    if (ret < 0)
+    {
+        unmap_page_range(directory, base, span);
+        return reinterpret_cast<void *>(ret);
+    }
+    return reinterpret_cast<void *>(addr);
 }
 
 // Retained as an exported legacy symbol. Path construction now snapshots the

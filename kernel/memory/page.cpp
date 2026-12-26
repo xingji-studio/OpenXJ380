@@ -1242,6 +1242,30 @@ bool page_map_new_user_page(page_directory_t *directory, uint64_t addr, uint64_t
     return false;
 }
 
+bool page_map_new_user_range(page_directory_t *directory, uint64_t addr, uint64_t length, uint64_t flags)
+{
+    if (!directory || addr < PAGE_SIZE || !length || ((addr | length) & (PAGE_SIZE - 1)) ||
+        !(flags & PTE_USER) || check_user_overflow(addr, length)) return false;
+
+    uint64_t mapped = 0;
+    for (; mapped < length; mapped += PAGE_SIZE)
+    {
+        const uint64_t frame = alloc_frames(1);
+        if (!frame) break;
+        void *buffer = phys_to_virt(frame);
+        if (buffer)
+        {
+            memset(buffer, 0, PAGE_SIZE);
+            if (page_map_new_user_page(directory, addr + mapped, frame, flags | PTE_FRAME_ALLOCATED)) continue;
+        }
+        free_frames(frame, 1);
+        break;
+    }
+    if (mapped == length) return true;
+    if (mapped) unmap_page_range(directory, addr, mapped);
+    return false;
+}
+
 void page_map_to(page_directory_t *directory, uint64_t addr, uint64_t frame, uint64_t flags)
 {
     uint64_t l4_index = (((addr >> 39)) & 0x1FF);
