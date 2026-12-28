@@ -38,10 +38,12 @@ It does not yet implement popup/subsurface composition, cross-application clipbo
 DMA-BUF or Xwayland. Client cursor requests currently retain the native cursor;
 cursor-surface composition and complete implicit pointer grabs remain work in
 progress. These limitations must remain visible in desktop acceptance.
-No `xdg-decoration` global is advertised, so toplevels explicitly carry CSD
-metadata. The product now uses managed native windows without an extra system
-frame, retaining Dock membership and normal window lifetime. An optional backend
-handles move, resize, minimize, maximize and restore. Interactive requests check
+The native adapter opts in to `zxdg_decoration_manager_v1`. Negotiated
+server-side decoration gives the toplevel an XJ380 title bar and window
+controls. Clients that draw their own decorations retain Dock membership.
+The negotiated mode takes effect on a commit after the client acknowledges
+the corresponding configure. An optional backend handles move, resize,
+minimize, maximize and restore. Interactive requests check
 the seat, live button serial, surface identity and replay; the native backend
 rechecks gesture ownership. Configure states follow actual native results,
 including the end of interactive resize. Host tests exercise both decoration
@@ -70,7 +72,7 @@ minimized from its client buttons, restored through the native Dock, edited
 and saved after restoration, and exited with status 0 through its client close
 button. The product's LINUX_GUI.md records the exact diagnostic artifacts and
 separate remaining acceptance gates.
-SSD negotiation, complete size constraints/grabs and fullscreen remain pending.
+Complete size constraints/grabs and fullscreen remain pending.
 CSD and SSD native windows also need focus recovery when an active child closes.
 The product window manager now selects the topmost visible managed window after
 retirement, without restoring hidden windows or stealing focus on inactive close.
@@ -102,7 +104,8 @@ pixel-ownership audit; the cursor regression does not cover that path.
 References used as protocol documentation (no upstream implementation copied):
 
 - Wayland 1.23.0 `protocol/wayland.xml`
-- wayland-protocols 1.36 `stable/xdg-shell/xdg-shell.xml`
+- wayland-protocols 1.36 `stable/xdg-shell/xdg-shell.xml` and
+  `unstable/xdg-decoration/xdg-decoration-unstable-v1.xml`
 
 The product's host test links its separate test client to the host libwayland
 client library and runs this production server with ASan/UBSan. It checks two

@@ -48,7 +48,7 @@
 
 #ifndef CONFIG_OS_EDITION
 // 操作系统发行阶段
-#define CONFIG_OS_EDITION "Pre-test Version"
+#define CONFIG_OS_EDITION "Release Version"
 #endif
 
 #ifndef CONFIG_KN_VERSION
@@ -58,7 +58,7 @@
 
 #ifndef CONFIG_OS_VERSION
 // 操作系统完整名称
-#define CONFIG_OS_VERSION "XINGJI XJ380OS Singularity 1.0.0"
+#define CONFIG_OS_VERSION "XINGJI XJ380OS Singularity 1.0.2701"
 #endif
 
 #ifndef CONFIG_OS_VERSION_NUM
@@ -68,7 +68,7 @@
 
 #ifndef CONFIG_OS_RELEASE_NUM
 // 操作系统发行版完整版本号
-#define CONFIG_OS_RELEASE_NUM "xrls-1.0.0.202611161510-PTE"
+#define CONFIG_OS_RELEASE_NUM "1.0.2701-00"
 #endif
 
 #ifndef CONFIG_KN_NAME

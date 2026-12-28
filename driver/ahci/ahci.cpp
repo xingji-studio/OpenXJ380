@@ -188,6 +188,10 @@ void ahci_parsestr(char *str, uint16_t *reg_start, int size_word) {
 
 void ahci_parse_dev_info(struct hba_device *dev_info, uint16_t *data) {
     dev_info->flags &= HBA_DEV_FATAPI;
+    // IDENTIFY PACKET word 0 bits 12:8 describe the peripheral. Other ATAPI
+    // devices (e.g. direct-access disks) still need normal partition discovery.
+    if ((dev_info->flags & HBA_DEV_FATAPI) && ((data[0] >> 8) & 31) == 5)
+        dev_info->flags |= HBA_DEV_FOPTICAL;
     dev_info->max_lba          = (uint32_t)data[IDDEV_OFFMAXLBA] |
                                 ((uint32_t)data[IDDEV_OFFMAXLBA + 1] << 16);
     dev_info->block_size       = 512;
@@ -706,7 +710,10 @@ void ahci_setup() {
         sata.write_vbuf = NULL;
         sata.max_size = __UINT64_MAX__;
         strcpy(sata.drive_name, name_buf);
-        int id = sata.write ? regist_durable_block_device(NULL, sata) : regist_device(NULL, sata);
+        int id;
+        if (hbadev->flags & HBA_DEV_FOPTICAL) id = regist_optical_block_device(NULL, sata);
+        else if (sata.write) id = regist_durable_block_device(NULL, sata);
+        else id = regist_device(NULL, sata);
         if (id < 0 || id >= AHCI_MAX_DEVICES)
         {
             device_t *unusable = id >= 0 ? get_device((size_t)id) : NULL;

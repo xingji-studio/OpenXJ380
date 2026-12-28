@@ -1,3 +1,6 @@
 [submodule "frameworks/StardustUI"]
 	path = frameworks/StardustUI
 	url = https://github.com/xingji-studio/StardustUI.git
+[submodule "kmod/gpu"]
+	path = kmod/gpu
+	url = https://github.com/xingji-studio/XJ380m-gpu

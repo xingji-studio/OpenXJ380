@@ -1,5 +1,6 @@
 #include "platform.h"
 
+#include <acpi/battery.h>
 #include <acpi/runtime.h>
 #include <cpu/msr.h>
 #include <errno.h>
@@ -59,6 +60,9 @@ static void initialize(void *)
     pci_apic_model = uacpi_set_interrupt_model(UACPI_INTERRUPT_MODEL_IOAPIC) == UACPI_STATUS_OK;
     write_serial_string("ACPI runtime: namespace and EC handlers ready.\n");
     acpi_ec_enable_queries(true);
+    // Publish Ready only after the optional battery worker is registered, so
+    // a concurrent shutdown cannot miss it when draining AML activity.
+    acpi_battery_start();
     __atomic_store_n(&runtime_state, Ready, __ATOMIC_RELEASE);
 }
 
@@ -86,6 +90,7 @@ static bool sleep_types()
     sleep_b = (uint16_t)b << 10;
     return true;
 }
+
 } // namespace
 
 int acpi_runtime_pci_irq_status()
@@ -133,9 +138,11 @@ AcpiSleepPreparation acpi_runtime_prepare_s5(uint16_t *type_a, uint16_t *type_b)
     uint32_t expected = Off;
     if (__atomic_compare_exchange_n(&preparation_state, &expected, Starting, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
     {
-        bool         valid = sleep_types();
-        uacpi_status status =
-            valid ? uacpi_prepare_for_sleep_state(UACPI_SLEEP_STATE_S5) : UACPI_STATUS_AML_INCOMPATIBLE_OBJECT_TYPE;
+        bool drained = acpi_battery_stop();
+        bool valid   = drained && sleep_types();
+        uacpi_status status = !drained ? UACPI_STATUS_TIMEOUT :
+                              valid ? uacpi_prepare_for_sleep_state(UACPI_SLEEP_STATE_S5) :
+                                      UACPI_STATUS_AML_INCOMPATIBLE_OBJECT_TYPE;
         if (status == UACPI_STATUS_OK && acpi_host_firmware_failed()) status = UACPI_STATUS_DENIED;
         acpi_ec_enable_queries(false);
         if (!acpi_host_quiesce() && status == UACPI_STATUS_OK) status = UACPI_STATUS_TIMEOUT;

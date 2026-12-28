@@ -6,6 +6,8 @@ extern "C" {
 }
 // E1000 Device IDs
 #define E1000_DEVICE_ID_82540EM 0x100E
+#define E1000_DEVICE_ID_82545EM 0x100F
+#define E1000_DEVICE_ID_82574L  0x10D3
 
 // E1000 Register Definitions
 #define E1000_CTRL 0x0000     // Device Control
@@ -30,6 +32,9 @@ extern "C" {
 #define E1000_TDH 0x3810      // TX Descriptor Head
 #define E1000_TDT 0x3818      // TX Descriptor Tail
 #define E1000_TIDV 0x3820     // TX Interrupt Delay Value
+#define E1000_RXCSUM 0x5000
+#define E1000_RFCTL 0x5008
+#define E1000_MRQC 0x5818
 #define E1000_RA 0x5400       // Receive Address (MAC)
 
 // Control Register Bits

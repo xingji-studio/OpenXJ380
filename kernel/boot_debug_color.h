@@ -90,6 +90,7 @@ enum class Step : uint32_t
 
 #if DEVELOP_MODE_BOOT_DEBUG_COLOR == 1
 uint32_t reserved_height(const FrameBufferConfig &fbc);
+uint32_t show_failure(const FrameBufferConfig &fbc);
 void initialize(const FrameBufferConfig &fbc);
 void begin(const FrameBufferConfig &fbc, Step step);
 void returned(const FrameBufferConfig &fbc, Step step);
@@ -99,6 +100,11 @@ void skip(const FrameBufferConfig &fbc, Step first, Step last);
 void root_status(const char *phase, int error, uint64_t completed, uint64_t total);
 #else
 inline uint32_t reserved_height(const FrameBufferConfig &)
+{
+    return 0;
+}
+
+inline uint32_t show_failure(const FrameBufferConfig &)
 {
     return 0;
 }

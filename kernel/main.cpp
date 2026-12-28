@@ -1,8 +1,10 @@
 #include <net/xnet_provider.h>
+#include <diagnostics/clock_reads.h>
 #include "build_settings.h"
 #include "build_config.h"
 #include "boot_debug_color.h"
 #include <ahci/ahci.h>
+#include <apic/pvclock.h>
 #include <block_source.h>
 #include <usb_boot_diagnostics.h>
 #include <cpu/regio.h>
@@ -557,6 +559,7 @@ static void installer_boot_require(int result, const char *phase)
                                   unsigned(probe.interface_class), unsigned(probe.interface_subclass),
                                   unsigned(probe.interface_protocol), probe.request, probe.request_type,
                                   probe.opcode, probe.scsi_status);
+    boot_debug::root_status(phase, result, 0, 0);
     for (;;) __asm__ volatile("cli; hlt" ::: "memory");
 }
 
@@ -570,6 +573,7 @@ static void installer_check_mount(const char *path)
 
 extern "C" void KernelMain(const FrameBufferConfig &fbc, EFI_SYSTEM_TABLE &SystemTable, const void *BootConfigIn)
 {
+    init_serial();
     using BootStep = boot_debug::Step;
     boot_debug::initialize(fbc);
     boot_debug::skip(fbc, BootStep::BootLogo, BootStep::AudioRuntime);
@@ -588,6 +592,10 @@ extern "C" void KernelMain(const FrameBufferConfig &fbc, EFI_SYSTEM_TABLE &Syste
         memcpy(&g_kernel_boot_config.acpi_rsdp,
                (const unsigned char *)BootConfigIn + __builtin_offsetof(BOOT_CONFIG, acpi_rsdp),
                sizeof(g_kernel_boot_config.acpi_rsdp));
+    if ((g_kernel_boot_config.boot_flags & BOOT_FLAG_GOP_PROBE) != 0)
+        memcpy(&g_kernel_boot_config.gop_probe,
+               (const unsigned char *)BootConfigIn + __builtin_offsetof(BOOT_CONFIG, gop_probe),
+               sizeof(g_kernel_boot_config.gop_probe));
     BOOT_CONFIG &BootConfig = g_kernel_boot_config;
     boot_debug::returned(fbc, BootStep::BootConfig);
 
@@ -782,6 +790,10 @@ extern "C" void KernelMain(const FrameBufferConfig &fbc, EFI_SYSTEM_TABLE &Syste
     boot_debug::skip(fbc, BootStep::XhciWorkers);
 #endif
 
+#if CONFIG_PROFILE_CLOCK_READS
+    clock_read_profile_start();
+#endif
+
     const char *installer_failure_phase = "boot memory proof";
     bool installer_mode = false;
     if ((BootConfig.boot_flags & BOOT_FLAG_INSTALLER) != 0)
@@ -861,7 +873,8 @@ extern "C" void KernelMain(const FrameBufferConfig &fbc, EFI_SYSTEM_TABLE &Syste
     if (!installer_root_is_tmpfs_ready())
     {
         boot_debug::begin(fbc, BootStep::TmpFs);
-        tmpfs_setup();
+        int tmpfs_status = tmpfs_setup();
+        if (tmpfs_status) write_serial_fmt("tmpfs: boot mount setup failed: %d\n", tmpfs_status);
         boot_debug::returned(fbc, BootStep::TmpFs);
     }
     else
@@ -978,6 +991,7 @@ extern "C" void KernelMain(const FrameBufferConfig &fbc, EFI_SYSTEM_TABLE &Syste
             __atomic_load_n(&xsi->cpu_count, __ATOMIC_ACQUIRE))
             break;
     }
+    start_kvm_clock();
     boot_debug::returned(fbc, BootStep::SmpReady);
 
     boot_debug::begin(fbc, BootStep::Reaper);

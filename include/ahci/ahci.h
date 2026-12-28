@@ -234,6 +234,7 @@ struct hba_cmdt {
 #define HBA_DEV_FATAPI  (1 << 1)
 #define HBA_DEV_FFLUSH  (1 << 2)
 #define HBA_DEV_FFLUSH_EXT (1 << 3)
+#define HBA_DEV_FOPTICAL (1 << 4)
 
 struct hba_port;
 struct ahci_hba;

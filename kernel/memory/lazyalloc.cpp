@@ -108,7 +108,15 @@ errno_t lazy_tryalloc(pcb_t pcb, uint64_t address) {
         }
         // Initialize through HHDM before publishing a present user PTE.
         memset((void *)phys_to_virt(phys), 0, PAGE_SIZE);
-        page_map_to(pcb->pagedir, page_addr, phys, virt_page->pte_flags | PTE_FRAME_ALLOCATED);
+        // Table allocation can fail after the data frame was obtained. Keep
+        // the original reservation intact until a checked insertion succeeds.
+        if (!page_map_new_user_page(pcb->pagedir, page_addr, phys, virt_page->pte_flags | PTE_FRAME_ALLOCATED))
+        {
+            free_frames(phys, 1);
+            free(left);
+            free(right);
+            return -ENOMEM;
+        }
 
         if (left != NULL) {
             left->index     = queue_enqueue(pcb->virt_queue, left);

@@ -547,17 +547,19 @@ extern "C" void keyboard_usb_key_event(uint8_t usage, uint8_t value, uint8_t pre
 #else
     keyboard_prepare_fifo();
     bool key_pressed = pressed != 0;
+    // Keep the native modifier active until both physical HID keys are up.
+    const bool other_side = usage >= 0xe0 && usage <= 0xe7 && value && kb_usb_pressed_values[usage ^ 4] == value;
     if (value == KEY_SHIFT)
     {
-        kb_fifo.shift = key_pressed;
+        kb_fifo.shift = key_pressed || other_side;
     }
     else if (value == KEY_CTRL)
     {
-        kb_fifo.ctrl = key_pressed;
+        kb_fifo.ctrl = key_pressed || other_side;
     }
     else if (value == KEY_ALT)
     {
-        kb_fifo.alt = key_pressed;
+        kb_fifo.alt = key_pressed || other_side;
     }
     else if (usage == 0xe3 || usage == 0xe7)
     {
@@ -583,6 +585,7 @@ extern "C" void keyboard_usb_key_event(uint8_t usage, uint8_t value, uint8_t pre
         kb_usb_pressed_values[usage] = 0;
     }
 
+    if (other_side) event_value = 0;
     keyboard_dispatch_key_message(key_pressed ? MSG_KEYDOWN : MSG_KEYUP, event_value);
 
     OpenXJ380KeyboardInterruptInfo event = {};

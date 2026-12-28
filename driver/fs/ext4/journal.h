@@ -20,7 +20,7 @@ struct JournalTransaction
     void *context;
     bool (*read)(void *context, unsigned index, void *output);
     // Optional indexed lookup for a large recovery overlay. Mutable commits
-    // contain at most 64 images and may leave this callback null.
+    // contain at most 112 images and may leave this callback null.
     bool (*find)(void *context, uint64_t block, unsigned &index);
 };
 
@@ -39,13 +39,14 @@ struct JournalWorkspace
 {
     static constexpr unsigned kMaximumBlocks = 32768;
     static constexpr unsigned kIndexSlots = 65536;
+    static constexpr unsigned kMaximumTransferBlocks = 32;
     uint64_t mapping[kMaximumBlocks];
     JournalReplayBlock images[kMaximumBlocks];
     uint64_t targets[kMaximumBlocks];
     uint32_t index[kIndexSlots];
     uint16_t mapping_index[kIndexSlots];
-    // Bounded gather buffer for contiguous log/checkpoint requests (64 KiB max).
-    uint8_t transfer[16 * 4096];
+    // Bounded gather buffer for contiguous log/checkpoint requests (128 KiB max).
+    uint8_t transfer[kMaximumTransferBlocks * 4096];
 };
 
 struct JournalDevice
@@ -95,9 +96,17 @@ class Journal
 public:
     static constexpr unsigned kMaximumUpdates = 16;
     static constexpr unsigned kExtendedUpdates = 64;
+    // Mounted 4 KiB file growth can carry a full 384 KiB buffer plus metadata.
+    static constexpr unsigned kGrowthUpdates = 112;
     // Caller storage permits 32768 journal blocks; the allocator-free fallback
     // supports 4096 mapping blocks and sixteen recovery after-images.
     int open(const JournalDevice &device);
+    // Opt in only after open has checked the actual usable ring. Small
+    // journals and lower block sizes retain their original commit limit.
+    unsigned enable_extended_updates(bool large_growth = false);
+    // Only a clean, exclusively owned log can switch to two disjoint runs.
+    // A false result leaves the ordinary commit protocol in effect.
+    bool enable_alternating_log();
     int commit(const BlockUpdate *updates, unsigned count);
     int sync();
     // A guarded mount also validates an empty/stale recovery view before clear.
@@ -132,10 +141,22 @@ private:
     uint32_t sequence_;
     bool wide_;
     uint8_t checksum_version_;
+    bool alternating_;
+    bool compatibility_slot_ready_;
     uint32_t checksum_seed_;
     bool ready_;
     bool failed_;
-    bool checkpoint_clear_pending_;
+    // An on-disk anchor remains live until sync or the next durable commit.
+    // start_ tracks an active commit or recovery, not this completed one.
+    uint32_t checkpointed_start_;
+    static constexpr uint32_t kRunBlocks = kGrowthUpdates + 3;
+    // Bit n-1 identifies a durable, older commit header left at the slot
+    // for n images. Nonzero only with a deferred, checkpointed anchor.
+    struct CheckpointSlots
+    {
+        uint64_t words[2];
+    };
+    CheckpointSlots checkpointed_slots_;
 
     int fetch(uint64_t block, void *output);
     int store(uint64_t block, const void *input);
@@ -143,7 +164,9 @@ private:
     unsigned transfer_limit() const;
     int write_updates(const BlockUpdate *updates, unsigned count, bool log, uint8_t *single);
     int barrier();
-    int clear(bool defer = false);
+    int prepare_in_place(unsigned count, uint8_t *block, CheckpointSlots &retained);
+    int prepare_compatibility_slot(uint8_t *block);
+    int clear(const CheckpointSlots *retained_slots = nullptr);
     bool valid_target(uint64_t block) const;
     uint32_t advance(uint32_t block, unsigned count) const;
     static bool read_recovery_image(void *context, unsigned index, void *output);

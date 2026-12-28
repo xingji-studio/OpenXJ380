@@ -49,8 +49,8 @@ struct SmallFileCreate
 // place the large WriteSession or its workspace on a kernel/interrupt stack.
 struct WriteWorkspace
 {
-    uint8_t blocks[Journal::kExtendedUpdates][4096];
-    BlockUpdate updates[Journal::kExtendedUpdates];
+    uint8_t blocks[Journal::kGrowthUpdates][4096];
+    BlockUpdate updates[Journal::kGrowthUpdates];
     AttributeChange attribute_changes[Journal::kExtendedUpdates];
     SmallFileCreate small_files[SmallFileCreate::kMaximumFiles];
     uint32_t small_inodes[SmallFileCreate::kMaximumFiles];
@@ -60,8 +60,10 @@ struct WriteWorkspace
 };
 
 // Bounded journaled mutations. Ordinary transactions have sixteen complete
-// after-images; a fresh 4 KiB importer may explicitly opt into sixty-four
-// after-images; a large pwrite may commit a prefix and report partial progress.
+// after-images. A fresh 4 KiB importer can opt into sixty-four for all
+// operations. A mounted filesystem can opt into 64 for pwrite and 112 for
+// file growth, subject to the usable journal length.
+// A large pwrite may commit a prefix and report partial progress.
 // Mapping nodes, allocation metadata, file bytes and inode changes share the
 // same transaction. Caller-owned storage must remain in task/heap context.
 class WriteSession
@@ -77,6 +79,7 @@ public:
     int open(const WriteDevice &device, WriteWorkspace &workspace,
              InitialValidator validator = nullptr, void *validator_context = nullptr,
              const WriteStorage *storage = nullptr, unsigned maximum_updates = Journal::kMaximumUpdates);
+    void enable_large_writes();
     int pwrite(uint32_t number, uint64_t offset, const void *data, Size length,
                uint64_t timestamp_seconds, Size &completed);
     int truncate(uint32_t number, uint64_t size, uint64_t timestamp_seconds);
@@ -175,8 +178,10 @@ private:
     uint32_t bitmap_group_;
     uint32_t first_inode_;
     bool verifying_journal_;
-    uint64_t tx_blocks_[Journal::kExtendedUpdates];
+    uint64_t tx_blocks_[Journal::kGrowthUpdates];
     unsigned tx_capacity_;
+    unsigned write_capacity_;
+    unsigned tx_limit_;
     unsigned tx_count_;
     uint8_t inline_dirty_[128];
     uint8_t *tx_dirty_;
@@ -225,11 +230,12 @@ private:
                             uint16_t depth, uint64_t lower, uint64_t upper, uint64_t &blocks);
     int validate_indirect_node(const Volume &after, uint64_t block, unsigned depth, uint64_t &blocks);
     int claim_mapping_block(const Volume &after, uint64_t block);
-    bool protected_block(uint64_t block) const;
+    int claim_mapping_extent(const Volume &after, uint64_t block, uint32_t count);
+    bool protected_block(uint64_t block, uint32_t count = 1) const;
     int tx_create(uint32_t parent, const char *name, uint16_t mode, uint32_t uid, uint32_t gid,
                   uint64_t seconds, uint32_t &number, uint8_t *&raw);
     int tx_set_attributes(uint32_t number, const AttributeUpdate &update, uint64_t seconds);
-    int tx_begin();
+    int tx_begin(unsigned write_limit = 0);
     void tx_cancel();
     int tx_edit(uint64_t block, uint8_t *&data, bool zero = false);
     int tx_read(uint64_t block, uint8_t *output);
@@ -286,7 +292,7 @@ private:
     static bool bit_set(Bitmap &, uint64_t bit, bool value = true);
     static void bit_clear(Bitmap &);
     static bool bit_next(const Bitmap &, uint64_t first, uint64_t &found);
-    const MetadataRange *metadata_range(uint64_t block) const;
+    const MetadataRange *metadata_range(uint64_t block, uint32_t count = 1) const;
     int check_writable_super();
     int build_layout(bool refresh = false);
     int add_metadata(uint64_t first, uint64_t count, uint32_t inode_group = 0xffffffffU);

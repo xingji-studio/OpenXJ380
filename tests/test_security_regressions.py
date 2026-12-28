@@ -30,5 +30,13 @@ class PartitionBoundsSecurityTests(unittest.TestCase):
         self.assertIn("partition_lba_range_is_valid(starting_lba, ending_lba", source)
 
 
+class NetworkConfigurationSecurityTests(unittest.TestCase):
+    def test_network_profiles_are_not_application_readable(self):
+        source = (ROOT / "kernel" / "user" / "permissions.cpp").read_text(encoding="utf-8")
+
+        self.assertIn("static bool network_store_path(const char *path, bool ancestors)", source)
+        self.assertIn("if (network_store_path(path, false) && (read || write)) return false;", source)
+
+
 if __name__ == "__main__":
     unittest.main()

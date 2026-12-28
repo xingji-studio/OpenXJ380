@@ -669,11 +669,8 @@ int WriteSession::validate_extent_node(const Volume &after, const Inode &inode, 
             uint64_t physical = extent_block(entry);
             if (!length || start + length > upper || physical >= after.blocks_ || length > after.blocks_ - physical)
                 return -EUCLEAN;
-            for (uint32_t j = 0; j < length; ++j)
-            {
-                int error = claim_mapping_block(after, physical + j);
-                if (error) return error;
-            }
+            int error = claim_mapping_extent(after, physical, length);
+            if (error) return error;
             blocks += length;
             previous_end = start + length;
         }

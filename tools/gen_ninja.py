@@ -176,14 +176,49 @@ def rust_target_libs(rustc: str, target: str) -> list[Path]:
     return libs
 
 
+def nodebug_mode() -> bool:
+    """Return whether this build should omit compiler debug information."""
+    return os.environ.get("XJ380_NODEBUG_MODE") == "1"
+
+
+def optimized_build() -> bool:
+    """Return whether a release mode should force optimization level 2."""
+    return nodebug_mode() or os.environ.get("XJ380_FINAL_RELEASE_MODE") == "1"
+
+
+def opt_level() -> str:
+    """Resolve the selected C/C++ and Rust optimization level."""
+    return "2" if optimized_build() else os.environ.get("OPT_LEVEL", "2")
+
+
 def opt_flag() -> str:
-    """Translate OPT_LEVEL into the C/C++ optimization flag family."""
-    return "-O" + os.environ.get("OPT_LEVEL", "2")
+    """Translate the selected optimization level into a compiler flag."""
+    return "-O" + opt_level()
+
+
+def debug_flag() -> str:
+    """Return the compiler debug flag selected by the build mode."""
+    return "" if nodebug_mode() else "-g"
+
+
+def rust_debug_flags() -> str:
+    """Return the rustc debug-info setting selected by the build mode."""
+    return "-C debuginfo=0" if nodebug_mode() else "-C debuginfo=2"
+
+
+def mode_opt_flag() -> str:
+    """Add optimization to targets that otherwise use the compiler default."""
+    return "-O2" if optimized_build() else ""
+
+
+def host_opt_flag() -> str:
+    """Preserve host-tool defaults unless a release mode is explicitly enabled."""
+    return "-O2" if optimized_build() else "-O0"
 
 
 def rust_opt_flag() -> str:
     """Translate OPT_LEVEL into the rustc optimization flag family."""
-    return "-C opt-level=" + os.environ.get("OPT_LEVEL", "2")
+    return "-C opt-level=" + opt_level()
 
 
 def c_diagnostic_color_flag() -> str:
@@ -358,10 +393,12 @@ def root_objects(
         objs.append(obj)
     for src in cpp_files:
         obj = Path("out") / src.relative_to(ROOT).with_suffix(".o")
-        auth_flags = {"cpp_flags": "$CPP_FLAGS -I./include/auth_compat -I./third_party/mbedtls-src/include -DMBEDTLS_CONFIG_FILE='\"user/auth_mbedtls_config.h\"'"} if src.name == "auth_crypto.cpp" else None
+        cpp_flags = {"cpp_flags": "$CPP_FLAGS -I./include/auth_compat -I./third_party/mbedtls-src/include -DMBEDTLS_CONFIG_FILE='\"user/auth_mbedtls_config.h\"'"} if src.name == "auth_crypto.cpp" else None
         if src.parent.as_posix().endswith("/driver/acpi"):
-            auth_flags = {"cpp_flags": "$CPP_FLAGS $UACPI_FLAGS"}
-        n.build(obj, "root_cxx", src, implicit=[settings, config], variables=auth_flags)
+            cpp_flags = {"cpp_flags": "$CPP_FLAGS $UACPI_FLAGS"}
+        if src == ROOT / "kernel/gpu_platform.cpp":
+            cpp_flags = {"cpp_flags": "$CPP_FLAGS -I./kmod/gpu/include"}
+        n.build(obj, "root_cxx", src, implicit=[settings, config], variables=cpp_flags)
         objs.append(obj)
     return objs
 
@@ -471,6 +508,7 @@ def main() -> None:
     # Environment knobs keep the same defaults as the historical build.
     builtin_xhci = os.environ.get("BUILTIN_XHCI", "1") == "1"
     cpp_extra = " -DXHCI_BUILTIN" if builtin_xhci else ""
+    enable_gpu = os.environ.get("GPU_MODULE", "1") == "1"
     host_gcc = os.environ.get("HOST_GCC", "gcc")
     host_gcc_triple = cmd_output([host_gcc, "-dumpmachine"])
     rust_target = os.environ.get("RUST_TARGET", "x86_64-unknown-none")
@@ -514,7 +552,10 @@ def main() -> None:
         asm_files.extend(find_files(base, (".S",)))
         c_files.extend(find_files(base, (".c",)))
         cpp_files.extend(find_files(base, (".cpp",)))
-    cpp_files = [p for p in cpp_files if p != ROOT / "kernel/stress.cpp"]
+    excluded_cpp = {ROOT / "kernel/stress.cpp"}
+    if not enable_gpu:
+        excluded_cpp.add(ROOT / "kernel/gpu_platform.cpp")
+    cpp_files = [path for path in cpp_files if path not in excluded_cpp]
     if builtin_xhci:
         cpp_files.extend(ROOT / "kmod/xhci" / name for name in kernel_modules.XHCI_SOURCES)
     xapi_sources = [
@@ -523,6 +564,7 @@ def main() -> None:
         ROOT / "user/xapi/installer_native.cpp",
     ]
     n.var("BUILTIN_XHCI", "1" if builtin_xhci else "0")
+    n.var("gpu_module", "1" if enable_gpu else "0")
     n.var("ROOT_SOURCE_DIRS", " ".join(root_source_roots))
     n.var_list("NASM_FILES", nasm_files)
     n.var_list("ASM_FILES", asm_files)
@@ -542,18 +584,25 @@ def main() -> None:
     n.comment("FLAGS - canonical compile and link options")
     n.var("UACPI_FLAGS", "-I./third_party/uacpi/include -I./driver/acpi "
           "-DUACPI_OVERRIDE_TYPES -DUACPI_DEFAULT_LOOP_TIMEOUT_SECONDS=5")
-    n.var("OPT_LEVEL", os.environ.get("OPT_LEVEL", "2"))
+    n.var("OPT_LEVEL", opt_level())
     n.var("OPT_FLAG", "-O$OPT_LEVEL")
+    n.var("MODE_OPT_FLAG", mode_opt_flag())
+    n.var("HOST_OPT_FLAG", host_opt_flag())
+    n.var("DEBUG_FLAG", debug_flag())
+    release_edition = (os.environ.get("XJ380_FINAL_RELEASE_MODE") == "1" or
+                       os.environ.get("CONFIG_BUILD_EDITION_RELEASE") == "1")
+    n.var("EDITION_FLAGS", "-DCONFIG_BUILD_EDITION_RELEASE" if release_edition else "")
+    n.var("RUST_DEBUG_FLAGS", rust_debug_flags())
     n.var("RUST_OPT_FLAG", "-C opt-level=$OPT_LEVEL")
     n.var("DIAGNOSTIC_COLOR", c_diagnostic_color_flag())
     n.var("RUST_DIAGNOSTIC_COLOR", rust_diagnostic_color_flag())
     n.var("NASM_FLAGS", "-f elf64 -DX86_64_TARGET -DUEFI")
-    n.var("ASM_FLAGS", "$DIAGNOSTIC_COLOR $OPT_FLAG -g -mno-red-zone -mstackrealign -nostdlib -ffreestanding -fno-builtin -m64 -fno-stack-protector -fno-exceptions -fno-strict-aliasing -mno-80387 -MMD -MP")
-    n.var("C_FLAGS", "$DIAGNOSTIC_COLOR $OPT_FLAG -g -mno-red-zone -mstackrealign -nostdlib -ffreestanding -fno-builtin -m64 -fno-stack-protector -fno-exceptions -fno-strict-aliasing -std=c11 -fshort-wchar -nostdinc -mno-80387 -I./include -MMD -MP")
-    n.var("CPP_FLAGS", "$DIAGNOSTIC_COLOR $OPT_FLAG -g -mno-red-zone -mstackrealign -nostdlib -ffreestanding -fno-builtin -m64 -fno-stack-protector -fno-exceptions -fno-strict-aliasing -fno-rtti -std=gnu++17 -fshort-wchar -nostdinc -fno-use-cxa-atexit -fno-threadsafe-statics -mno-80387 -Wno-int-to-pointer-cast -Wno-macro-redefined -Wno-c11-extensions -Wno-c99-extensions -Wno-gnu-statement-expression-from-macro-expansion -I./include -Wno-writable-strings -Wno-c++11-narrowing -MMD -MP" + cpp_extra)
-    n.var("BOOT_C_FLAGS", "$DIAGNOSTIC_COLOR -g -I ./boot/include -Wextra -e efi_main -nostdinc -nostdlib -fno-builtin -Wl,--subsystem,10 -fshort-wchar")
-    n.var("USER_CFLAGS", "$DIAGNOSTIC_COLOR $OPT_FLAG -Wall -g -ffreestanding -fno-builtin -m64 -mstackrealign -std=c++11 -fno-stack-protector -fno-exceptions -fno-strict-aliasing -fshort-wchar -nostdinc -I ./user/xapi/include -I ./include -Wno-write-strings -MMD -MP")
-    n.var("RUST_FLAGS", "$RUST_DIAGNOSTIC_COLOR --edition=2024 --target $rust_target --emit=obj --crate-type lib -C panic=abort -C no-redzone=yes $RUST_OPT_FLAG -C debuginfo=2 -C overflow-checks=off")
+    n.var("ASM_FLAGS", "$DIAGNOSTIC_COLOR $OPT_FLAG $DEBUG_FLAG -mno-red-zone -mstackrealign -nostdlib -ffreestanding -fno-builtin -m64 -fno-stack-protector -fno-exceptions -fno-strict-aliasing -mno-80387 -MMD -MP")
+    n.var("C_FLAGS", "$DIAGNOSTIC_COLOR $OPT_FLAG $DEBUG_FLAG -mno-red-zone -mstackrealign -nostdlib -ffreestanding -fno-builtin -m64 -fno-stack-protector -fno-exceptions -fno-strict-aliasing -std=c11 -fshort-wchar -nostdinc -mno-80387 -I./include -MMD -MP $EDITION_FLAGS")
+    n.var("CPP_FLAGS", "$DIAGNOSTIC_COLOR $OPT_FLAG $DEBUG_FLAG -mno-red-zone -mstackrealign -nostdlib -ffreestanding -fno-builtin -m64 -fno-stack-protector -fno-exceptions -fno-strict-aliasing -fno-rtti -std=gnu++17 -fshort-wchar -nostdinc -fno-use-cxa-atexit -fno-threadsafe-statics -mno-80387 -Wno-int-to-pointer-cast -Wno-macro-redefined -Wno-c11-extensions -Wno-c99-extensions -Wno-gnu-statement-expression-from-macro-expansion -I./include -Wno-writable-strings -Wno-c++11-narrowing -MMD -MP" + cpp_extra + " $EDITION_FLAGS")
+    n.var("BOOT_C_FLAGS", "$DIAGNOSTIC_COLOR $MODE_OPT_FLAG $DEBUG_FLAG -I ./boot/include -Wextra -e efi_main -nostdinc -nostdlib -fno-builtin -Wl,--subsystem,10 -fshort-wchar $EDITION_FLAGS")
+    n.var("USER_CFLAGS", "$DIAGNOSTIC_COLOR $OPT_FLAG $DEBUG_FLAG -Wall -ffreestanding -fno-builtin -m64 -mstackrealign -std=c++11 -fno-stack-protector -fno-exceptions -fno-strict-aliasing -fshort-wchar -nostdinc -I ./user/xapi/include -I ./include -Wno-write-strings -MMD -MP")
+    n.var("RUST_FLAGS", "$RUST_DIAGNOSTIC_COLOR --edition=2024 --target $rust_target --emit=obj --crate-type lib -C panic=abort -C no-redzone=yes $RUST_OPT_FLAG $RUST_DEBUG_FLAGS -C overflow-checks=off")
     kernel_modules.emit_rules(n, ".", log_desc)
     n.var("opt", "$OPT_FLAG")
     n.var("rust_opt", "$RUST_OPT_FLAG")
@@ -605,19 +654,19 @@ def main() -> None:
     n.rule("user_cxx_custom", "mkdir -p $$(dirname $out) && $user_cxx $cflags -MF $out.d -c $in -o $out", log_desc("CXX", "$in -> $out"), depfile="$out.d")
     n.rule("user_cc_custom", "mkdir -p $$(dirname $out) && $user_cc $cflags -MF $out.d -c $in -o $out", log_desc("CC", "$in -> $out"), depfile="$out.d")
     n.rule("rust_user", "mkdir -p $$(dirname $out) && $rustc $rust_user_flags $in -o $out", log_desc("RUST", "$in -> $out"))
-    n.rule("xapi_cxx", "mkdir -p $$(dirname $out) && $user_cxx $diagnostic_color $opt -Wall -g -ffreestanding -fno-builtin -m64 -mstackrealign -std=c++11 -fno-stack-protector -fno-strict-aliasing -fshort-wchar -nostdinc -I ./user/xapi/include -Wno-write-strings -MMD -MP -MF $out.d -c $in -o $out", log_desc("CXX", "$in"), depfile="$out.d")
-    n.rule("xapi_as", "mkdir -p $$(dirname $out) && $user_cc $diagnostic_color $opt -Wall -g -ffreestanding -fno-builtin -m64 -mstackrealign -std=c++11 -fno-stack-protector -fno-strict-aliasing -fshort-wchar -nostdinc -I ./user/xapi/include -Wno-write-strings -MMD -MP -MF $out.d -c $in -o $out", log_desc("ASM", "$in"), depfile="$out.d")
-    n.rule("xapi_head", "mkdir -p $$(dirname $out) && $user_cc $diagnostic_color $opt -Wall -g -ffreestanding -fno-builtin -m64 -mstackrealign -std=c++11 -fno-stack-protector -fno-strict-aliasing -fshort-wchar -nostdinc -I ./user/xapi/include -Wno-write-strings -MMD -MP -MF $out.d -c $in -o $out", log_desc("CXX", "start.cpp"), depfile="$out.d")
-    n.rule("xapi_headcon", "mkdir -p $$(dirname $out) && $user_cc $diagnostic_color $opt -Wall -g -ffreestanding -fno-builtin -m64 -mstackrealign -std=c++11 -fno-stack-protector -fno-strict-aliasing -fshort-wchar -nostdinc -I ./user/xapi/include -Wno-write-strings -MMD -MP -MF $out.d -c $in -o $out", log_desc("CXX", "constart.cpp"), depfile="$out.d")
+    n.rule("xapi_cxx", "mkdir -p $$(dirname $out) && $user_cxx $diagnostic_color $opt $DEBUG_FLAG -Wall -ffreestanding -fno-builtin -m64 -mstackrealign -std=c++11 -fno-stack-protector -fno-strict-aliasing -fshort-wchar -nostdinc -I ./user/xapi/include -Wno-write-strings -MMD -MP -MF $out.d -c $in -o $out", log_desc("CXX", "$in"), depfile="$out.d")
+    n.rule("xapi_as", "mkdir -p $$(dirname $out) && $user_cc $diagnostic_color $opt $DEBUG_FLAG -Wall -ffreestanding -fno-builtin -m64 -mstackrealign -std=c++11 -fno-stack-protector -fno-strict-aliasing -fshort-wchar -nostdinc -I ./user/xapi/include -Wno-write-strings -MMD -MP -MF $out.d -c $in -o $out", log_desc("ASM", "$in"), depfile="$out.d")
+    n.rule("xapi_head", "mkdir -p $$(dirname $out) && $user_cc $diagnostic_color $opt $DEBUG_FLAG -Wall -ffreestanding -fno-builtin -m64 -mstackrealign -std=c++11 -fno-stack-protector -fno-strict-aliasing -fshort-wchar -nostdinc -I ./user/xapi/include -Wno-write-strings -MMD -MP -MF $out.d -c $in -o $out", log_desc("CXX", "start.cpp"), depfile="$out.d")
+    n.rule("xapi_headcon", "mkdir -p $$(dirname $out) && $user_cc $diagnostic_color $opt $DEBUG_FLAG -Wall -ffreestanding -fno-builtin -m64 -mstackrealign -std=c++11 -fno-stack-protector -fno-strict-aliasing -fshort-wchar -nostdinc -I ./user/xapi/include -Wno-write-strings -MMD -MP -MF $out.d -c $in -o $out", log_desc("CXX", "constart.cpp"), depfile="$out.d")
     n.rule("user_ld", "$user_ld -Ttext=0x200000 $in -o $out", log_desc("LD", "$out"))
-    n.rule("host_cc", "mkdir -p $$(dirname $out) && $user_cc $diagnostic_color -O0 -g -Wall -Wextra $in -o $out", log_desc("HOSTLD", "$in"))
+    n.rule("host_cc", "mkdir -p $$(dirname $out) && $user_cc $diagnostic_color $HOST_OPT_FLAG $DEBUG_FLAG -Wall -Wextra $in -o $out", log_desc("HOSTLD", "$in"))
     n.rule(
         "package_compliance",
         "python3 tools/package_third_party.py --output out/compliance/third-party",
         log_desc("STAGE", "third-party compliance"),
         restat=True,
     )
-    n.rule("python_cmd", "python3 tools/ninja_build.py $cmd", "$desc")
+    n.rule("python_cmd", "GPU_MODULE=$gpu_module python3 tools/ninja_build.py $cmd", "$desc")
     n.rule("shell_cmd", "$cmd", "$desc")
 
     n.comment("MANIFEST - regenerate build.ninja before every normal Ninja execution")
@@ -629,6 +678,9 @@ def main() -> None:
         "THIRD_PARTY_NOTICES.md",
         *[str(path) for path in sorted(Path("licenses").rglob("*")) if path.is_file()],
     ]
+    if enable_gpu:
+        manifest_inputs.append(kernel_modules.GPU_MANIFEST)
+        manifest_inputs.extend(kernel_modules.GPU_SOURCE_ROOT / name for name in kernel_modules.GPU_LICENSE_FILES)
     # The manifest self-edge only tracks the generator itself.  The forced
     # preflight below checks hand-maintained graph-affecting inputs before every
     # normal build, without making source edits permanently dirty build.ninja.
@@ -701,7 +753,7 @@ def main() -> None:
     epf_rtld_module = importlib.util.module_from_spec(epf_rtld_spec)
     epf_rtld_spec.loader.exec_module(epf_rtld_module)
     epf_rtld_targets = epf_rtld_module.emit(n, ".")
-    kmod_targets = kernel_modules.emit(n)
+    kmod_targets = kernel_modules.emit(n, root=ROOT, enable_gpu=enable_gpu)
 
     n.comment("EPF - explicit native companion outputs; normal all/image targets retain their ELF paths")
     epf_converter = Path("tools/elf_to_epf.py")

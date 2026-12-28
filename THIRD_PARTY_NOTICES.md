@@ -11,6 +11,7 @@ generates a distributable bundle at `out/compliance/third-party`.
 | uACPI 7.0.0 | MIT | `third_party/uacpi/LICENSE`; unchanged sources and per-file hashes in `SOURCE.json` |
 | musl ELF definitions | MIT | `third_party/musl-elf` |
 | lwIP | BSD-style notices | compiled files under `kmod/netserver/lwip`; `licenses/lwip-notice-full.txt` |
+| Intel iwlwifi and OpenBSD iwm driver adaptations | BSD-3-Clause AND ISC | `kmod/wifi/NOTICE`; `kmod/wifi/NOTICE.iwm`; `kmod/wifi/upstream/SOURCE.json` |
 | FatFs | BSD-style permissive | `driver/fs/fatfs` |
 | Uinxed NTFS reader fragments | Apache-2.0 | `driver/fs/ntfs/PROVENANCE.md`; `SOURCE.json`; `REFERENCES.json`; retained `UINXED_LICENSE.txt` and `UINXED_NOTICE.txt` |
 | DiscUtils NTFS journal and recovery adaptations | MIT | `driver/fs/ntfs/REFERENCES.json`; retained `DISCUTILS_LICENSE.txt` and `DISCUTILS_NOTICE.txt` |

@@ -35,6 +35,7 @@ bool   serial_runtime_start();
 void   serial_task_quiescent_exit(struct thread_control_block *task);
 void   write_serial(char a);
 void   write_serial_string(const char *str);
+void   write_serial_xapi(const char *str);
 void   write_serial_dec(unsigned long long dec);
 void   write_serial_hex(unsigned long long hex);
 int    write_serial_fmt(const char *fmt, ...);

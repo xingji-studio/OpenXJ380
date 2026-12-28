@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "xwm.h"
+#include "../../include/ime_utf8.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -13,13 +14,15 @@ enum Atom
 {
     SurfaceId, WmSelection, Protocols, DeleteWindow, TakeFocus, Name, Utf8Name, Utf8,
     WmState, NetSupported, NetWmCheck, NetActive, NetState, NetMaxH, NetMaxV,
-    Hints, ChangeState, NetHidden, NetClose, NetFullscreen, NetClientList, MotifHints, NetMoveResize, AtomCount
+    Hints, ChangeState, NetHidden, NetClose, NetFullscreen, NetClientList, MotifHints, NetMoveResize,
+    TransientFor, NetWindowType, NetDialog, TextInput, AtomCount
 };
 constexpr const char *names[] = {"WL_SURFACE_ID", "WM_S0", "WM_PROTOCOLS", "WM_DELETE_WINDOW", "WM_TAKE_FOCUS",
     "WM_NAME", "_NET_WM_NAME", "UTF8_STRING", "WM_STATE", "_NET_SUPPORTED", "_NET_SUPPORTING_WM_CHECK",
     "_NET_ACTIVE_WINDOW", "_NET_WM_STATE", "_NET_WM_STATE_MAXIMIZED_HORZ", "_NET_WM_STATE_MAXIMIZED_VERT",
     "WM_HINTS", "WM_CHANGE_STATE", "_NET_WM_STATE_HIDDEN", "_NET_CLOSE_WINDOW", "_NET_WM_STATE_FULLSCREEN",
-    "_NET_CLIENT_LIST", "_MOTIF_WM_HINTS", "_NET_WM_MOVERESIZE"};
+    "_NET_CLIENT_LIST", "_MOTIF_WM_HINTS", "_NET_WM_MOVERESIZE",
+    "WM_TRANSIENT_FOR", "_NET_WM_WINDOW_TYPE", "_NET_WM_WINDOW_TYPE_DIALOG", "_XJ380_IME_V1"};
 uint16_t half(const void *p) { uint16_t n; memcpy(&n, p, 2); return n; }
 uint32_t word(const void *p) { uint32_t n; memcpy(&n, p, 4); return n; }
 void put16(void *p, uint16_t n) { memcpy(p, &n, 2); }
@@ -28,14 +31,19 @@ enum FullscreenRequest { NoFullscreenRequest, ToggleFullscreenRequest, EnterFull
 enum class Decoration : uint8_t { Pending, Native, Client };
 constexpr uint32_t motif_has_decorations = 1U << 1;
 constexpr uint32_t motif_decor_all = 1U, motif_decor_parts = 0x7e;
+constexpr uint32_t motif_decor_border = 1U << 1, motif_decor_resize_handles = 1U << 2;
 struct Window
 {
     uint32_t id, surface;
+    int16_t x, y;
     bool mapped, override_redirect, delete_window, take_focus, utf8_name, dirty;
     bool protocols_known, hints_known, accepts_input, focus_pending, close_pending;
     bool initial_state_known, maximized, minimized, activate_pending, fullscreen, listed;
+    bool type_known, transient_known, dialog, resize_border_only, managed_popup;
+    bool root_child, text_reply_available;
+    uint32_t transient_for;
     uint32_t activation_time, focus_time;
-    uint64_t map_order;
+    uint64_t map_order, parent_map_order;
     unsigned action;
     FullscreenRequest fullscreen_action;
     Decoration decoration;
@@ -58,6 +66,8 @@ struct Manager
     bool setup, composite_ready, initialized, usable, failed, fullscreen_supported;
     bool client_list_dirty;
     uint32_t active, timestamp;
+    TextInputUpdate text_update;
+    struct { uint32_t target, reply, surface, control; } text;
     uint64_t next_map_order;
     const char *message;
     Window windows[window_limit];
@@ -96,6 +106,49 @@ struct Manager
         for (auto &w : windows) if (w.id && w.surface == id) return &w;
         return nullptr;
     }
+    unsigned atom_limit() const { return text_update ? AtomCount : TextInput; }
+
+    bool text_target(const Window &window) const
+    {
+        return window.id && window.id == active && window.root_child && window.mapped && window.listed &&
+               window.surface && !window.minimized && !window.override_redirect && !window.managed_popup &&
+               (window.accepts_input || window.take_focus);
+    }
+
+    void clear_text_input()
+    {
+        if (!text.control) return;
+        uint32_t previous = text.surface;
+        text = {};
+        text_update(backend.context, previous, 0, 0, 0);
+    }
+
+    void withdraw_text_window(uint32_t id)
+    {
+        if (id == text.target || id == text.reply) clear_text_input();
+    }
+
+    void text_request(Window *window, const uint8_t *bytes)
+    {
+        uint32_t reply = word(bytes + 12), control = word(bytes + 16), enabled = word(bytes + 28);
+        if (!window || !reply || !control || enabled > 1) return;
+        if (text.control)
+        {
+            if (window->id != text.target || reply != text.reply || control != text.control) return;
+            if (!enabled) return clear_text_input();
+        }
+        if (!enabled || !text_target(*window)) return;
+        // GTK and the Chromium top level may use separate X connections.
+        // Bind one fresh, hidden root child to one focus lifetime. Never let
+        // a delayed enable reuse it after a focus switch or explicit disable.
+        Window *receiver = find(reply);
+        if (!receiver || !receiver->root_child || receiver->mapped || receiver->surface ||
+            (!text.control && !receiver->text_reply_available)) return;
+        receiver->text_reply_available = false;
+        text = {window->id, reply, window->surface, control};
+        text_update(backend.context, text.surface, control, int32_t(word(bytes + 20)), int32_t(word(bytes + 24)));
+    }
+
     bool simple(uint8_t opcode, uint32_t id)
     {
         uint8_t bytes[8] = {opcode}; put32(bytes + 4, id); return request(bytes, sizeof(bytes));
@@ -146,6 +199,8 @@ struct Manager
             if (atom == Protocols) entry_window->protocols_known = false;
             if (atom == Hints) entry_window->hints_known = false;
             if (atom == MotifHints) entry_window->decoration = Decoration::Pending;
+            if (atom == NetWindowType) entry_window->type_known = false;
+            if (atom == TransientFor) entry_window->transient_known = false;
         }
         // Coalesce repeated PropertyNotify while its bounded read is in flight.
         for (auto &entry : replies)
@@ -168,7 +223,7 @@ struct Manager
     }
     bool initialize()
     {
-        if (initialized || atom_count != AtomCount || !composite_ready) return true;
+        if (initialized || atom_count != atom_limit() || !composite_ready) return true;
         initialized = true;
         uint8_t attributes[16] = {2};
         put32(attributes + 4, root); put32(attributes + 8, 1U << 11);
@@ -206,7 +261,7 @@ struct Manager
         if (!root || !mask) return fail("invalid X11 resources");
         owner = base | (mask & (0U - mask));
         setup = true;
-        for (unsigned i = 0; i < AtomCount; ++i)
+        for (unsigned i = 0; i < atom_limit(); ++i)
         {
             uint8_t request_bytes[128] = {16};
             size_t length = strlen(names[i]); put16(request_bytes + 4, uint16_t(length));
@@ -238,7 +293,7 @@ struct Manager
         if (value.kind == Barrier) { usable = true; return true; }
         Window *window = find(value.window);
         if (!window) return true; // A window can disappear before its property reply.
-        if (value.detail == MotifHints &&
+        if ((value.detail == MotifHints || value.detail == NetWindowType || value.detail == TransientFor) &&
             (!window->mapped || !window->map_order || window->listed || window->override_redirect))
             return true;
         // A notification may arrive after GetProperty was processed but before
@@ -270,14 +325,26 @@ struct Manager
         else if (value.detail == MotifHints)
         {
             window->decoration = Decoration::Native;
+            window->resize_border_only = false;
             if (format == 32 && type == atoms[MotifHints] && count >= 3 && (word(bytes + 32) & motif_has_decorations))
             {
                 uint32_t requested = word(bytes + 40);
                 // ALL reverses the interpretation of the individual bits.
                 uint32_t effective = (requested & motif_decor_all) ? motif_decor_parts & ~requested : requested;
+                window->resize_border_only = effective == (motif_decor_border | motif_decor_resize_handles);
                 if (!effective) window->decoration = Decoration::Client;
             }
             window->dirty = true;
+        }
+        else if (value.detail == NetWindowType)
+        {
+            window->type_known = true;
+            window->dialog = type == 4 && format == 32 && count && word(bytes + 32) == atoms[NetDialog];
+        }
+        else if (value.detail == TransientFor)
+        {
+            window->transient_known = true;
+            window->transient_for = type == 33 && format == 32 && count == 1 ? word(bytes + 32) : 0;
         }
         else if (value.detail == NetState && window->mapped && !window->initial_state_known)
         {
@@ -345,6 +412,7 @@ struct Manager
             // stale focus targets or hide other BadMatch/setup/BadAccess errors.
             for (auto &entry : replies)
                 if (entry.used && entry.sequence == half(bytes + 2)) entry.used = false;
+            if (bytes[1] == 3) withdraw_text_window(word(bytes + 4)); // BadWindow, including a late SendEvent.
             return (initialized && (bytes[1] == 3 || bytes[1] == 9 || (bytes[1] == 8 && bytes[10] == 42))) ||
                    fail("X11 request rejected");
         }
@@ -353,6 +421,10 @@ struct Manager
             if (word(bytes + 4) != root || word(bytes + 8) == owner) return true;
             Window *window = find(word(bytes + 8), true);
             if (!window) return fail("X11 window limit reached");
+            if (!(bytes[0] & 128) && !window->root_child)
+                window->root_child = window->text_reply_available = true;
+            window->x = int16_t(half(bytes + 12));
+            window->y = int16_t(half(bytes + 14));
             window->override_redirect = bytes[22];
             return observe(*window);
         }
@@ -360,6 +432,8 @@ struct Manager
         {
             Window *window = find(word(bytes + 8));
             if (!window) return true;
+            withdraw_text_window(window->id);
+            window->text_reply_available = false;
             set_listed(*window, false);
             if (window->surface)
                 backend.window(backend.context, window->surface, window->title, false, window->decorated());
@@ -372,12 +446,14 @@ struct Manager
             else
             {
                 window->mapped = false; window->dirty = true; window->surface = 0;
-                window->map_order = 0;
+                window->map_order = window->parent_map_order = 0;
                 window->decoration = Decoration::Pending;
                 window->action = 0; window->focus_pending = window->close_pending = false;
                 window->fullscreen_action = NoFullscreenRequest; window->fullscreen = false;
                 window->activate_pending = false;
                 window->initial_state_known = false; window->maximized = window->minimized = false;
+                window->transient_for = 0;
+                window->dialog = window->resize_border_only = window->managed_popup = false;
                 uint32_t withdrawn[2] = {0, 0};
                 if (!property(window->id, atoms[WmState], atoms[WmState], 32, withdrawn, 2)) return false;
             }
@@ -389,23 +465,42 @@ struct Manager
             if (id == owner) return true;
             Window *window = find(id, true);
             if (!window) return fail("X11 window limit reached");
+            window->text_reply_available = false;
+            if (id == text.reply) clear_text_input();
             if (kind == 19)
             {
                 window->override_redirect = bytes[12];
+                if (window->override_redirect && id == text.target) clear_text_input();
                 // Wait for a server notification on the root. MapRequest
                 // can precede a failed map or a change in override-redirect.
                 if (!(bytes[0] & 128) && word(bytes + 4) == root && !window->map_order)
                 {
                     window->map_order = ++next_map_order;
-                    if (!window->override_redirect && !get_property(id, MotifHints)) return false;
+                    if (!window->override_redirect && (!get_property(id, MotifHints) ||
+                        !get_property(id, NetWindowType) || !get_property(id, TransientFor))) return false;
                 }
             }
             window->mapped = true; window->dirty = true;
             return observe(*window) && (kind != 20 || simple(8, id));
         }
+        if (kind == 21 && word(bytes + 12) != root) // ReparentNotify
+        {
+            Window *window = find(word(bytes + 8));
+            if (window)
+            {
+                withdraw_text_window(window->id);
+                window->root_child = window->text_reply_available = false;
+            }
+            return true;
+        }
         if (kind == 22) // ConfigureNotify
         {
             Window *window = find(word(bytes + 8));
+            if (window)
+            {
+                window->x = int16_t(half(bytes + 16));
+                window->y = int16_t(half(bytes + 18));
+            }
             if (window && backend.trace)
             {
                 // above-sibling occupies bytes 12–15 before the signed origin.
@@ -448,22 +543,31 @@ struct Manager
                 if (property_atom == atoms[atom]) return get_property(window->id, atom);
             if (window->mapped && !window->initial_state_known && property_atom == atoms[NetState])
                 return get_property(window->id, NetState);
-            // The native window's decoration stays fixed for one map. Refresh
-            // changes until the initial association is accepted by the backend.
-            if (window->mapped && window->map_order && !window->listed && !window->override_redirect &&
-                property_atom == atoms[MotifHints])
-                return get_property(window->id, MotifHints);
+            // Native decoration and focus policy stay fixed for one map.
+            if (window->mapped && window->map_order && !window->listed && !window->override_redirect)
+            {
+                const unsigned initial[] = {MotifHints, NetWindowType, TransientFor};
+                for (unsigned atom : initial)
+                    if (property_atom == atoms[atom]) return get_property(window->id, atom);
+            }
         }
         if (kind == 33 && bytes[1] == 32)
         {
             uint32_t message = word(bytes + 8);
             Window *window = find(word(bytes + 4), message == atoms[SurfaceId]);
+            if (text_update && message == atoms[TextInput])
+            {
+                text_request(window, bytes);
+                return true;
+            }
             if (message == atoms[SurfaceId])
             {
                 uint32_t id = word(bytes + 12);
                 if (!window || !id || id >= 4096) return fail("invalid Xwayland surface association");
                 Window *other = surface(id);
                 if (other && other != window) return fail("duplicate Xwayland surface association");
+                if (window->surface != id) withdraw_text_window(window->id);
+                window->text_reply_available = false;
                 window->surface = id; window->dirty = true;
             }
             else if (window && !window->override_redirect)
@@ -561,6 +665,7 @@ struct Manager
     bool set_focus(Window *window, uint32_t time)
     {
         for (auto &entry : windows) entry.focus_pending = false;
+        if (!window || window->id != active) clear_text_input();
         active = window ? window->id : 0;
         if (!property(root, atoms[NetActive], 33, 32, &active, 1)) return false;
         if (window)
@@ -596,7 +701,11 @@ struct Manager
             WindowAction action = WindowAction(window.action);
             window.action = 0;
             bool accepted = backend.window_action(backend.context, window.surface, action, actual);
-            if (accepted && action == Minimize) window.minimized = true;
+            if (accepted && action == Minimize)
+            {
+                withdraw_text_window(window.id);
+                window.minimized = true;
+            }
         }
         if (window.fullscreen_action)
         {
@@ -642,17 +751,72 @@ bool enable_fullscreen(Manager *manager)
     manager->fullscreen_supported = true;
     return true;
 }
-void destroy(Manager *manager) { free(manager); }
+
+bool enable_text_input(Manager *manager, TextInputUpdate update)
+{
+    if (!manager || !update || manager->failed || manager->setup || manager->used || manager->text_update) return false;
+    manager->text_update = update;
+    return true;
+}
+
+bool commit_text(Manager *manager, uint32_t surface, uint32_t control, uint32_t packed_utf8)
+{
+    if (!manager || manager->failed) return false;
+    const auto &text = manager->text;
+    if (!control || text.control != control || text.surface != surface) return true;
+    Window *window = manager->find(text.target);
+    Window *receiver = manager->find(text.reply);
+    if (!window || !manager->text_target(*window) || window->surface != surface ||
+        !receiver || !receiver->root_child || receiver->mapped || receiver->surface) return true;
+    const char *utf8 = reinterpret_cast<const char *>(&packed_utf8);
+    size_t length = ime_utf8_scalar_bytes(utf8, sizeof(packed_utf8));
+    if (!length || ime_utf8_pack(utf8, length) != packed_utf8) return true;
+    // SendEvent with NoEventMask addresses only the hidden window's creator.
+    uint8_t bytes[44] = {25};
+    put32(bytes + 4, text.reply);
+    bytes[12] = 33; bytes[13] = 32;
+    put32(bytes + 16, text.reply);
+    put32(bytes + 20, manager->atoms[TextInput]);
+    put32(bytes + 24, text.target);
+    put32(bytes + 28, control);
+    put32(bytes + 32, packed_utf8);
+    return manager->request(bytes, sizeof(bytes));
+}
+
+void destroy(Manager *manager)
+{
+    if (manager) manager->clear_text_input();
+    free(manager);
+}
 bool synchronize(Manager *manager)
 {
     if (!manager || manager->failed) return false;
     for (auto &window : manager->windows)
     {
         if (!window.id || !window.surface) continue;
-        if (window.mapped && !window.override_redirect && window.decoration == Decoration::Pending) continue;
+        // The backend may synchronously present an already committed Wayland
+        // frame. Resolve the role before creating (and possibly focusing) it.
+        if (window.mapped && !window.override_redirect && !window.listed)
+        {
+            if (window.decoration == Decoration::Pending || !window.type_known || !window.transient_known ||
+                (window.resize_border_only && (!window.hints_known || !window.protocols_known))) continue;
+            // Wine exposes resizable completion lists as managed dialogs with
+            // just a resize border. Cache the role for this mapping so a later
+            // WM_HINTS refresh cannot race a delayed first Wayland frame.
+            window.managed_popup = window.dialog && window.resize_border_only &&
+                                   !window.accepts_input && window.take_focus;
+        }
         if (window.dirty && manager->backend.window(manager->backend.context, window.surface, window.title,
                                                     window.mapped, window.decorated()))
         {
+            // Only a dialog that displaced its actual owner can return focus.
+            // Match the mapping as well as the XID, which may be reused.
+            if (window.mapped && !window.listed && !window.override_redirect && window.transient_for &&
+                window.transient_for == manager->active)
+            {
+                Window *owner = manager->find(window.transient_for);
+                if (owner && owner->listed) window.parent_map_order = owner->map_order;
+            }
             window.dirty = false;
             manager->set_listed(window, window.mapped && window.map_order && !window.override_redirect);
             if (window.initial_state_known && !manager->publish_state(window)) return false;
@@ -712,6 +876,31 @@ bool resize(Manager *manager, uint32_t surface, uint32_t width, uint32_t height)
     }
     return manager->configure(*window, width, height);
 }
+
+bool popup_offset(Manager *manager, uint32_t surface, uint32_t parent, int32_t &x, int32_t &y)
+{
+    if (!manager || !surface || !parent || surface == parent) return false;
+    Window *window = manager->surface(surface), *owner = manager->surface(parent);
+    if (!window || !window->mapped || !owner || !owner->mapped || manager->active != owner->id) return false;
+    if (!window->override_redirect && !(window->managed_popup && window->transient_for == owner->id)) return false;
+    x = int32_t(window->x) - owner->x;
+    y = int32_t(window->y) - owner->y;
+    return true;
+}
+
+bool restore_transient_parent(Manager *manager, uint32_t surface)
+{
+    if (!manager || !surface || !manager->backend.window_action) return false;
+    Window *dialog = manager->surface(surface);
+    if (!dialog || manager->active != dialog->id || !dialog->parent_map_order) return false;
+    Window *owner = manager->find(dialog->transient_for);
+    if (!owner || !owner->listed || owner->minimized || owner->map_order != dialog->parent_map_order) return false;
+    // The native activation generates its own focus event. Do not also
+    // synthesize WM_TAKE_FOCUS here or activate an unrelated background app.
+    WindowState actual = {};
+    return manager->backend.window_action(manager->backend.context, owner->surface, Activate, actual);
+}
+
 bool focus(Manager *manager, uint32_t surface)
 {
     if (!manager) return false;

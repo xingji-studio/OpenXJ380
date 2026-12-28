@@ -308,6 +308,13 @@ ENTRY(mouse_handler)
     xchgq %rax, (%rsp)
     jmp Err_Code
 
+ENTRY(tlb_shootdown_interrupt)
+    pushq $0
+    pushq %rax
+    leaq tlb_shootdown_handler(%rip), %rax
+    xchgq %rax, (%rsp)
+    jmp Err_Code
+
 ENTRY(hda_interrupt)
     pushq $0
     pushq %rax
@@ -317,7 +324,7 @@ ENTRY(hda_interrupt)
 
 .irp slot,0,1,2,3,4,5,6,7
 .Llevel_irq_\slot:
-    // The scheduler frame reserves zero for timer and software yield.
+    // The scheduler frame reserves zero for the LAPIC timer.
     pushq $0
     pushq $(\slot + 1)
     jmp scheduler_irq_entry
@@ -335,6 +342,11 @@ level_irq_entries:
 ENTRY(scheduler_reschedule_interrupt)
     pushq $0
     pushq $SCHEDULER_RESCHEDULE_VECTOR
+    jmp scheduler_irq_entry
+
+ENTRY(scheduler_yield_interrupt)
+    pushq $0
+    pushq $SCHEDULER_YIELD_VECTOR
     jmp scheduler_irq_entry
 
 ENTRY(sb16_interr)
@@ -389,10 +401,15 @@ ENTRY(syscall_handler)
     movq %r12, %rdi
     movq %gs:CPU_CURRENT_TASK, %rax
     movq THREAD_SYSCALL_USER_RSP(%rax), %rsi
+    // Keep the CPU pointer in KGSBASE in all preemptible code, just as on
+    // IRQ entry. Only the masked entry/return stubs dereference CPU-local GS.
+    swapgs
     call c_syscall_handler
     // Slow syscalls may enable IRQs after the entry image is complete. Mask
     // them again before restoring user FPU state and touching return scratch.
     cli
+    swapgs
+    lfence
     fxrstor64 (%rsp)
     movq %r12, %rsp
 

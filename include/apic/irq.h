@@ -1,6 +1,8 @@
 #pragma once
 
 #define SCHEDULER_RESCHEDULE_VECTOR 0xe1
+// Ring-zero software entry only. Never route an APIC interrupt here.
+#define SCHEDULER_YIELD_VECTOR 0xe2
 
 #ifndef __ASSEMBLER__
 #include <stdint.h>

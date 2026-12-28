@@ -47,11 +47,23 @@ Manager *create(const Backend &);
 // report actual native state and preserve the previous geometry/maximization.
 // Keeping this disabled omits the capability and ignores fullscreen requests.
 bool enable_fullscreen(Manager *);
+// Opt in before setup. Coordinates are relative to the top level, at the
+// bottom of the caret. A zero control withdraws the previous input context.
+using TextInputUpdate = void (*)(void *context, uint32_t surface, uint32_t control, int32_t x, int32_t y);
+bool enable_text_input(Manager *, TextInputUpdate update);
+// One little-endian UTF-8 scalar. Stale contexts and invalid text are dropped
+// without closing the shared Xwayland connection.
+bool commit_text(Manager *, uint32_t surface, uint32_t control, uint32_t packed_utf8);
 void destroy(Manager *);
 bool feed(Manager *, const void *, size_t);
 bool synchronize(Manager *);
 bool ready(const Manager *);
 bool resize(Manager *, uint32_t surface, uint32_t width, uint32_t height);
+// Resolve a non-activating popup relative to the focused surface. Both
+// positions are X root coordinates, independent of native window frames.
+bool popup_offset(Manager *, uint32_t surface, uint32_t parent, int32_t &x, int32_t &y);
+// Called only when the disappearing surface still owns the native keyboard.
+bool restore_transient_parent(Manager *, uint32_t surface);
 bool focus(Manager *, uint32_t surface);
 bool close(Manager *, uint32_t surface);
 const char *error(const Manager *);

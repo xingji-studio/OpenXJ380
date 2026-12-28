@@ -36,17 +36,109 @@ See [the package contract](INSTALLER_PACKAGES.md).
 
 - Writable sessions share a 128-entry clean read cache for home blocks and
   journal images in caller-owned workspace storage (512 KiB data maximum).
+  A 256-entry hint table speeds repeated lookups. Every hint must match both
+  a live slot and its full block number. Misses search the same 128 slots.
+  An inverse rank table updates only the part of the LRU order affected by
+  each access. The two tables and counters add 392 bytes per x86-64 workspace.
   Overlay after-images take priority; every attempted write invalidates its
-  affected cache blocks first. A cold read failure also blocks subsequent warm
+  affected cache blocks first. Successful home writes refill the cache.
+  Streaming log writes skip refill when the verified unique journal mapping
+  fills its entire physical span and the complete request lies inside that
+  span. A fragmented mapping retains the normal refill path.
+  A cold read failure also blocks subsequent warm
   cache reads and mutations. Large/cross-block reads retain direct backend I/O;
   explicit read-only mounts retain their existing uncached parser behavior.
+- After recovery and boot binding validation the writable system root may also
+  allocate 1,024 direct-mapped slots for aligned 4 KiB reads (4 MiB plus 8 KiB
+  of tags). A separate 4 KiB scratch page receives misses. A short read
+  leaves a colliding slot intact, and no cache fill copies from a potentially
+  writable user mapping. This keeps frequently read metadata across large
+  streaming writes.
+  The same allocation includes one 128 KiB window for extents ending in a
+  partial page. For sector-aligned requests larger than 4 KiB that fit, it
+  reads the final sector with the preceding full sectors into private storage.
+  A valid sector size of 512, 1024, 2048 or 4096 bytes and a rounded end within
+  the device are required. Other misses retain the original backend request.
+  A later multi-page read can reuse a fully covered subrange. Only requested
+  bytes from a successful fill are reusable. Padding and caller memory never
+  populate the window. Any nonempty write attempt drops it before submission.
+  Allocation failure leaves the transaction cache in service. The mount guard
+  serializes fills and invalidations. Every filesystem write invalidates all
+  overlapping pages before submission, even on a short write. Never issue raw
+  writes to a mounted volume. The mount lease prevents overlapping mounts but
+  cannot make out-of-band device writes coherent with filesystem caches.
+- The same root may cache repeated 1 MiB reads by exact device offset. The
+  first miss bypasses the cache. A repeat among the last 128 misses can
+  fill a private, contiguous frame range. Only a successful read publishes
+  the range. A hit copies the data into the caller's own mapping. The volume
+  still checks file size and extents, and live shared pages still take
+  precedence. Every attempted overlapping write invalidates the range first.
+  A stale admission hint can only trigger a new device read.
+  The limit is 64 ranges (64 MiB), allocated on demand with least-recently-used
+  replacement. Allocation failures fall back to direct reads. Growth requires
+  at least 512 MiB of free frames after the prospective allocation. Each
+  full-size read and every 128 smaller root I/O requests check for less than
+  512 MiB free or 30 seconds without a hit or fill. Either condition frees
+  the buffers. An idle system with no further I/O can retain them until the
+  next check or unmount. A failed mount keeps its existing quarantine rules.
 - Journal log-data, checkpoint and replay writes combine physically consecutive
-  blocks into requests of at most 16 blocks / 64 KiB, using an explicit backend
-  opt-in and a caller-owned gather buffer. Fragmented mappings split requests.
-  All six commit flush barriers, checksum/escape handling and pre-write recovery
-  validation are retained. No delayed dirty-cache writeback is introduced.
-  A synthetic 16-image contiguous commit drops from 37 write requests to seven;
-  that is a request-count result, not a hardware throughput measurement.
+  blocks using an explicit backend opt-in and a caller-owned gather buffer.
+  The standard session caps transfers at 16 blocks, including during replay.
+  Extended sessions may gather 32 blocks (128 KiB at 4 KiB per block). The
+  buffer costs 64 KiB more per heap workspace. Lower backend limits and
+  fragmented mappings split requests. Without opt-in, requests use one block.
+  A sealed descriptor may share the first request with adjacent log images.
+  Only the images are escaped and counted as payload. The descriptor and all
+  images still precede the pre-commit flush.
+  After a durable commit, the writer sorts up to 112 home block indices to
+  gather adjacent targets, leaving the descriptor and image order intact.
+  A synthetic 16-image contiguous commit drops from 37 write requests to seven.
+  Direct journal commits use six flush barriers by default. A WriteSession
+  can retain the replayable log after flushing the home checkpoint, saving
+  the final clear until sync, close or the next commit. An in-place commit
+  normally takes five barriers. Two 64-bit words track durable commit headers
+  at each image count. A shorter transaction leaves higher slots intact. A longer one
+  overwrites lower slots, removing them from the mask. When an older header
+  survives at the required slot, it already marks an incomplete tail. This
+  case takes four barriers, for the new anchor, log, commit and home
+  checkpoint. At each quarter of the sequence space, including wrap, only
+  the immediately preceding header survives in the mask. This keeps all
+  tracked headers within the signed sequence comparison range. Open, recovery
+  and sync discard the mask. Every unknown slot still requires a durable
+  zero before in-place log data. Before writing the anchor, the writer requires
+  room for a stop record after the commit so recovery never consumes the entire
+  ring. A request that would fill the ring returns `-E2BIG` without any I/O.
+  A failed device command still blocks further commits.
+- Ordinary 4 KiB VFS mounts with a clean journal, a 112-image capacity,
+  deferred clearing and multi-block transfers can alternate between two
+  disjoint 115-block runs at logical blocks 2 and 117. This requires
+  `s_first=1` and at least 231 usable log blocks. Smaller logs, active
+  checkpoints left by mount-time orphan cleanup and installer sessions
+  retain the in-place path. Both protocols use the same JBD2 reader.
+  The inactive run receives a descriptor, its images, a blank commit slot
+  and a separate blank scan terminator. After flushing these, the writer
+  publishes the new anchor and commit record and flushes both. They may
+  reach the device in either order. The old anchor can only replay the
+  previous, already checkpointed run. The new anchor sees a complete log
+  or an uncommitted tail. A third flush makes the home checkpoint durable.
+  Sync and close still publish an empty log.
+  Older writers use logical block 1. Check this slot once per session and
+  leave it blank. If an old descriptor extends beyond the first 512 bytes,
+  clear and flush its tail while retaining the old header. Only then clear
+  the header with the first prepared run. This extra one-time barrier lets
+  an older writer recover even if power fails during the transition and
+  again immediately after it republishes `s_start=1`.
+- During normal validation, reads of fields in the active transaction copy
+  only the requested range. The validator reuses its descriptor buffer to
+  hold one verified inode allocation bitmap and remembers the inode table
+  location for that group. This cache lasts for one immutable transaction
+  view. It still checks each allocation bit, inode checksum and directory
+  reference. Recovery uses the verified replay reader without this cache.
+  Free counts exclude bitmap padding, which must still be marked allocated.
+  Journal open rejects duplicate physical blocks. When the pinned block count
+  fills its physical span, the validator checks that span in bitmap ranges
+  split at group boundaries. Fragmented logs retain individual block checks.
+  Journal index blocks are always checked separately.
 - Tested filesystem blocks: 1/2/4 KiB. The fixed 128-block-group writer limit is
   removed: larger geometries use explicit caller-owned `WriteStorage`, sized
   from block, inode and group counts. Checked arena admission has a 256 MiB
@@ -68,11 +160,28 @@ See [the package contract](INSTALLER_PACKAGES.md).
   superblock flags select signedness. Unknown selectors or conflicting flags
   are refused before writes.
   Symlink text is limited to one filesystem block minus its terminating NUL.
-- Ordinary complete journal transactions contain at most 16 block after-images,
+- The default journal transaction contains at most 16 block after-images,
   including data, inode tables, bitmaps, group descriptors and the superblock.
-  Large writes may return a committed prefix; they are not atomic as a whole.
+  On writable VFS mounts, regular file writes can use up to 64 after-images
+  with 4 KiB blocks and at least 67 usable journal slots. At 115 usable slots,
+  writes extending a regular file can use up to 112 after-images. Both limits
+  reserve 16 slots for growth metadata, leaving 192 or 384 KiB of aligned
+  data per transaction. Overwrites within EOF, including sparse holes, keep
+  the 64-image ceiling. The extra 48 images and update descriptors cost
+  192 KiB plus 768 bytes per x86-64 writer workspace, including offline workspaces.
+  The writer retries a failed 96-block growth attempt at up to 48 then 32
+  data blocks when space or transaction capacity is insufficient. It retains
+  the eight-block low-space retry and the single-block fallback for oversized
+  transactions. Large writes may return a committed prefix. The 384 KiB
+  syscall buffer falls back to 128 or 64 KiB under memory pressure. User
+  copies retain their 128 KiB fault boundaries with the larger buffer.
+  For regular files on writable 4 KiB volumes, `stat` and `statx` recommend
+  8 KiB buffered I/O so that stdio can write two blocks in a single transaction.
+  This leaves `statfs` geometry, the VFS block size and 512-byte `st_blocks`
+  accounting unchanged. Other file types, read-only mounts and smaller
+  filesystem blocks retain their original preferred I/O size.
   Namespace operations commit once or fail before device writes when metadata
-  exceeds that budget. Truncate first tries one transaction, then uses a durable
+  exceeds the 16-image budget. Truncate first tries one transaction, then uses a durable
   final-size intent and traditional orphan chain for bounded tail reclamation.
   Last-link unlink and rename replacement atomically remove/replace the name and
   add the victim to that chain, then reclaim data, mapping blocks, xattrs and the
@@ -82,10 +191,11 @@ See [the package contract](INSTALLER_PACKAGES.md).
   mount refuses pending orphans. Malformed chains and still-named zero-link
   victims are refused before recovery writes.
   The fresh 4 KiB installer explicitly opts into 64 after-images and 128 KiB
-  data chunks using caller-owned heap workspace. Ordinary mutation admission
-  remains at 16 images; native recovery accepts the larger supported records.
-  Both profiles retain the same six commit flush barriers. Linux and native
-  recovery tests cover 17-, 33- and 64-image commits, including escaped data.
+  data chunks using caller-owned heap workspace. This also enables offline
+  batches. Native recovery accepts the larger supported records even when
+  the current session uses the default limit. Commit barriers and checkpoint
+  ordering are independent of the transaction size. Linux and native
+  recovery tests cover 17-, 33-, 64-, 65- and 112-image commits, including escaped data.
 - Growth may create sparse holes. Partial-block shrink/extension clears stale
   tail bytes; newly allocated blocks are initialized before publication.
 - An open file survives unlink or rename replacement with its inode identity and
@@ -132,6 +242,10 @@ makes fsync/unmount report an error; failed cleanup must not claim a clean disk.
 The VFS preserves callback errors, hides pending creations, rolls back failed
 cache entries, and retains managed mount references through lookup/unmount.
 Cached aliases receive updated inode metadata after successful mutations.
+Each mount groups its cached handles into 256 buckets by inode number. Metadata
+refresh and open-reference checks compare the full inode number within a bucket.
+Open orphans stay in their original bucket until release. Unmount and teardown
+visit every bucket under the existing operation guard.
 
 If a terminated task abandons the ext4 operation guard, lock recovery waits
 until the scheduler retains no current, selected or retired reference to that
@@ -401,6 +515,13 @@ have Linux-filesystem/EFI partition types. Labels and partition ordering are
 not selection criteria. A missing, wrong, duplicate or malformed binding fails
 closed: no other disk, FAT marker volume, ESP or label fallback is attempted.
 
+AHCI and IDE identify ATAPI CD/DVD drives by peripheral type 5. The kernel
+skips these drives during boot disk detection and partition scanning, then
+probes them for read-only ISO 9660 mounts after the root is mounted. A hybrid
+installer ISO can place a GPT header at byte 512 even though optical LBA 1
+starts at byte 2048. USB disks and unclassified devices still undergo normal
+partition checks regardless of sector size, read-only status or ISO contents.
+
 Before any flush, RECOVER write or recovery checkpoint, the native mount checks
 the filesystem UUID and `/system/kernel.krl` length/CRC32C. A dirty journal is
 validated using its complete surviving recovery overlay rather than untrusted
@@ -529,6 +650,7 @@ python3 -m unittest discover -s tests -p test_native_ext4_orphan_delete.py -v
 python3 -m unittest discover -s tests -p test_ext4_directory_hash.py -v
 python3 -m unittest discover -s tests -p test_native_ext4_directory_index.py -v
 python3 -m unittest discover -s tests -p test_ext4_cache_refresh.py -v
+python3 -m unittest discover -s tests -p test_ext4_stat.py -v
 python3 -m unittest discover -s tests -p test_fd_lifetime.py -v
 python3 -m unittest discover -s tests -p test_procfs_lifetime.py -v
 python3 -m unittest discover -s tests -p test_process_exit_lifetime.py -v
@@ -648,9 +770,13 @@ kernel stops after a real device flush makes a growth transaction's commit
 durable, before checkpointing it. Host SIGKILL leaves old home data and a pending
 journal. Linux replays one independent copy; the native driver cold-boots the
 original. Both recover the exact new bytes, sparse hole, size, uid/gid and mode,
-then finish with a clean filesystem and no pending orphan. These latest runs
-include the final root/user-syscall integration fixes. Injected stop hooks and
-temporary test ELFs are confined to disposable test fixtures.
+then finish with a clean filesystem and no pending orphan. With alternating
+runs, the fixture verifies the first post-sync anchor at logical block 2 and
+an empty block 1 on the interrupted disk. The test kernel reports the return
+value of filesystem cleanup synchronously through QEMU debugcon because
+firmware power-off can truncate queued serial output. Both controllers passed
+with `--accel kvm`. The default accelerator remains TCG. Injected stop hooks
+and temporary test ELFs are confined to disposable test fixtures.
 
 The clock/CREATE production hybrid GUI disk passed a 549-second AHCI OOBE/login session,
 seven file-manager launches, settings changes, ordinary text creation/rewrite and

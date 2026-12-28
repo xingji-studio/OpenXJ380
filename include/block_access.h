@@ -30,9 +30,14 @@ struct BlockAccessWindow
     uint64_t offset, bytes;
 };
 
+// Only a driver-confirmed optical drive is exempt from disk partition discovery.
+enum class BlockMediaType : uint8_t { Generic, Optical };
+
 // All tables are bounded and fail closed. Tokens name static slots, never
 // caller stack storage. Device registration must precede devfs publication.
-int block_access_register_whole(uint32_t device, uint64_t bytes, bool flush_supported = false);
+int block_access_register_whole(uint32_t device, uint64_t bytes, bool flush_supported = false,
+                                BlockMediaType media = BlockMediaType::Generic);
+bool block_access_is_optical(uint32_t device);
 int block_access_register_slice(uint32_t device, uint32_t parent, uint64_t offset, uint64_t bytes);
 int block_access_publish_device(uint32_t device, uint64_t generation);
 // Nonblocking recursive publication/deletion claim; no spin lock remains held

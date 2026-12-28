@@ -13,6 +13,7 @@ static spin_t getch_lock = SPIN_INIT;
 #include <stdint.h>
 #include <syscall/syscall.h>
 #include <task/pcb.h>
+#include <task/fs_context.h>
 #include <mm/frame.h>
 #include <pipe.h>
 #include <syscall/fd_lifetime.h>
@@ -297,8 +298,7 @@ bool init_notify_message(pcb_t process, uint64_t func)
         return false;
     }
 
-    tcb_t current = get_current_task();
-    char *cwd = current != NULL && current->str_cwd != NULL ? strdup(current->str_cwd) : strdup("/");
+    char *cwd = task_fs_cwd_path(get_current_task());
     if (cwd == NULL)
     {
         sys_close(pipefd[0], 0, 0, 0, 0, 0, NULL);
@@ -408,6 +408,20 @@ void do_message(uint64_t msg_type, uint64_t hData, uint64_t lData, MsgPrcor WinM
 {
     if (ime_filter_message(msg_type, lData, (uint64_t)WinMpf, ftask)) return;
     do_message_unfiltered(msg_type, hData, lData, WinMpf, ftask);
+}
+
+void do_wayland_key_message(uint64_t msg_type, uint64_t evdev_key, uint64_t modifiers,
+                            MsgPrcor WinMpf, tcb_t ftask)
+{
+    if ((msg_type != MSG_WAYLAND_KEYDOWN && msg_type != MSG_WAYLAND_KEYUP) || !evdev_key || evdev_key > 767 ||
+        ftask == NULL || ftask->parent_group == NULL || ftask->parent_group->xtttp_stc == NULL ||
+        WinMpf == NULL || ftask->message_pipe_write_fd < 0) return;
+    MessageInfoFormat message = {};
+    message.WinMpf = WinMpf;
+    message.msg_type = msg_type;
+    message.hData = evdev_key;
+    message.lData = modifiers;
+    message_report_failure_once(message_post_window(ftask, message));
 }
 
 void init_message()

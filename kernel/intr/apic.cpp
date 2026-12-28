@@ -1,10 +1,13 @@
 #include <apic/apic.h>
+#include <apic/pvclock.h>
 #include <apic/irq.h>
 #include <apic/madt.h>
 #include <cpu/lock.h>
 #include <cpu/msr.h>
+#include <cpu/regio.h>
 #include <pctable/idt.h>
 #include <proto.hpp>
+#include <smp/smp.h>
 
 APIC_INFO ApicInfo;
 static spin_t ioapic_lock = SPIN_INIT;
@@ -311,7 +314,8 @@ struct LapicClockSample
 
 static constexpr uint64_t LAPIC_CALIBRATION_WINDOW_NS = 10000000ULL;
 static constexpr uint64_t LAPIC_CALIBRATION_LIMIT_NS = 250000000ULL;
-static constexpr uint64_t LAPIC_TIMER_PERIOD_NS = 4000000ULL; // Preserve the existing 250Hz target.
+static constexpr uint64_t LAPIC_TIMER_PERIOD_NS = 4000000ULL; // Native 250 Hz.
+static constexpr uint64_t KVM_LAPIC_TIMER_PERIOD_NS = 250000ULL; // KVM 4 kHz.
 
 static bool sample_lapic_clock(LapicClockSample *sample)
 {
@@ -325,7 +329,8 @@ static bool sample_lapic_clock(LapicClockSample *sample)
 }
 
 static bool lapic_calibration_value(const LapicClockSample &start, const LapicClockSample &end,
-                                    uint32_t *initial, uint64_t *elapsed, uint64_t *uncertainty)
+                                    uint32_t *initial, uint64_t *elapsed, uint64_t *uncertainty,
+                                    uint64_t period_ns)
 {
     if (start.after < start.before || end.after < end.before || end.before < start.after ||
         end.after - start.before > LAPIC_CALIBRATION_LIMIT_NS || start.count == 0 || end.count == 0 ||
@@ -342,7 +347,7 @@ static bool lapic_calibration_value(const LapicClockSample &start, const LapicCl
     if (*elapsed < LAPIC_CALIBRATION_WINDOW_NS || *uncertainty > *elapsed / 10) return false;
     uint64_t ticks = (uint64_t)start.count - end.count;
     // u32 ticks * 4,000,000 fits in u64; no freestanding 128-bit division.
-    uint64_t value = (ticks * LAPIC_TIMER_PERIOD_NS + *elapsed / 2) / *elapsed;
+    uint64_t value = (ticks * period_ns + *elapsed / 2) / *elapsed;
     if (value == 0 || value > 0xffffffffULL) return false;
     *initial = (uint32_t)value;
     return true;
@@ -350,6 +355,7 @@ static bool lapic_calibration_value(const LapicClockSample &start, const LapicCl
 
 void init_lApic()
 {
+    const uint64_t period_ns = kvm_clock_supported() ? KVM_LAPIC_TIMER_PERIOD_NS : LAPIC_TIMER_PERIOD_NS;
     lapic_write(LAPIC_REG_SPURIOUS, 0xff | 1 << 8);
     lapic_write(LAPIC_REG_TIMER, 32); // 32为 ioapic 时钟中断向量
     lapic_write(LAPIC_REG_TIMER_DIV, 11);
@@ -385,7 +391,7 @@ void init_lApic()
             break;
         uint32_t initial;
         uint64_t elapsed, uncertainty;
-        if (!lapic_calibration_value(start, end, &initial, &elapsed, &uncertainty)) continue;
+        if (!lapic_calibration_value(start, end, &initial, &elapsed, &uncertainty, period_ns)) continue;
         // All durations are bounded above by 250ms before multiplication.
         uint64_t error_ppm = uncertainty * 1000000ULL / elapsed;
         if (error_ppm < best_error_ppm)
@@ -403,8 +409,9 @@ void init_lApic()
     }
     lapic_write(LAPIC_REG_TIMER, lapic_read(LAPIC_REG_TIMER) | 1 << 17);
     lapic_write(LAPIC_REG_TIMER_INITCNT, calibrated);
-    write_serial_fmt("APIC timer: cpu=%llu initial=%u target_hz=250 measured_ns=%llu uncertainty_ns=%llu\n",
-                     (unsigned long long)lapic_id(), (unsigned)calibrated, (unsigned long long)best_elapsed,
+    write_serial_fmt("APIC timer: cpu=%llu initial=%u target_hz=%u measured_ns=%llu uncertainty_ns=%llu\n",
+                     (unsigned long long)lapic_id(), (unsigned)calibrated, (unsigned)(1000000000ULL / period_ns),
+                     (unsigned long long)best_elapsed,
                      (unsigned long long)best_uncertainty);
 }
 
@@ -470,7 +477,43 @@ void init_apic(uint64_t MADT0)
     write_serial_string("APIC Initialize Success.\n");
 }
 
+// KVM MSR_KVM_EOI_EN points to a persistent, aligned word per vCPU.
+// Keep concurrently updated words on separate cache lines.
+struct alignas(64) KvmEoiSlot
+{
+    uint32_t word;
+    bool     registered;
+};
+
+static KvmEoiSlot kvm_eoi[MAX_CPU_NUM];
+static bool kvm_eoi_enabled;
+
+void prepare_kvm_eoi_cpu(size_t index)
+{
+    if (index >= MAX_CPU_NUM) return;
+    KvmEoiSlot &slot = kvm_eoi[index];
+    const uint64_t physical = page_virt_to_phys(reinterpret_cast<uint64_t>(&slot.word));
+    if (!physical || (physical & 3)) return;
+    __atomic_store_n(&slot.word, 0U, __ATOMIC_RELAXED);
+    __atomic_signal_fence(__ATOMIC_RELEASE);
+    wrmsr(0x4b564d04, physical | 1);
+    __atomic_store_n(&slot.registered, true, __ATOMIC_RELEASE);
+    __atomic_store_n(&kvm_eoi_enabled, true, __ATOMIC_RELEASE);
+}
+
 void send_eoi()
 {
+    // Never use another CPU's hint, including during AP startup or if a
+    // caller has enabled interrupts and can migrate. A normal EOI is legal
+    // even when KVM offers the optimization.
+    if (__atomic_load_n(&kvm_eoi_enabled, __ATOMIC_ACQUIRE) && !(get_rflags() & (1U << 9)))
+    {
+        const size_t index = try_local_cpu_index();
+        if (index < MAX_CPU_NUM && __atomic_load_n(&kvm_eoi[index].registered, __ATOMIC_ACQUIRE))
+        {
+            // KVM can revoke the hint at any time. Test and clear in one RMW.
+            if (__atomic_fetch_and(&kvm_eoi[index].word, ~1U, __ATOMIC_ACQ_REL) & 1U) return;
+        }
+    }
     lapic_write(0xb0, 0);
 }

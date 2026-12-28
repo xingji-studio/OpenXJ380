@@ -17,7 +17,7 @@
     },
     {
       "path": "crc32c.h",
-      "sha256": "8ba6e63b078d023e64fc7c2572412c0924baa24b1f5a8ede1e3d46049d2a59b7",
+      "sha256": "937e21061100cdb4f4d990d17088d07865a267eca19a1d07bcab89de28282519",
       "spdx": "Apache-2.0"
     },
     {
@@ -37,7 +37,7 @@
     },
     {
       "path": "ext4.cpp",
-      "sha256": "a65694c83abc48658c76af4724052965d344805bb61c1d03e95bf06376bc70e2",
+      "sha256": "c997e6d25da081db0eb59332b83dd1529bb0f89089c5872d93924bbfbf26b30d",
       "spdx": "Apache-2.0"
     },
     {
@@ -52,22 +52,22 @@
     },
     {
       "path": "io_cache.h",
-      "sha256": "4c3f66090bc0adaac60b9d3be6e979bf12910735ab7592de7a012041245f0b9e",
+      "sha256": "2da88222fc7e4b507b9b8fd25c7e042ac97ff0022d69f636f59f8cca91645e1a",
       "spdx": "Apache-2.0"
     },
     {
       "path": "journal.cpp",
-      "sha256": "7ec70125e9fef4a85a5c5617a30049b3d2df6156f7c0c4fabdbfd7ca733a50f3",
+      "sha256": "2f2cfd575d2c4e2f7e4b2d89adbc455bd65a2b5fd23c687d78363fc4116bd6c1",
       "spdx": "Apache-2.0"
     },
     {
       "path": "journal.h",
-      "sha256": "a35915adcd9f5ce46053d864a58ba221f1cfe44de77a85749b07e9b4c05fb133",
+      "sha256": "c2a9ab9907238b5a1217f77e813170ed8f29306c8e5a9efa0f191aba051532eb",
       "spdx": "Apache-2.0"
     },
     {
       "path": "mapping.cpp",
-      "sha256": "f7b70e5911af963ba2cba7e6abbd5cb8d1d4a9870421b2d76e84833537f8e10c",
+      "sha256": "a8187135d73408d37ce78d0b39992d31cea96d84957cd3e8fbc2d7386fa44e5d",
       "spdx": "Apache-2.0"
     },
     {
@@ -77,12 +77,12 @@
     },
     {
       "path": "native.cpp",
-      "sha256": "c46a4cf1bc4a1469677af947d1e625ae21c36abe04ec3ab15546e3847a82e19d",
+      "sha256": "e8adcc3c135f15efc61d9a47d3a40e46fe8f58ade4303a93e9421eea5927de08",
       "spdx": "Apache-2.0"
     },
     {
       "path": "native.h",
-      "sha256": "cfcb54f5faec61144699f7e543f520415d6ef99bdcca338df74e99fc15061b6c",
+      "sha256": "3e7a15c5544c0849d2c225092bb234076ec3c38c4bdaf0245fae70b5ae4c3b03",
       "spdx": "Apache-2.0"
     },
     {
@@ -97,17 +97,17 @@
     },
     {
       "path": "write.cpp",
-      "sha256": "851806a4529f862a7095b080fd6381b44d59f846b8972d9a5e913f0e328e1e11",
+      "sha256": "d7fa4670da4c2fa1889db9a51c1ff3df702c9f4638f87342ba221b4614a34e53",
       "spdx": "Apache-2.0"
     },
     {
       "path": "write.h",
-      "sha256": "be5074d22e48a04c03436c1e9fed9ee4de7c0c8dcba03ad38b27c4819fd78969",
+      "sha256": "1e3a31a37a27146eb7b98da0884040d95f2bad921d14742fd8590bdea3e32071",
       "spdx": "Apache-2.0"
     },
     {
       "path": "xattr.cpp",
-      "sha256": "d13bf26decc6082bdf3c7e7153b3cf98ef6bd0b359a31c0de2a25d0fe7a0906f",
+      "sha256": "630c19da1ff18fd2d260c07f284e083b4f5e5fba3f997010f7043c69c904f139",
       "spdx": "Apache-2.0"
     }
   ]

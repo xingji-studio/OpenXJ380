@@ -50,6 +50,8 @@ int    device_manager_init();
 int regist_device(const char *path, device_t vd);
 // Trusted drivers only: this declaration requires a real durable flush ioctl.
 int regist_durable_block_device(const char *path, device_t vd);
+// Built-in drivers call this only for identified read-only CD/DVD devices.
+int regist_optical_block_device(const char *path, device_t vd);
 // Register the physical interval before publishing a partition's devfs node.
 int regist_partition_device(const char *path, device_t vd, uint32_t parent, uint64_t offset);
 

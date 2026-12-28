@@ -202,6 +202,14 @@ void vfs_set_finalize_node(int fsid, vfs_finalize_node_t callback);
 // pinned. It returns a cached spelling, never a borrowed vnode/reference.
 typedef int (*vfs_name_lookup_t)(vfs_node_t, const char *, char *, size_t);
 void vfs_set_name_lookup(int fsid, vfs_name_lookup_t callback);
+// Optional caller view for a retained vnode. May run under the VFS child
+// lock: only immutable data or atomic loads, with no allocation or other
+// locks. Return a negative errno if hidden; a nonnegative result is visible.
+// A nonzero *number replaces the internal numeric spelling in returned paths.
+typedef int (*vfs_caller_view_t)(vfs_node_t, uint32_t *number);
+void vfs_set_caller_view(int fsid, vfs_caller_view_t callback);
+bool vfs_has_caller_view(vfs_node_t node);
+int vfs_check_caller_view(vfs_node_t node);
 // Bootstrap mount handoff only: caller exclusively owns this empty, unmounted
 // directory through backend close AND replacement/publication. No spin/backend
 // lock may be held. This is not a concurrent runtime mount reservation API.
@@ -374,6 +382,13 @@ vfs_node_t vfs_open_no_follow(const char *str);
 // Retained metadata lookup. Rejects pipe/PTY endpoints with EOPNOTSUPP before
 // opening or retaining them; release ordinary returned nodes with vfs_close.
 vfs_node_t vfs_open_metadata(const char *str, bool follow_final_symlink);
+// The caller retains root and base. Absolute paths start at root; a relative
+// base must be beneath it. Release the result with vfs_close. This lookup
+// accepts textual links only and never uses system aliases or cached targets.
+vfs_node_t vfs_open_scoped(vfs_node_t root, vfs_node_t base, const char *path, bool follow_final_symlink);
+// Caller holds the child lock. Deleted and retiring nodes cannot be used as
+// anchors, and nodes outside root return -EXDEV.
+int vfs_check_ancestry_locked(vfs_node_t root, vfs_node_t node);
 
 errno_t vfs_register_alias(const char *alias_path, const char *target_path);
 
@@ -394,6 +409,8 @@ errno_t vfs_ioctl(vfs_node_t device, size_t options, void *arg);
  * @return
  */
 size_t vfs_readlink(vfs_node_t node, char *buf, size_t bufsize);
+// Read the text of a link below root without invoking dynamic link callbacks.
+ssize_t vfs_readlink_scoped(vfs_node_t root, vfs_node_t node, char *buf, size_t bufsize);
 
 /**
  * 根据类型获取文件系统句柄
@@ -455,6 +472,8 @@ vfs_node_t get_rootdir();
 void       set_rootdir(vfs_node_t node);
 
 char *vfs_get_fullpath(vfs_node_t node);
+// Return an absolute path as seen from the held root; never expose its prefix.
+char *vfs_get_scoped_path(vfs_node_t root, vfs_node_t node);
 char *at_resolve_pathname(int dirfd, char *pathname);
 char *vfs_cwd_path_build(char *src); // 构建当前工作目录的路径
 bool  vfs_init();

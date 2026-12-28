@@ -8,7 +8,12 @@
 namespace {
 
 constexpr unsigned kDevices = 256, kLeases = 64, kTickets = 128;
-struct Registration { BlockExtent extent; bool valid, published, flush_supported; } devices[kDevices];
+struct Registration
+{
+    BlockExtent extent;
+    bool valid, published, flush_supported;
+    BlockMediaType media;
+} devices[kDevices];
 struct Access
 {
     BlockExtent extent;
@@ -151,7 +156,7 @@ static int claim(const BlockExtent &extent, bool exclusive, bool scan, BlockAcce
 
 } // namespace
 
-int block_access_register_whole(uint32_t device, uint64_t bytes, bool flush_supported)
+int block_access_register_whole(uint32_t device, uint64_t bytes, bool flush_supported, BlockMediaType media)
 {
     if (device >= kDevices || !bytes) return -EINVAL;
     Lock lock;
@@ -163,8 +168,16 @@ int block_access_register_whole(uint32_t device, uint64_t bytes, bool flush_supp
     }
     uint64_t generation = identity();
     if (!generation) return -EOVERFLOW;
-    devices[device] = {{device, device, generation, generation, 0, bytes}, true, false, flush_supported};
+    devices[device] = {{device, device, generation, generation, 0, bytes}, true, false, flush_supported, media};
     return 0;
+}
+
+bool block_access_is_optical(uint32_t device)
+{
+    Lock lock;
+    BlockExtent extent;
+    return resolve(device, 0, extent) && extent.device == extent.physical_device &&
+           devices[device].media == BlockMediaType::Optical;
 }
 
 int block_access_register_slice(uint32_t device, uint32_t parent, uint64_t offset, uint64_t bytes)
@@ -180,7 +193,7 @@ int block_access_register_slice(uint32_t device, uint32_t parent, uint64_t offse
     if (error) return error;
     extent.generation = identity();
     if (!extent.generation) return -EOVERFLOW;
-    devices[device] = {extent, true, false, false};
+    devices[device] = {extent, true, false, false, BlockMediaType::Generic};
     return 0;
 }
 

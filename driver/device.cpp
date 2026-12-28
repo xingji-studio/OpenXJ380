@@ -1,4 +1,5 @@
 #include "device.h"
+#include <device_inventory.h>
 #include "errno.h"
 #include "id_alloc.h"
 #include "krlibc.h"
@@ -169,8 +170,26 @@ static bool blk_user_buffer_valid(const void *buffer, size_t length) {
     return user_range_mapped(current->parent_group->pagedir, buffer, length);
 }
 
+static void publish_device_info(unsigned id, bool slice, BlockMediaType media)
+{
+    const auto &device = device_ctl[id];
+    XapiDeviceInfo info = {};
+    info.id = id;
+    if (device.type == DEVICE_BLOCK)
+    {
+        info.kind = slice ? XDEVICE_PARTITION : (media == BlockMediaType::Optical ? XDEVICE_OPTICAL : XDEVICE_DISK);
+        info.size_bytes = device.size;
+        info.sector_size = device.sector_size;
+    }
+    else
+        info.kind = device.type == DEVICE_FB ? XDEVICE_FRAMEBUFFER : XDEVICE_STREAM;
+    for (size_t i = 0; i < sizeof(device.drive_name) && device.drive_name[i]; ++i)
+        info.name[i] = device.drive_name[i];
+    inventory_publish(&device, &info);
+}
+
 static int register_device(const char *path, device_t vd, bool slice, uint32_t parent, uint64_t offset,
-                           bool flush_supported = false) {
+                           bool flush_supported = false, BlockMediaType media = BlockMediaType::Generic) {
     DeviceManagementGuard publication;
     if (!publication.ready()) return -EBUSY;
     int i = id_alloc(dev_allocator);
@@ -178,11 +197,12 @@ static int register_device(const char *path, device_t vd, bool slice, uint32_t p
     if (vd.type == DEVICE_BLOCK)
     {
         int error = slice ? block_access_register_slice(i, parent, offset, vd.size) :
-                            block_access_register_whole(i, vd.size, flush_supported);
+                            block_access_register_whole(i, vd.size, flush_supported, media);
         if (error) { id_free(dev_allocator, i); return error; }
     }
     device_ctl[i]         = vd;
     device_ctl[i].vdiskid = i;
+    publish_device_info(i, slice, media);
     if (vd.type == DEVICE_BLOCK) block_access_publish_device(i, block_access_generation(i));
     // write_serial_fmt("path: %s id %d\n",path,i);
     errno_t ret;
@@ -204,6 +224,12 @@ int regist_device(const char *path, device_t vd) {
 int regist_durable_block_device(const char *path, device_t vd) {
     if (vd.type != DEVICE_BLOCK || !vd.read || !vd.write || !vd.ioctl) return -EINVAL;
     return register_device(path, vd, false, 0, 0, true);
+}
+
+int regist_optical_block_device(const char *path, device_t vd)
+{
+    if (vd.type != DEVICE_BLOCK || !vd.read || vd.write || vd.write_vbuf) return -EINVAL;
+    return register_device(path, vd, false, 0, 0, false, BlockMediaType::Optical);
 }
 
 int regist_partition_device(const char *path, device_t vd, uint32_t parent, uint64_t offset) {
@@ -243,6 +269,7 @@ void delete_device(int vdiskid) {
     {
         if (devfs_delete(dev.drive_name) != EOK) return;
     }
+    inventory_remove(&device_ctl[vdiskid]);
     device_ctl[vdiskid].path = NULL;
     device_ctl[vdiskid].flag = 0;
     id_free(dev_allocator, dev.vdiskid); // Last access: the ID may be reused immediately afterward.

@@ -62,8 +62,8 @@
 // arch_prctl 系统调用 code
 #define ARCH_SET_FS 0x1002
 #define ARCH_GET_FS 0x1003
-#define ARCH_SET_GS 0x1004
-#define ARCH_GET_GS 0x1005
+#define ARCH_SET_GS 0x1001
+#define ARCH_GET_GS 0x1004
 
 // futex 系统调用操作码
 #define FUTEX_WAIT        0
@@ -231,6 +231,7 @@
 #define SYS_FSTAT    5
 #define SYS_LSTAT    6
 #define SYS_POLL     7
+#define SYS_PPOLL    271
 #define SYS_LSEEK    8
 #define SYS_MMAP     9
 #define SYS_MPROTECT 10
@@ -240,6 +241,8 @@
 #define SYS_RT_SIGACTION  13
 #define SYS_RT_SIGPROCMASK 14
 #define SYS_RT_SIGRETURN  15
+#define SYS_RT_SIGTIMEDWAIT 128
+#define SYS_PTRACE 101
 
 #define SYS_IOCTL 16
 #define SYS_PREAD64 17
@@ -261,6 +264,7 @@
 #define SYS_DUP       32
 #define SYS_DUP2      33
 #define SYS_DUP3      292
+#define SYS_RT_TGSIGQUEUEINFO 297
 #define SYS_PAUSE     34
 #define SYS_NANOSLEEP 35
 
@@ -319,6 +323,7 @@
 #define SYS_LCHOWN   94
 #define SYS_UMASK    95
 #define SYS_GETTIMEOFDAY 96
+#define SYS_GETRUSAGE 98
 
 #define SYS_SYSINFO 99
 #define SYS_GETUID 102
@@ -346,9 +351,12 @@
 #define SYS_SIGALTSTACK 131
 #define SYS_MKNOD 133
 #define SYS_STATFS 137
+#define SYS_GETPRIORITY 140
+#define SYS_SETPRIORITY 141
 #define SYS_PIVOT_ROOT 155
 
 #define SYS_PRCTL 157
+#define SYS_SECCOMP 317
 #define SYS_ARCH_PRCTL 158
 #define SYS_CHROOT 161
 #define SYS_SYNC 162
@@ -386,6 +394,7 @@
 #define SYS_EPOLL_CTL 233
 #define SYS_TGKILL 234
 #define SYS_UTIMES 235
+#define SYS_WAITID 247
 
 #define SYS_OPENAT 257
 #define SYS_MKDIRAT 258
@@ -399,10 +408,12 @@
 #define SYS_FCHMODAT 268
 #define SYS_FACCESSAT 269
 #define SYS_PSELECT6 270
+#define SYS_UNSHARE 272
 #define SYS_SET_ROBUST_LIST 273
 #define SYS_SYNC_FILE_RANGE 277
 #define SYS_UTIMENSAT 280
 #define SYS_EPOLL_PWAIT 281
+#define SYS_FALLOCATE 285
 #define SYS_SCHED_GETPARAM 143
 #define SYS_SCHED_GETSCHEDULER 145
 #define SYS_ACCEPT4 288
@@ -418,6 +429,7 @@
 #define SYS_GETCPU 309
 #define SYS_SENDMMSG 307
 #define SYS_GETRANDOM 318
+#define SYS_MEMFD_CREATE 319
 #define SYS_COPY_FILE_RANGE 326
 #define SYS_STATX 332
 #define SYS_FSTATFS 138
@@ -533,6 +545,24 @@ typedef struct {
 struct timeval {
     long tv_sec;
     long tv_usec;
+};
+struct rusage {
+    struct timeval ru_utime;
+    struct timeval ru_stime;
+    long ru_maxrss;
+    long ru_ixrss;
+    long ru_idrss;
+    long ru_isrss;
+    long ru_minflt;
+    long ru_majflt;
+    long ru_nswap;
+    long ru_inblock;
+    long ru_oublock;
+    long ru_msgsnd;
+    long ru_msgrcv;
+    long ru_nsignals;
+    long ru_nvcsw;
+    long ru_nivcsw;
 };
 struct rlimit {
     uint64_t rlim_cur;
@@ -663,6 +693,7 @@ sys_(write, int fd, uint8_t *buffer, size_t size);
 sys_(read, int fd, uint8_t *buffer, size_t size);
 sys_(sigret);
 sys_(rt_sigaction, int sig, sigaction_t *action, sigaction_t *oldaction, size_t sigsetsize);
+sys_(rt_sigtimedwait, sigset_t *set, void *info, const struct timespec *timeout, size_t sigsetsize);
 sys_(getpid);
 sys_(socket, int domain, int type, int protocol);
 sys_(connect, int fd, const struct sockaddr *addr, socklen_t addrlen);
@@ -680,6 +711,7 @@ sys_(getpeername, int fd, struct sockaddr *addr, socklen_t *addrlen);
 sys_(stat, char *fn, struct stat *buf);
 sys_(arch_prctl, uint64_t code, uint64_t addr);
 sys_(prctl, int option, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5);
+sys_(seccomp, uint32_t operation, uint32_t flags, uint64_t arguments);
 sys_(yield);
 sys_(uname, struct utsname *utsname);
 sys_(nano_sleep, void *time_handle);
@@ -691,6 +723,7 @@ uint64_t sys_brk(uint64_t brk);//SB
 sys_(mmap, uint64_t addr, size_t length, uint64_t prot, uint64_t flags, int fd,
          uint64_t offset);//sb
 sys_(mprotect, uint64_t addr, size_t length, uint64_t prot);
+sys_(msync, uint64_t addr, size_t length, int flags);
 sys_(munmap, uint64_t addr, size_t size);
 
 sys_(mremap, uint64_t old_addr, uint64_t old_size, uint64_t new_size, uint64_t flags,
@@ -702,8 +735,11 @@ sys_(chdir, char *s);
 sys_(fchdir, int fd);
 
 sys_(wait4, unsigned long pid, int *status, int options, void *rusage);
+sys_(ptrace, unsigned long request, int32_t pid, void *addr, unsigned long data);
+sys_(waitid, int idtype, int id, void *info, int options, struct rusage *usage);
 sys_(exit_group, int exit_code);
 sys_(poll, struct pollfd *fds_user, size_t nfds, size_t timeout);
+sys_(ppoll, struct pollfd *fds_user, size_t nfds, struct timespec *timeout, sigset_t *mask, size_t mask_bytes);
 sys_(eventfd, uint32_t initial);
 sys_(eventfd2, uint32_t initial, int flags);
 sys_(epoll_create, int size);
@@ -714,6 +750,7 @@ sys_(epoll_pwait, int epfd, struct epoll_event *events, int maxevents, int timeo
 sys_(sched_getaffinity, int pid, size_t cpusetsize, void *mask);
 sys_(getcpu, uint32_t *cpu, uint32_t *node, void *cache);
 sys_(rt_sigprocmask, int how, sigset_t *set, sigset_t *oldset);
+sys_(rt_tgsigqueueinfo, int tgid, int tid, int sig, const void *info);
 sys_(kill, int pid, int sig);
 sys_(tgkill, int tgid, int tid, int sig);
 sys_(dup2, int fd, int newfd);
@@ -731,6 +768,7 @@ sys_(execve, char *path, char **argv, char **envp);
 sys_(fstat, int fd, struct stat *buf);
 sys_(time, int64_t *timer);
 sys_(gettimeofday, struct timeval *tv, void *tz);
+sys_(getrusage, int who, struct rusage *usage);
 sys_(clock_gettime, uint64_t arg0, struct timespec *ts);
 sys_(sendfile, int out_fd, int in_fd, uint64_t *offset_ptr, size_t count);
 sys_(statfs, char *path, struct statfs *buf);
@@ -764,6 +802,7 @@ sys_(renameat, int olddirfd, char *oldpath, int newdirfd, char *newpath);
 sys_(linkat, int olddirfd, char *oldpath, int newdirfd, char *newpath, int flags);
 sys_(symlinkat, char *target, int newdirfd, char *linkpath);
 sys_(ftruncate, int fd, uint64_t length);
+sys_(fallocate, int fd, int mode, int64_t offset, int64_t length);
 sys_(fsync, int fd);
 sys_(fdatasync, int fd);
 sys_(fadvise64, int fd, uint64_t offset, uint64_t len, int advice);
@@ -771,6 +810,7 @@ sys_(sync_file_range, int fd, int64_t offset, int64_t nbytes, uint64_t flags);
 sys_(sync);
 sys_(prlimit64, int pid, uint64_t resource, struct rlimit *new_limit, struct rlimit *old_limit);
 sys_(getrandom, void *buf, size_t buflen, uint64_t flags);
+sys_(memfd_create, const char *name, unsigned flags);
 sys_(umount2);
 sys_(link, char *name, char *nw);
 sys_(symlink, char *name, char *nw);
@@ -781,6 +821,7 @@ sys_(getpgid);
 sys_(setpgid, int pid, int pgid);
 sys_(flock, int fd, int operation);
 sys_(chroot, char *path);
+sys_(unshare, uint64_t flags);
 sys_(mount, char *dev_name, char *dir_name, char *type, uint64_t flags, void *data);
 sys_(pwrite, int fd, uint8_t *buffer, size_t size, int64_t offset);
 sys_(pread, int fd, uint8_t *buffer, size_t size, uint64_t offset);
@@ -838,3 +879,5 @@ sys_(eventfd2, uint32_t initial, int flags);
 sys_(accept4, int fd, struct sockaddr *addr, socklen_t *addrlen, int flags);
 sys_(sched_getparam, int pid, int *priority);
 sys_(sched_getscheduler, int pid);
+sys_(getpriority, int which, int who);
+sys_(setpriority, int which, int who, int nice_value);

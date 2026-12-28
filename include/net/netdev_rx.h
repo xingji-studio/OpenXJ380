@@ -22,6 +22,6 @@ void regist_netdev_with_message_irq(void *desc, uint8_t *mac, uint32_t mtu, netd
                                    pci_device_t *pci, const NetdevRxIrqOps *ops, NetdevSetupMessageIrq setup,
                                    NetdevStart start);
 
-// The default network worker is the sole consumer of the RX ring.
+// One network worker is the sole consumer of each registered device's RX ring.
 int netdev_start_rx_irq(netdev_t *device);
 void netdev_wait_rx(netdev_t *device, bool received);

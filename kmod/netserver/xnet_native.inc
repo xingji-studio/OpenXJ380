@@ -65,16 +65,19 @@ static bool native_ipv6_ready()
 {
     bool ready = false;
     LOCK_TCPIP_CORE();
-    for (unsigned i = 0; i < LWIP_IPV6_NUM_ADDRESSES; ++i)
-        if (ip6_addr_isvalid(netif_ip6_addr_state(&g_netif, i)) && !ip6_addr_isany(netif_ip6_addr(&g_netif, i)))
-            ready = true;
+    if (netif_is_up(&g_netif) && netif_is_link_up(&g_netif) &&
+        netdev_link_up(static_cast<netdev_t *>(g_netif.state)))
+        for (unsigned i = 0; i < LWIP_IPV6_NUM_ADDRESSES; ++i)
+            if (ip6_addr_isvalid(netif_ip6_addr_state(&g_netif, i)) && !ip6_addr_isany(netif_ip6_addr(&g_netif, i)))
+                ready = true;
     UNLOCK_TCPIP_CORE();
     return ready;
 }
 
 static bool native_network_ready()
 {
-    return g_stack_initialized && (g_stack_ready || native_ipv6_ready());
+    netdev_t *device = __atomic_load_n(&g_netdev, __ATOMIC_ACQUIRE);
+    return g_stack_initialized && netdev_link_up(device) && (g_stack_ready || native_ipv6_ready());
 }
 
 static int native_open(const XNetOpenDesc *desc, void **out)
@@ -489,8 +492,6 @@ static int native_interface(XNetInterfaceInfo *info, XNetInterfaceAddress *addre
     info->version      = XNET_ABI_VERSION;
     info->interface_id = 1;
     info->connectivity = XNET_CONNECTIVITY_UNKNOWN;
-    info->name[0]      = 'e';
-    info->name[1]      = '0';
     dns->size          = sizeof(*dns);
     dns->version       = XNET_ABI_VERSION;
     dns->interface_id  = 1;
@@ -501,16 +502,20 @@ static int native_interface(XNetInterfaceInfo *info, XNetInterfaceAddress *addre
         return 0;
     }
     LOCK_TCPIP_CORE();
+    NetdevInfo device_info = {};
+    netdev_get_info(static_cast<netdev_t *>(g_netif.state), &device_info);
+    memcpy(info->name, device_info.name, sizeof(device_info.name));
     dns->method = g_dns_manual_override ? XNET_DNS_MANUAL : XNET_DNS_AUTO;
     info->flags = XNET_STACK_READY;
-    if (netif_is_up(&g_netif) && netif_is_link_up(&g_netif)) info->flags |= XNET_LINK_UP;
+    bool link_up = netif_is_up(&g_netif) && netif_is_link_up(&g_netif) && device_info.link_up;
+    if (link_up) info->flags |= XNET_LINK_UP;
     info->mtu         = g_netif.mtu;
     info->ipv4_method = g_ipv4_method;
     info->dhcp_state  = xj380_current_dhcp_state();
     memcpy(info->mac, g_netif.hwaddr, 6);
     uint32_t          n = 0, capacity = *count;
     const ip4_addr_t *ip = netif_ip4_addr(&g_netif);
-    if (ip && ip->addr)
+    if (link_up && ip && ip->addr)
     {
         info->flags |= XNET_ADDRESS_READY;
         if (n < capacity)
@@ -525,7 +530,7 @@ static int native_interface(XNetInterfaceInfo *info, XNetInterfaceAddress *addre
     for (unsigned i = 0; i < LWIP_IPV6_NUM_ADDRESSES; ++i)
     {
         const ip6_addr_t *address = netif_ip6_addr(&g_netif, i);
-        if (!ip6_addr_isvalid(netif_ip6_addr_state(&g_netif, i)) || ip6_addr_isany(address)) continue;
+        if (!link_up || !ip6_addr_isvalid(netif_ip6_addr_state(&g_netif, i)) || ip6_addr_isany(address)) continue;
         info->flags |= XNET_IPV6_ADDRESS_READY;
         if (!ip6_addr_islinklocal(address) && !ip6_addr_isloopback(address)) info->flags |= XNET_IPV6_GLOBAL_READY;
         if (n < capacity)
@@ -541,12 +546,12 @@ static int native_interface(XNetInterfaceInfo *info, XNetInterfaceAddress *addre
     for (unsigned i = 0; i < LWIP_ND6_NUM_ROUTERS; ++i)
     {
         const auto &router = default_router_list[i];
-        if (router.neighbor_entry && router.neighbor_entry->netif == &g_netif && router.invalidation_timer)
+        if (link_up && router.neighbor_entry && router.neighbor_entry->netif == &g_netif && router.invalidation_timer)
             info->flags |= XNET_IPV6_DEFAULT_ROUTE;
     }
     info->gateway.family = XNET_IPV4;
     memcpy(info->gateway.bytes, &netif_ip4_gw(&g_netif)->addr, 4);
-    if (netif_ip4_gw(&g_netif)->addr) info->flags |= XNET_DEFAULT_ROUTE;
+    if (link_up && netif_ip4_gw(&g_netif)->addr) info->flags |= XNET_DEFAULT_ROUTE;
     for (unsigned i = 0; i < 2; ++i)
     {
         const ip_addr_t *server = dns_getserver(i);

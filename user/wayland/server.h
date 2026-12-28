@@ -81,11 +81,18 @@ struct RequestInfo
     uint32_t object, opcode, size, argument_count, arguments[4];
 };
 Session *create(const Backend &backend);
-// Optional render-node discovery for the private Xwayland session. The caller
+// Enable before feeding requests when the adapter honors Frame.decoration.
+bool enable_server_decorations(Session *session);
+// Optional legacy wl_drm discovery. The caller
 // validates that this is an accessible DRM render node with the same import
 // backend. Configure before feeding any requests; ordinary sessions omit it.
 // Only PRIME FDs are accepted; GEM names and DRM-master authentication are not.
 bool enable_render_node(Session *session, const char *path);
+// Enable linux-dmabuf v4 feedback for the same device that imports buffers.
+// device is the Linux st_rdev of its DRM node. Before any requests, provide a
+// callback that returns an independent, mmap-readable copy of the format table.
+// The session closes that FD after emit_fd borrows it.
+bool enable_dmabuf_feedback(Session *session, uint64_t device, int (*create_table)(void *, const void *, size_t));
 // Opt in before the first request only when the adapter supplies independent,
 // unclipped motion deltas. Absolute window coordinates are not sufficient.
 // Ordinary native adapters leave this disabled until their input path is ready.
@@ -101,6 +108,28 @@ struct PointerLockBackend
 // Only full-surface locks can activate. Region-limited locks and confinement
 // remain pending until those policies have a native implementation.
 bool enable_pointer_constraints(Session *session, const PointerLockBackend &backend);
+struct TextInputState
+{
+    // A new nonzero control identifies each committed enable, including
+    // moves between two editors on the same surface. Coordinates are local
+    // to the wl_surface, before cropping to window geometry.
+    uint32_t control;
+    int32_t x, y, width, height;
+    bool enabled, password;
+};
+struct TextInputBackend
+{
+    // Uses Backend.context. Disable, focus loss and destruction withdraw
+    // the old surface's context with a zero state. Treat hidden, sensitive
+    // and PIN fields like passwords and bypass the native input method.
+    void (*update)(void *, uint32_t surface, const TextInputState &);
+};
+// Advertise text-input-v3 (interface version 1) only after this opt-in,
+// before feeding any requests, on a session with a keyboard-capable seat.
+bool enable_text_input(Session *session, const TextInputBackend &backend);
+// Send committed UTF-8 followed by done. Late input for an inactive,
+// unfocused or protected editor is ignored without failing the connection.
+bool commit_text(Session *session, uint32_t surface, const char *utf8);
 void destroy(Session *session);
 
 // Takes ownership of every supplied FD, including on failure. Bytes and FDs

@@ -20,6 +20,8 @@
 #define TCP_SNDLOWAT (30 * 1024)
 // Let lwIP derive the pbuf queue limit from TCP_SND_BUF.
 #undef TCP_SND_QUEUELEN
+// Tell a capable sender which out-of-order data arrived so it can repair gaps.
+#define LWIP_TCP_SACK_OUT 1
 
 // Route platform diagnostics through first-party policy. Assertions retain
 // their original fatal path; routine netconn tracing is opt-in and bounded.

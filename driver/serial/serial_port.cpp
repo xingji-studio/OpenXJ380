@@ -21,9 +21,11 @@ static constexpr const char serial_shell_prompt[] = "xj380$ ";
 extern "C" void serial_output_observer(const char *str) __attribute__((weak));
 extern "C" bool serial_logging_allowed() __attribute__((weak));
 extern "C" void serial_crash_record(const char *, size_t) __attribute__((weak));
+void serial_log_append(const char *, size_t) __attribute__((weak));
 
 #define PORT 0x3f8 // COM1
 
+static constexpr bool serial_uart_enabled = BUILD_EDITION == DEBUG_VERSION;
 static void serial_tx_reset();
 static size_t serial_tx_fifo_bytes = 1;
 
@@ -49,17 +51,10 @@ int init_serial()
     outb(PORT + 4, 0x1E); // Set in loopback mode, test the serial chip
     outb(PORT + 0, 0xAE); // Test serial chip (send byte 0xAE and check if serial returns same byte)
 
-    // Check if serial is faulty (i.e: not same byte as sent)
-    if (inb(PORT + 0) != 0xAE)
-    {
-        // 不支持
-        return 1;
-    }
-
-    // If serial is not faulty set it in normal operation mode
-    // (not-loopback with IRQs enabled and OUT#1 and OUT#2 bits enabled)
+    const bool loopback_ok = inb(PORT + 0) == 0xAE;
+    // Leave loopback even if the UART does not implement the test.
     outb(PORT + 4, 0x0F);
-    return 0;
+    return loopback_ok ? 0 : 1;
 }
 
 void serial_log_config_set(uint64_t flags)
@@ -87,6 +82,12 @@ static void notify_serial_output_observer(const char *str)
     if (serial_output_observer != nullptr) serial_output_observer(str);
 }
 
+static void record_serial_diagnostics(const char *data, size_t length)
+{
+    if (serial_log_append) serial_log_append(data, length);
+    if (serial_crash_record) serial_crash_record(data, length);
+}
+
 static bool is_serial_shell_prompt(const char *str)
 {
     size_t index = 0;
@@ -98,8 +99,15 @@ static bool is_serial_shell_prompt(const char *str)
 
 void write_serial(char byte)
 {
-    SerialRecordWriter output(false, false, true);
+    SerialRecordWriter output(false, false, SerialOutput::Raw);
     output.put(byte);
+}
+
+void write_serial_xapi(const char *str)
+{
+    if (!str || !*str) return;
+    SerialRecordWriter output(false, false, SerialOutput::Xapi);
+    output.append(str);
 }
 
 void write_serial_string(const char *str)
@@ -446,7 +454,7 @@ size_t vwprintf(Writer *writer, const char *fmt, va_list args)
 static void serial_format_record(bool log, const char *prefix, const char *fmt, va_list args)
 {
     SerialRecordWriter output(log);
-    if (output.discarded) return;
+    if (output.filtered) return;
     if (prefix) output.append(prefix);
     Writer writer = {.data = &output, .handler = serial_record_write_handler};
     vwprintf(&writer, fmt, args);
@@ -480,7 +488,7 @@ static bool serial_try_format_record(bool log, const char *prefix, const char *f
         while (*prefix)
             serial_try_write_handler(&writer, *prefix++);
     vwprintf(&writer, fmt, args);
-    if (serial_crash_record && output.length) serial_crash_record(output.bytes, output.length);
+    if (output.length) record_serial_diagnostics(output.bytes, output.length);
     return serial_tx_try_record(output.bytes, output.length, output.lost_bytes, log);
 }
 

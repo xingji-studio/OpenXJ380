@@ -7,6 +7,7 @@
 #include "pctable/idt.h"
 #include "proto.hpp"
 #include <apic/apic.h>
+#include <apic/pvclock.h>
 #include <apic/madt.h>
 #include <cpu/msr.h>
 #include <wsod.h>
@@ -17,6 +18,9 @@
 #include <task/scheduler.h>
 
 XSK_SMP_INFO *xsi;
+// Published only after a completed firmware scan proves that no AP can run.
+// During AP startup cpu_count may still be one, so it is not a safe shortcut.
+static PROCESSOR_INFO *single_cpu_identity = NULL;
 
 #include "identity_aux.h"
 
@@ -155,6 +159,7 @@ extern "C" void apu_entry(uint64_t cpu_id, uint64_t tr)
     init_lApic();
 
     init_syscall();
+    prepare_kvm_cpu(size_t(info - xsi->pcr_inf));
 
     while (true)
     {
@@ -266,9 +271,19 @@ bool start_ap(uint32_t cs_number, uint32_t lapic_id, PROCESSOR_INFO *cpuinf)
     return false;
 }
 
+size_t try_local_cpu_index()
+{
+    if (!xsi) return MAX_CPU_NUM;
+    PROCESSOR_INFO *cpu = __atomic_load_n(&single_cpu_identity, __ATOMIC_ACQUIRE);
+    if (!cpu) cpu = current_cpu_from_aux();
+    return cpu ? size_t(cpu - xsi->pcr_inf) : MAX_CPU_NUM;
+}
+
 PROCESSOR_INFO *get_current_cpu()
 {
     if (xsi == NULL) return NULL;
+    PROCESSOR_INFO *only_cpu = __atomic_load_n(&single_cpu_identity, __ATOMIC_ACQUIRE);
+    if (only_cpu != NULL) return only_cpu;
 
     if (PROCESSOR_INFO *cpu = current_cpu_from_aux()) return cpu;
 
@@ -352,21 +367,27 @@ PROCESSOR_INFO *get_cpu(uint64_t id)
 void set_kernel_stack(uint64_t rsp)
 {
     if (xsi == NULL) return;
-    const uint64_t current_lapic_id = lapic_id();
+    // Only use identities published after topology setup. During AP startup
+    // the CPU count can still be one and the BSP's TSS is already active.
+    PROCESSOR_INFO *info = __atomic_load_n(&single_cpu_identity, __ATOMIC_ACQUIRE);
+    if (info == NULL) info = current_cpu_from_aux();
+    const uint64_t current_lapic_id = info ? info->lapic_id : lapic_id();
     if (current_lapic_id == xsi->bsp_lapic_id)
     {
         extern tss_t tss0;
         tss0.rsp[0] = rsp;
         return;
     }
-    PROCESSOR_INFO *info = NULL;
-    for (size_t i = 0; i < MAX_CPU_NUM; i++)
+    if (info == NULL)
     {
-        PROCESSOR_INFO *inter_info = &xsi->pcr_inf[i];
-        if (inter_info->scheduler_queue != NULL && inter_info->lapic_id == current_lapic_id)
+        for (size_t i = 0; i < MAX_CPU_NUM; i++)
         {
-            info = inter_info;
-            break;
+            PROCESSOR_INFO *inter_info = &xsi->pcr_inf[i];
+            if (inter_info->scheduler_queue != NULL && inter_info->lapic_id == current_lapic_id)
+            {
+                info = inter_info;
+                break;
+            }
         }
     }
     if (info == NULL)
@@ -517,5 +538,13 @@ void init_smp(uint64_t MADT0)
     prepare_cpu_identity_aux(get_current_cpu());
     finish_cpu_identity_aux_topology();
 
+    // A firmware topology containing only the BSP never needs a hardware
+    // identity query. In particular, do not infer this while APs are starting
+    // or when a larger firmware topology had an AP startup failure.
+    if (max_cpus == 1 && xsi->cpu_count == 1 && xsi->pcr_inf[0].scheduler_queue != NULL &&
+        xsi->pcr_inf[0].lapic_id == xsi->bsp_lapic_id)
+    {
+        __atomic_store_n(&single_cpu_identity, &xsi->pcr_inf[0], __ATOMIC_RELEASE);
+    }
     write_serial_fmt("SMP init with %d cpus\n", xsi->cpu_count);
 }

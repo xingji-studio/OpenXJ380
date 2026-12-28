@@ -16,8 +16,9 @@
 // Existing kernel-thread return trampoline implemented by pcb.cpp.
 void process_exit();
 size_t add_task_preallocated(tcb_t task, lock_node *prepared);
+size_t add_task_preallocated_prefer_ap(tcb_t task, lock_node *prepared);
 
-size_t create_kernel_worker(void *entry, void *argument, const char *name)
+static size_t create_worker(void *entry, void *argument, const char *name, bool prefer_ap)
 {
     if (!entry || !name || !kernel_group || !kernel_group->thread_queue) return (size_t)-EINVAL;
     if (scheduler_disable_depth()) return (size_t)-EWOULDBLOCK;
@@ -68,7 +69,12 @@ size_t create_kernel_worker(void *entry, void *argument, const char *name)
         linked = task->group_index != size_t(-1);
         if (!linked) error = -EOVERFLOW;
     }
-    if (!error && add_task_preallocated(task, schedule_node) == size_t(-1)) error = -EAGAIN;
+    if (!error)
+    {
+        size_t index = prefer_ap ? add_task_preallocated_prefer_ap(task, schedule_node)
+                                 : add_task_preallocated(task, schedule_node);
+        if (index == size_t(-1)) error = -EAGAIN;
+    }
     if (!error) return tid; // The worker may already have exited; do not read task again.
     if (linked && !queue_detach_preallocated(kernel_group->thread_queue, group_node))
         return (size_t)-EIO; // Preserve uncertain group ownership until reboot.
@@ -78,4 +84,14 @@ size_t create_kernel_worker(void *entry, void *argument, const char *name)
     free(schedule_node);
     return (size_t)error;
 }
+
+size_t create_kernel_worker(void *entry, void *argument, const char *name)
+{
+    return create_worker(entry, argument, name, false);
+}
 EXPORT_SYMBOL(create_kernel_worker);
+
+size_t create_kernel_worker_prefer_ap(void *entry, void *argument, const char *name)
+{
+    return create_worker(entry, argument, name, true);
+}

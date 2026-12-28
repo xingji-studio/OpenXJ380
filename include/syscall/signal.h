@@ -190,17 +190,22 @@ typedef struct process_control_block *pcb_t;
 
 bool signals_pending_quick(tcb_t task);
 int  signal_setmask(int how, const sigset_t *nset, sigset_t *oset);
+void signal_finish_wait(sigset_t saved_mask, bool interrupted);
 int  syscall_ssetmask(int how, sigset_t *nset, sigset_t *oset);
 int  syscall_sig_action(int sig, sigaction_t *action, sigaction_t *oldaction);
 int  syscall_sigaltstack(stack_t *ss, stack_t *old_ss);
 int  signal_send_process(pcb_t process, int sig);
 int  signal_send_thread(pcb_t process, int tid, int sig);
+int  signal_linux_tgkill(pcb_t sender, int tgid, int tid, int sig);
 int  signal_send_group(int pgid, int sig);
+int  signal_kill(pcb_t sender, int pid, int sig);
 bool signal_deliver_pending(struct X64_REGS *regs);
 void signal_deliver_interrupt(struct registers *regs, const void *saved_fpu);
 uint64_t signal_return(struct X64_REGS *regs);
 bool signal_deliver_fault(struct X64_REGS *regs, int sig, int code, uint64_t address,
                            uint64_t trap, uint64_t error);
+struct linux_seccomp_data;
+bool signal_deliver_seccomp_trap(struct X64_REGS *regs, const linux_seccomp_data &data, uint16_t reason);
 void signal_fork_process(pcb_t child, pcb_t parent);
 void signal_exec_process(pcb_t process);
 

@@ -7,6 +7,7 @@
 #include "include/xnet_abi.h"
 #include "include/xnet_dns.h"
 #include "include/xnet_manager.h"
+#include "include/xnet_wifi.h"
 
 namespace {
 XNetResult dispatch(uint32_t operation, XNetHandle object = 0, const void *input = 0, void *output = 0,
@@ -36,6 +37,26 @@ uint64_t monotonic_ms()
 }
 
 } // namespace
+
+extern "C" XNetResult xapi_NetWifiGetStatus(XNetWifiStatus *status)
+{
+    return dispatch(XNET_OP_WIFI_STATUS, 0, 0, status);
+}
+
+extern "C" XNetResult xapi_NetWifiScan()
+{
+    return dispatch(XNET_OP_WIFI_SCAN);
+}
+
+extern "C" XNetResult xapi_NetWifiConnect(const XNetWifiConnectDesc *request)
+{
+    return dispatch(XNET_OP_WIFI_CONNECT, 0, request);
+}
+
+extern "C" XNetResult xapi_NetWifiDisconnect()
+{
+    return dispatch(XNET_OP_WIFI_DISCONNECT);
+}
 
 extern "C" XNetResult xapi_NetParseAddress(const char *text, XNetAddress *out)
 {

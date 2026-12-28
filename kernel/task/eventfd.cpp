@@ -150,6 +150,7 @@ int64_t eventfd_read_user(fd_file_handle *handle, void *buffer, size_t size)
     auto *counter = static_cast<EventCounter *>(handle->node->handle);
     while (true)
     {
+        uint32_t observed = poll_readiness_snapshot();
         mutex_lock(&counter->lock);
         uint64_t value = __atomic_load_n(&counter->value, __ATOMIC_RELAXED);
         if (value)
@@ -162,12 +163,13 @@ int64_t eventfd_read_user(fd_file_handle *handle, void *buffer, size_t size)
             }
             __atomic_store_n(&counter->value, value - result, __ATOMIC_RELEASE);
             mutex_unlock(&counter->lock);
+            poll_notify_readiness();
             return sizeof(result);
         }
         mutex_unlock(&counter->lock);
         if (__atomic_load_n(&handle->node->flags, __ATOMIC_RELAXED) & O_NONBLOCK) return -EAGAIN;
         if (signals_pending_quick(get_current_task())) return -EINTR;
-        scheduler_sleep_ns(1000000ULL);
+        poll_wait_readiness(observed, ~0ULL, true);
     }
 }
 
@@ -181,17 +183,19 @@ int64_t eventfd_write_user(fd_file_handle *handle, const void *buffer, size_t si
     auto *counter = static_cast<EventCounter *>(handle->node->handle);
     while (true)
     {
+        uint32_t observed = poll_readiness_snapshot();
         mutex_lock(&counter->lock);
         uint64_t value = __atomic_load_n(&counter->value, __ATOMIC_RELAXED);
         if (increment <= kMaximum - value)
         {
             __atomic_store_n(&counter->value, value + increment, __ATOMIC_RELEASE);
             mutex_unlock(&counter->lock);
+            if (increment) poll_notify_readiness();
             return sizeof(increment);
         }
         mutex_unlock(&counter->lock);
         if (__atomic_load_n(&handle->node->flags, __ATOMIC_RELAXED) & O_NONBLOCK) return -EAGAIN;
         if (signals_pending_quick(get_current_task())) return -EINTR;
-        scheduler_sleep_ns(1000000ULL);
+        poll_wait_readiness(observed, ~0ULL, true);
     }
 }

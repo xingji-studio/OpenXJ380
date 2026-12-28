@@ -119,34 +119,35 @@ static bool mutex_owner_has_stopped_locked(tcb_t owner)
     return !scheduler_task_referenced(owner);
 }
 
-int mutex_lock_recoverable(mutex_t *mutex, bool *recovered)
+int mutex_trylock_recoverable(mutex_t *mutex, bool *recovered)
 {
     if (recovered != NULL) *recovered = false;
+    int result = mutex_trylock(mutex);
+    if (result != -EBUSY) return result;
+
+    spin_lock(&mutex->lock);
+    if (mutex->state == MUTEX_LOCKED && mutex_owner_has_stopped_locked(mutex->owner))
+    {
+        // Transfer ownership atomically. Publishing UNLOCKED first would
+        // let a second waiter enter without learning that state recovery
+        // is required, before this recoverer can rebuild or poison it.
+        mutex->owner = get_current_task();
+        mutex->rcc = 1;
+        if (recovered != NULL) *recovered = true;
+        result = 0;
+    }
+    spin_unlock(&mutex->lock);
+    return result;
+}
+
+int mutex_lock_recoverable(mutex_t *mutex, bool *recovered)
+{
     for (;;)
     {
-        int result = mutex_trylock(mutex);
+        int result = mutex_trylock_recoverable(mutex, recovered);
         if (result != -EBUSY) return result;
-
-        bool abandoned = false;
-        spin_lock(&mutex->lock);
-        if (mutex->state == MUTEX_LOCKED && mutex_owner_has_stopped_locked(mutex->owner))
-        {
-            // Transfer ownership atomically. Publishing UNLOCKED first would
-            // let a second waiter enter without learning that state recovery
-            // is required, before this recoverer can rebuild or poison it.
-            mutex->owner = get_current_task();
-            mutex->rcc = 1;
-            abandoned = true;
-            if (recovered != NULL) *recovered = true;
-        }
-        spin_unlock(&mutex->lock);
-
-        if (abandoned) return 0;
-        else
-        {
-            scheduler_yield();
-            cpu_relax();
-        }
+        scheduler_yield();
+        cpu_relax();
     }
 }
 

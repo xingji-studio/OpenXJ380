@@ -278,23 +278,19 @@ int fatfs_mkdir(void *parent, const char *name, vfs_node_t node) {
     return 0;
 }
 
-// f_stat on an SFN path can omit its long filename. Enumerate the root's
-// directory entries, whose FILINFO contains both names, before any destructive
-// open. Do this under fatfs_operate_lock, using FatFs directly (no VFS recursion).
+// f_stat on an SFN path can omit its long filename. Resolve the real object
+// name in directories containing private files before opening or truncating.
+// Use FatFs directly under fatfs_operate_lock, without VFS recursion.
 static bool fatfs_name_equal(const char *a, const char *b);
 
-static void fatfs_mark_ime_protection(vfs_node_t node, const char *path, const FILINFO *info)
+static bool fatfs_mark_ime_protection(vfs_node_t node, const char *parent_path, const FILINFO &info)
 {
-    ime_vfs_resolved_name(node, info->fname);
-    if (node->parent != rootdir) return;
-    char *parent_path = strdup(path);
-    if (!parent_path)
-    {
-        ime_vfs_resolved_name(node, "settings.json");
-        return;
-    }
-    char *slash = strrchr(parent_path, '/');
-    if (slash) *slash = 0;
+    ime_vfs_resolved_name(node, info.fname);
+    if (node->parent != rootdir && !ime_vfs_needs_long_name(node->parent)) return true;
+
+    // Compare the disk name reported by f_stat rather than the spelling sent
+    // by the caller, which FatFs can fold or strip trailing dots from.
+    const char *short_name = info.altname[0] ? info.altname : info.fname;
     DIR directory;
     FILINFO entry;
     bool resolved = false;
@@ -302,7 +298,8 @@ static void fatfs_mark_ime_protection(vfs_node_t node, const char *path, const F
     {
         while (f_readdir(&directory, &entry) == FR_OK && entry.fname[0])
         {
-            if (fatfs_name_equal(node->name, entry.fname) || fatfs_name_equal(node->name, entry.altname))
+            const char *candidate = entry.altname[0] ? entry.altname : entry.fname;
+            if (fatfs_name_equal(short_name, candidate))
             {
                 ime_vfs_resolved_name(node, entry.fname);
                 resolved = true;
@@ -311,10 +308,7 @@ static void fatfs_mark_ime_protection(vfs_node_t node, const char *path, const F
         }
         f_closedir(&directory);
     }
-    // Fail closed when the existing file cannot be identified, rather than
-    // allowing an unresolved alias to overwrite a protected root entry.
-    if (!resolved) ime_vfs_resolved_name(node, "settings.json");
-    free(parent_path);
+    return resolved;
 }
 
 int fatfs_mkfile(void *parent, const char *name, vfs_node_t node) {
@@ -322,10 +316,16 @@ int fatfs_mkfile(void *parent, const char *name, vfs_node_t node) {
 
     file_t p        = (file_t)parent;
     char  *new_path = (char*)malloc(strlen(p->path) + strlen((char *)name) + 1 + 1);
+    if (!new_path) { fatfs_unlock(); return -ENOMEM; }
     sprintf(new_path, "%s/%s", p->path, name);
     FILINFO existing;
-    if (f_stat(new_path, &existing) == FR_OK) fatfs_mark_ime_protection(node, new_path, &existing);
-    if (!ime_vfs_access(node, NULL, IME_FILE_WRITE))
+    FRESULT status = f_stat(new_path, &existing);
+    if (status != FR_OK && status != FR_NO_FILE)
+    {
+        free(new_path); fatfs_unlock(); return -EIO;
+    }
+    if ((status == FR_OK && !fatfs_mark_ime_protection(node, p->path, existing)) ||
+        !ime_vfs_access(node, NULL, IME_FILE_WRITE))
     {
         free(new_path); fatfs_unlock(); return -EACCES;
     }
@@ -561,7 +561,14 @@ void fatfs_open(void *parent, const char *name, vfs_node_t node) {
         fatfs_unlock();
         return;
     }
-    fatfs_mark_ime_protection(node, new_path, &fno);
+    if (!fatfs_mark_ime_protection(node, p->path, fno))
+    {
+        permissions_set_file_error(EACCES);
+        free(new_path);
+        free(nw);
+        fatfs_unlock();
+        return;
+    }
     fatfs_apply_filinfo(node, &fno);
     if (fno.fattrib & AM_DIR) {
         // node.

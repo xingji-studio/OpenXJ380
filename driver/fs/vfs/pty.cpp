@@ -3,7 +3,9 @@
 #include <errno.h>
 #include <fs/vfs/vfs.h>
 #include <id_alloc.h>
+#include <input_method.h>
 #include <ioctl.h>
+#include <linux_termios2.h>
 #include <krlibc.h>
 #include <proto.hpp>
 #include <pty.h>
@@ -11,6 +13,7 @@
 #include <task/pcb.h>
 #include <task/poll.h>
 #include <task/scheduler.h>
+#include <user/permissions.h>
 
 static int                 ptmx_fsid = 0;
 static int                 pts_fsid  = 0;
@@ -23,6 +26,7 @@ static constexpr uint8_t PTY_INPUT_END = 1;
 static constexpr uint8_t PTY_INPUT_EOF = 2;
 
 static size_t pts_write_inner(pty_handle_t *pair, const uint8_t *in, size_t size);
+static errno_t pts_ioctl(void *handle, size_t request, void *arg);
 
 static int pty_dummy()
 {
@@ -134,7 +138,8 @@ static size_t pts_data_available(pty_handle_t *pair)
 static void pts_ctrl_assign(pty_handle_t *pair)
 {
     tcb_t task = get_current_task();
-    pair->ctrl_pgid = task != NULL && task->parent_group != NULL ? (int)task->parent_group->pid : 0;
+    pair->ctrl_pgid = task != NULL && task->parent_group != NULL ?
+        (int)__atomic_load_n(&task->parent_group->process_group_id, __ATOMIC_ACQUIRE) : 0;
 }
 
 static void ptmx_open(void *parent, const char *name, vfs_node_t node)
@@ -146,6 +151,7 @@ static void ptmx_open(void *parent, const char *name, vfs_node_t node)
 
     llist_init_head(&pair->list_node);
     pty_termios_default(&pair->term);
+    pair->input_speed = pair->output_speed = 38400;
     pair->win.ws_row    = 24;
     pair->win.ws_col    = 80;
     pair->tty_kbmode    = K_XLATE;
@@ -244,10 +250,8 @@ static void ptmx_close(void *handle)
     }
 }
 
-static size_t ptmx_read(void *file, void *addr, size_t offset, size_t size)
+static size_t ptmx_read_inner(pty_handle_t *pair, void *addr, size_t size, bool nonblocking)
 {
-    UNUSED(offset);
-    pty_handle_t *pair = (pty_handle_t *)file;
     if (pair == NULL || addr == NULL) return VFS_STATUS_FAILED;
     if (size == 0) return 0;
 
@@ -256,8 +260,12 @@ static size_t ptmx_read(void *file, void *addr, size_t offset, size_t size)
         spin_lock(&pair->lock);
         if (ptmx_data_available(pair) > 0)
         {
+            size_t to_copy = MIN(size, ptmx_data_available(pair));
+            memcpy(addr, pair->master_buffer, to_copy);
+            memmove(pair->master_buffer, pair->master_buffer + to_copy, pair->ptr_master - to_copy);
+            pair->ptr_master -= to_copy;
             spin_unlock(&pair->lock);
-            break;
+            return to_copy;
         }
         if (pair->slave_fds == 0)
         {
@@ -265,16 +273,16 @@ static size_t ptmx_read(void *file, void *addr, size_t offset, size_t size)
             return 0;
         }
         spin_unlock(&pair->lock);
+        if (nonblocking) return (size_t)-EAGAIN;
+        if (signals_pending_quick(get_current_task())) return (size_t)-EINTR;
         scheduler_yield();
     }
+}
 
-    spin_lock(&pair->lock);
-    size_t to_copy = MIN(size, ptmx_data_available(pair));
-    memcpy(addr, pair->master_buffer, to_copy);
-    memmove(pair->master_buffer, pair->master_buffer + to_copy, pair->ptr_master - to_copy);
-    pair->ptr_master -= to_copy;
-    spin_unlock(&pair->lock);
-    return to_copy;
+static size_t ptmx_read(void *file, void *addr, size_t offset, size_t size)
+{
+    UNUSED(offset);
+    return ptmx_read_inner((pty_handle_t *)file, addr, size, false);
 }
 
 static bool pty_cc_matches(const struct termios *term, unsigned int index, uint8_t ch)
@@ -438,6 +446,12 @@ static errno_t ptmx_ioctl(void *handle, size_t request, void *arg)
     if (pair == NULL) return -ENOTTY;
 
     uint32_t req = (uint32_t)request;
+    // Both endpoints expose the slave's actual line discipline. Dispatch before
+    // taking the pair lock: pts_ioctl owns that lock and applies mode changes.
+    if (req == TCGETS || req == TCSETS || req == TCSETSW || req == TCSETSF || req == TIOCSWINSZ ||
+        req == uint32_t(linux_tcgets2) || req == linux_tcsets2 || req == linux_tcsetsw2 || req == linux_tcsetsf2)
+        return pts_ioctl(handle, request, arg);
+
     errno_t ret = EOK;
     spin_lock(&pair->lock);
     switch (req)
@@ -473,14 +487,6 @@ static errno_t ptmx_ioctl(void *handle, size_t request, void *arg)
             break;
         }
         memcpy(arg, &pair->win, sizeof(pair->win));
-        break;
-    case TIOCSWINSZ:
-        if (arg == NULL)
-        {
-            ret = -EFAULT;
-            break;
-        }
-        memcpy(&pair->win, arg, sizeof(pair->win));
         break;
     default:
         ret = -ENOTTY;
@@ -561,10 +567,8 @@ static void pts_close(void *handle)
     }
 }
 
-static size_t pts_read(void *file, void *addr, size_t offset, size_t size)
+static size_t pts_read_inner(pty_handle_t *pair, void *addr, size_t size, bool nonblocking)
 {
-    UNUSED(offset);
-    pty_handle_t *pair = (pty_handle_t *)file;
     if (pair == NULL || addr == NULL) return VFS_STATUS_FAILED;
     if (size == 0) return 0;
 
@@ -593,9 +597,29 @@ static size_t pts_read(void *file, void *addr, size_t offset, size_t size)
             return 0;
         }
         spin_unlock(&pair->lock);
+        if (nonblocking) return (size_t)-EAGAIN;
         if (signals_pending_quick(get_current_task())) return (size_t)-EINTR;
         scheduler_yield();
     }
+}
+
+static size_t pts_read(void *file, void *addr, size_t offset, size_t size)
+{
+    UNUSED(offset);
+    return pts_read_inner((pty_handle_t *)file, addr, size, false);
+}
+
+size_t pty_read_nonblocking(vfs_node_t node, void *addr, size_t size)
+{
+    // The syscall has pinned this endpoint and supplies a kernel bounce buffer.
+    // Retain the ordinary VFS permission boundary before touching queue state.
+    permissions_clear_file_error();
+    if (!vfs_check_access(node, NULL, IME_FILE_READ)) return VFS_STATUS_FAILED;
+    if (node == NULL || addr == NULL) return (size_t)-EINVAL;
+    pty_handle_t *pair = (pty_handle_t *)node->handle;
+    if (node->type & file_ptmx) return ptmx_read_inner(pair, addr, size, true);
+    if (node->type & file_pts) return pts_read_inner(pair, addr, size, true);
+    return (size_t)-ENOTTY;
 }
 
 static size_t pts_write_inner(pty_handle_t *pair, const uint8_t *in, size_t size)
@@ -679,12 +703,33 @@ static void pty_set_termios(pty_handle_t *pair, const struct termios *term, bool
     memcpy(&pair->term, term, sizeof(pair->term));
 }
 
+static errno_t pty_set_winsize(pty_handle_t *pair, const struct winsize *dimensions)
+{
+    if (dimensions == NULL) return -EFAULT;
+
+    int foreground = 0;
+    spin_lock(&pair->lock);
+    if (memcmp(&pair->win, dimensions, sizeof(pair->win)) != 0)
+    {
+        memcpy(&pair->win, dimensions, sizeof(pair->win));
+        foreground = pair->ctrl_pgid;
+    }
+    spin_unlock(&pair->lock);
+
+    // Publish the new size before notifying readers. Signal delivery can take
+    // other locks and must never run under the PTY's ring-buffer spin lock.
+    if (foreground > 0) signal_send_group(foreground, SIGWINCH);
+    return EOK;
+}
+
 static errno_t pts_ioctl(void *handle, size_t request, void *arg)
 {
     pty_handle_t *pair = (pty_handle_t *)handle;
     if (pair == NULL) return -ENOTTY;
 
     uint32_t req = (uint32_t)request;
+    if (req == TIOCSWINSZ) return pty_set_winsize(pair, (const struct winsize *)arg);
+
     errno_t ret = EOK;
     spin_lock(&pair->lock);
     switch (req)
@@ -697,17 +742,32 @@ static errno_t pts_ioctl(void *handle, size_t request, void *arg)
         }
         memcpy(arg, &pair->win, sizeof(pair->win));
         break;
-    case TIOCSWINSZ:
-        if (arg == NULL)
-        {
-            ret = -EFAULT;
-            break;
-        }
-        memcpy(&pair->win, arg, sizeof(pair->win));
-        break;
     case TIOCSCTTY:
         pts_ctrl_assign(pair);
         break;
+    case uint32_t(linux_tcgets2):
+    {
+        if (arg == NULL) { ret = -EFAULT; break; }
+        auto *value = static_cast<LinuxTermios2 *>(arg);
+        memcpy(value, &pair->term, 36);
+        value->output_speed = linux_termios_speed(pair->term.c_cflag, pair->output_speed);
+        uint32_t input_code = (pair->term.c_cflag >> 16) & 0x100f;
+        value->input_speed = input_code ? linux_termios_speed(input_code, pair->input_speed) : value->output_speed;
+        break;
+    }
+    case linux_tcsets2:
+    case linux_tcsetsw2:
+    case linux_tcsetsf2:
+    {
+        if (arg == NULL) { ret = -EFAULT; break; }
+        const auto *value = static_cast<const LinuxTermios2 *>(arg);
+        struct termios native = {};
+        memcpy(&native, value, 36);
+        pty_set_termios(pair, &native, req == linux_tcsetsf2);
+        pair->input_speed = value->input_speed;
+        pair->output_speed = value->output_speed;
+        break;
+    }
     case TCGETS:
         if (arg == NULL)
         {
@@ -725,6 +785,7 @@ static errno_t pts_ioctl(void *handle, size_t request, void *arg)
             break;
         }
         pty_set_termios(pair, (const struct termios *)arg, req == TCSETSF);
+        pair->input_speed = pair->output_speed = 38400;
         break;
     case TIOCGPGRP:
         if (arg == NULL)
@@ -732,7 +793,7 @@ static errno_t pts_ioctl(void *handle, size_t request, void *arg)
             ret = -EFAULT;
             break;
         }
-        *(int *)arg = pair->ctrl_pgid != 0 ? pair->ctrl_pgid : get_current_task()->parent_group->pid;
+        *(int *)arg = pair->ctrl_pgid;
         break;
     case TIOCSPGRP:
         if (arg != NULL) pair->ctrl_pgid = *(int *)arg;

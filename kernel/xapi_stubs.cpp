@@ -13,6 +13,11 @@ uint64_t do_xapi_SendAppMessage(char *title, char *text)
     return (uint64_t)-ENOSYS;
 }
 
+uint64_t do_xapi_RunEnv(char *, char **, char **, char *)
+{
+    return (uint64_t)-ENOSYS;
+}
+
 uint64_t do_xapi_InstallerEnumDisks(uint64_t list) { (void)list; return (uint64_t)-ENOSYS; }
 uint64_t do_xapi_InstallerStart(uint64_t disk_id) { (void)disk_id; return (uint64_t)-ENOSYS; }
 uint64_t do_xapi_InstallerStartEx(uint64_t disk_id, uint64_t mode) { (void)disk_id; (void)mode; return (uint64_t)-ENOSYS; }

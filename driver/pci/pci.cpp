@@ -6,6 +6,7 @@
 #include "pci/mcfg.h"
 #include "proto.hpp"
 #include <dlinker.h>
+#include <device_inventory.h>
 EXPORT_SYMBOL(malloc);
 EXPORT_SYMBOL(free);
 struct
@@ -149,6 +150,8 @@ uint64_t    mcfg_entries_len = 0;
 
 pci_device_t *pci_devices[PCI_DEVICE_MAX];
 uint32_t      device_number = 0;
+// Multiple MCFG ranges can describe the same segment.
+static uint8_t scanned[PCI_MCFG_MAX_ENTRIES_LEN][32];
 
 uint32_t get_pci_num()
 {
@@ -159,10 +162,11 @@ static uint64_t get_device_mmio_physical_address(uint16_t segment_group, uint8_t
 {
     for (size_t i = 0; i < mcfg_entries_len; i++)
     {
-        if (mcfg_entries[i]->pci_segment_group == segment_group)
+        if (mcfg_entries[i]->pci_segment_group == segment_group && bus >= mcfg_entries[i]->start_bus &&
+            bus <= mcfg_entries[i]->end_bus)
         {
-            return mcfg_entries[i]->base_address + ((bus - mcfg_entries[i]->start_bus) << 20) + (device << 15) +
-                   (function << 12);
+            // MCFG bases are relative to bus zero, including nonzero bus ranges.
+            return mcfg_entries[i]->base_address + (uint64_t(bus) << 20) + (device << 15) + (function << 12);
         }
     }
     return 0;
@@ -194,8 +198,10 @@ static void pci_config0(uint32_t bus, uint32_t f, uint32_t equipment, uint32_t a
 void mcfg_addr_to_entries(MCFG_ENTRY **entries)
 {
     MCFG_ENTRY *entry  = (MCFG_ENTRY *)((uint64_t)mcfg + sizeof(MCFG));
+    if (mcfg->Header.Length < sizeof(MCFG)) return;
     uint64_t    length = mcfg->Header.Length - sizeof(MCFG);
     mcfg_entries_len   = length / sizeof(MCFG_ENTRY);
+    if (mcfg_entries_len > PCI_MCFG_MAX_ENTRIES_LEN) mcfg_entries_len = PCI_MCFG_MAX_ENTRIES_LEN;
     for (size_t i = 0; i < mcfg_entries_len; i++)
     {
         *(entries + i) = entry + i;
@@ -237,7 +243,7 @@ uint32_t pci_read(uint32_t b, uint32_t d, uint32_t f, uint32_t s, uint32_t offse
     uint32_t pci_address  = segment_bus_device_functon_to_pci_address(s, b, d, f);
     uint64_t mmio_address = get_mmio_address(pci_address, offset);
     if (mmio_address == 0) { pr_err("Cannot read pci: failed to get mmio address\n"); }
-    return *(uint32_t *)mmio_address;
+    return *(volatile uint32_t *)mmio_address;
 }
 
 void pci_write(uint32_t b, uint32_t d, uint32_t f, uint32_t s, uint32_t offset, uint32_t value)
@@ -245,7 +251,7 @@ void pci_write(uint32_t b, uint32_t d, uint32_t f, uint32_t s, uint32_t offset, 
     uint32_t pci_address  = segment_bus_device_functon_to_pci_address(s, b, d, f);
     uint64_t mmio_address = get_mmio_address(pci_address, offset);
     if (mmio_address == 0) { pr_err("Cannot write pci: failed to get mmio address"); }
-    *(uint32_t *)mmio_address = value;
+    *(volatile uint32_t *)mmio_address = value;
 }
 
 uint32_t pci_read_command(pci_device_t *device, uint8_t offset)
@@ -307,25 +313,38 @@ pci_device_op_t pcie_device_op = {
     .write = pci_write,
 };
 
+static void record_function(const pci_device_t &dev)
+{
+    XapiPciDevice info = {};
+    info.segment = dev.segment;
+    info.bus = dev.bus;
+    info.slot = dev.slot;
+    info.function = dev.func;
+    info.vendor_id = dev.vendor_id;
+    info.device_id = dev.device_id;
+    info.class_code = dev.class_code;
+    info.header_type = dev.header_type;
+    info.revision_id = dev.revision_id;
+    strncpy(info.name, dev.name, sizeof(info.name) - 1);
+    inventory_add_pci(info);
+    write_serial_fmt("PCI %04x:%02x:%02x.%u %04x:%04x class=%06x %s\n", info.segment, info.bus,
+                     info.slot, info.function, info.vendor_id, info.device_id, info.class_code, info.name);
+}
+
 void pci_scan_function(uint16_t segment_group, uint8_t bus, uint8_t device, uint8_t function)
 {
     uint32_t pci_address = segment_bus_device_functon_to_pci_address(segment_group, bus, device, function);
 
     uint64_t id_mmio_addr = get_mmio_address(pci_address, 0x00);
-    uint16_t vendor_id    = *(uint16_t *)id_mmio_addr;
+    uint16_t vendor_id    = *(volatile uint16_t *)id_mmio_addr;
     if (vendor_id == 0xFFFF) { return; }
-    uint16_t device_id = *(uint16_t *)(id_mmio_addr + 2);
+    uint16_t device_id = *(volatile uint16_t *)(id_mmio_addr + 2);
 
-    uint64_t field_mmio_addr  = get_mmio_address(pci_address, 0x08);
-    uint8_t  device_revision  = EXPORT_BYTE(*(uint8_t *)field_mmio_addr, true);
-    uint8_t  device_class     = *((uint8_t *)field_mmio_addr + 3);
-    uint8_t  device_subclass  = *((uint8_t *)field_mmio_addr + 2);
-    uint8_t  device_interface = *((uint8_t *)field_mmio_addr + 1);
-
-    uint64_t header_type_mmio_addr = get_mmio_address(pci_address, 0x0c);
-    uint8_t  header_type           = (*((uint8_t *)header_type_mmio_addr + 2)) & 0x7F;
+    uint32_t revision = *(volatile uint32_t *)get_mmio_address(pci_address, PCI_CONF_REVISION);
+    uint8_t header_type = *(volatile uint8_t *)get_mmio_address(pci_address, 0x0e) & 0x7f;
 
     pci_device_t *pci_device = (pci_device_t *)malloc(sizeof(pci_device_t));
+    if (!pci_device) return;
     memset(pci_device, 0, sizeof(pci_device_t));
     pci_device->header_type = header_type;
     pci_device->op          = &pcie_device_op;
@@ -335,19 +354,22 @@ void pci_scan_function(uint16_t segment_group, uint8_t bus, uint8_t device, uint
     pci_device->slot    = device;
     pci_device->func    = function;
 
-    pci_device->revision_id = device_revision;
+    pci_device->revision_id = revision & 0xff;
 
+    pci_device->class_code = revision >> 8;
+    pci_device->name = pci_classname(pci_device->class_code);
+    pci_device->vendor_id = vendor_id;
+    pci_device->device_id = device_id;
+    record_function(*pci_device);
     switch (header_type)
     {
     // Endpoint
     case 0x00: {
-        uint32_t class_code_24bit = (device_class << 16) | (device_subclass << 8) | device_interface;
-        pci_device->class_code    = class_code_24bit;
-        pci_device->name          = pci_classname(class_code_24bit);
-        pci_device->vendor_id     = vendor_id;
-        pci_device->device_id     = device_id;
-
-        write_serial_fmt("Found PCIe device: 0x%x name: %s\n", pci_device->class_code, pci_device->name);
+        if (device_number >= PCI_DEVICE_MAX)
+        {
+            free(pci_device);
+            return;
+        }
 
         uint32_t capability_point =
             pci_device->op->read(pci_device->bus, pci_device->slot, pci_device->func, pci_device->segment, 0x34) & 0xff;
@@ -392,7 +414,7 @@ void pci_scan_function(uint16_t segment_group, uint8_t bus, uint8_t device, uint
 
                     // 64 bit
                 case 0b10: {
-                }
+                    if (i == 5) break;
                     uint32_t bar_address_upper = *((uint32_t *)bars_mmio_address + 1);
 
                     bar_address |= ((uint64_t)bar_address_upper << 32);
@@ -415,7 +437,9 @@ void pci_scan_function(uint16_t segment_group, uint8_t bus, uint8_t device, uint
 
                     pci_device->bars[i].address = bar_address;
                     pci_device->bars[i].mmio    = true;
+                    ++i; // High DWORD belongs to this BAR.
                     break;
+                }
                 }
             }
         }
@@ -425,31 +449,18 @@ void pci_scan_function(uint16_t segment_group, uint8_t bus, uint8_t device, uint
 
         break;
     }
-        // PciPciBridge
-    case 0x01: {
-        uint32_t data =
-            pci_device->op->read(pci_device->bus, pci_device->slot, pci_device->func, pci_device->segment, 0x18);
-        uint8_t start_bus = (uint8_t)((data >> 8) & 0xFF);
-        uint8_t end_bus   = (uint8_t)((data >> 16) & 0xFF);
-        for (uint8_t bus_index = start_bus; bus_index <= end_bus; bus_index++)
-        {
-            pci_scan_bus(segment_group, bus_index);
-        }
-
+    // Bridges are already in the inventory. Their downstream buses are
+    // scanned once by pci_scan_segment, regardless of overlapping windows.
+    default:
         free(pci_device);
         break;
-    }
-        // CardBusBridge
-    case 0x02:
-        // Ignore
-        break;
-    default: pr_err("Failed to parse header type, header type = %x\n", header_type);
     }
 }
 
 void pci_scan_device_legacy(uint32_t bus, uint32_t equipment, uint32_t f)
 {
     pci_device_t *device = (pci_device_t *)malloc(sizeof(pci_device_t));
+    if (!device) return;
     memset(device, 0, sizeof(pci_device_t));
     device->op = &pci_device_op;
 
@@ -470,7 +481,16 @@ void pci_scan_device_legacy(uint32_t bus, uint32_t equipment, uint32_t f)
     device->slot       = equipment;
     device->func       = f;
 
-    write_serial_fmt("Found PCI device: %#08lx name: %s\n", device->class_code, device->name);
+    device->revision_id = value_c & 0xff;
+    device->header_type = (device->op->read(bus, equipment, f, 0, 0x0c) >> 16) & 0x7f;
+    record_function(*device);
+    // Legacy enumeration already visits every bus. Bridge windows must not
+    // be probed as six endpoint BARs.
+    if (device->header_type || device_number >= PCI_DEVICE_MAX)
+    {
+        free(device);
+        return;
+    }
 
     for (int i = 0; i < 6; i++)
     {
@@ -547,12 +567,25 @@ void pci_scan_device_legacy(uint32_t bus, uint32_t equipment, uint32_t f)
 
 void pci_scan_bus(uint16_t segment_group, uint8_t bus)
 {
+    size_t index = 0;
+    while (index < mcfg_entries_len)
+    {
+        const auto &entry = *mcfg_entries[index];
+        if (entry.pci_segment_group == segment_group && bus >= entry.start_bus && bus <= entry.end_bus) break;
+        ++index;
+    }
+    if (index == mcfg_entries_len) return;
+    auto &bits = scanned[index][bus / 8];
+    uint8_t mask = 1U << (bus % 8);
+    if (bits & mask) return;
+    bits |= mask;
     for (int i = 0; i < 32; i++)
     {
-        pci_scan_function(segment_group, bus, i, 0);
         uint32_t pci_address = segment_bus_device_functon_to_pci_address(segment_group, bus, i, 0);
+        if (*(volatile uint16_t *)get_mmio_address(pci_address, 0) == 0xffff) continue;
+        pci_scan_function(segment_group, bus, i, 0);
         uint64_t mmio_addr   = get_mmio_address(pci_address, 0x0c);
-        if (*(uint32_t *)mmio_addr & (1UL << 23))
+        if (*(volatile uint32_t *)mmio_addr & (1UL << 23))
         {
             for (int j = 1; j < 8; j++)
             {
@@ -564,15 +597,14 @@ void pci_scan_bus(uint16_t segment_group, uint8_t bus)
 
 void pci_scan_segment(uint16_t segment_group)
 {
-    pci_scan_bus(segment_group, 0);
-    uint32_t pci_address = segment_bus_device_functon_to_pci_address(segment_group, 0, 0, 0);
-    uint64_t mmio_addr   = get_mmio_address(pci_address, 0x0c);
-    if (*(uint32_t *)mmio_addr & (1 << 23))
+    // Include independent root buses as well as buses behind bridges.
+    // Use a wide index so that the last bus (255) cannot wrap to zero.
+    for (size_t i = 0; i < mcfg_entries_len; ++i)
     {
-        for (int i = 1; i < 8; i++)
-        {
-            pci_scan_bus(segment_group, i);
-        }
+        const auto &entry = *mcfg_entries[i];
+        if (entry.pci_segment_group != segment_group) continue;
+        for (unsigned bus = entry.start_bus; bus <= entry.end_bus; ++bus)
+            pci_scan_bus(segment_group, bus);
     }
 }
 
@@ -623,18 +655,22 @@ EXPORT_SYMBOL(pci_find_class_n);
 
 void pci_setup(uint64_t mcfg0)
 {
-    mcfg = (MCFG *)(mcfg0 + 0xffff800000000000);
+    // A missing table must stay null. Otherwise we interpret physical page
+    // zero as a firmware table and may derive bogus ECAM windows from it.
+    mcfg = mcfg0 ? static_cast<MCFG *>(phys_to_virt(mcfg0)) : nullptr;
 }
 
 void pci_init()
 {
-    if (mcfg)
+    if (mcfg) mcfg_addr_to_entries(mcfg_entries);
+    if (mcfg_entries_len)
     {
-        mcfg_addr_to_entries(mcfg_entries);
         for (size_t i = 0; i < mcfg_entries_len; i++)
         {
-            uint16_t segment_group = mcfg_entries[i]->pci_segment_group;
-            pci_scan_segment(segment_group);
+            uint16_t segment = mcfg_entries[i]->pci_segment_group;
+            size_t j = 0;
+            while (j < i && mcfg_entries[j]->pci_segment_group != segment) ++j;
+            if (j == i) pci_scan_segment(segment);
         }
     }
     else
@@ -647,10 +683,10 @@ void pci_init()
                 for (F = 0; F < 8; F++)
                 {
                     pci_config0(BUS, F, Equipment, 0);
-                    if (inl(PCI_DATA_PORT) != 0xFFFFFFFF) { pci_scan_device_legacy(BUS, Equipment, F); }
+                    if ((inl(PCI_DATA_PORT) & 0xffff) != 0xffff) pci_scan_device_legacy(BUS, Equipment, F);
                 }
             }
         }
     }
-    write_serial_fmt("%s device loaded: %d\n", mcfg == NULL ? "PCI " : "PCIE", device_number);
+    write_serial_fmt("PCI: %s scan, %u driver endpoints\n", mcfg_entries_len ? "ECAM" : "legacy", device_number);
 }

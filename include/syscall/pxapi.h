@@ -1,5 +1,7 @@
 #pragma once
+#include <xwindow_control.h>
 #include <xauth.h>
+#include <syscall/sxah_online_account.h>
 
 #include <proto.hpp>
 #include <installer/native_protocol.h>
@@ -235,6 +237,9 @@ typedef void (*XApiNotifyPrcor)(uint64_t notification_id, uint64_t action_id);
 #define MSG_KEYLONGPRESS 16
 #define MSG_LBUTTONDOWN 11
 #define MSG_LBUTTONUP   12
+#define MSG_WAYLAND_KEYDOWN 22
+#define MSG_WAYLAND_KEYUP   23
+#define XWIN_WAYLAND_INPUT 0x10
 
 // P4.5
 #define XAPI_READBUFFER     7406
@@ -335,7 +340,7 @@ void do_xapi_GetTimeX(uint64_t tt);
 uint64_t do_xapi_GetMemorySize();
 void do_xapi_Run(char *path);
 uint64_t do_xapi_RunArgs(char *path, char **argv);
-uint64_t do_xapi_RunEnv(char *path, char **argv, char **envp);
+uint64_t do_xapi_RunEnv(char *path, char **argv, char **envp, char *cwd);
 uint64_t do_xapi_Environment(uint64_t buffer, uint64_t capacity, uint64_t reload);
 uint64_t do_xapi_SpawnInherited(char *path, char **argv);
 uint64_t do_xapi_QueryFileAccess(uint64_t path, uint64_t access);
@@ -354,6 +359,7 @@ uint64_t do_xapi_PowerAction(uint64_t action);
 uint64_t do_xapi_SendAppMessage(char *title, char *text);
 uint64_t do_xapi_SendNotification(const XApiNotificationRequest *req);
 uint64_t do_xapi_SetNotifyPrcor(uint64_t func);
+uint64_t do_sxah_OnlineAccount(uint64_t operation, uint64_t address);
 uint64_t do_xapi_InstallerEnumDisks(uint64_t list);
 uint64_t do_xapi_InstallerStart(uint64_t disk_id);
 uint64_t do_xapi_InstallerStartEx(uint64_t disk_id, uint64_t mode);
@@ -372,6 +378,8 @@ void init_syscall();
 
 // Proto (XAPI Edition)
 void do_message(uint64_t msg_type, uint64_t hData, uint64_t lData, MsgPrcor WinMpf, tcb_t ftask);
+void do_wayland_key_message(uint64_t msg_type, uint64_t evdev_key, uint64_t modifiers,
+                            MsgPrcor WinMpf, tcb_t ftask);
 void init_message();
 bool init_notify_message(pcb_t process, uint64_t func);
 void message_thread(uint64_t arg);
@@ -393,6 +401,15 @@ uint64_t message_ask(uint64_t msg_type_p, uint64_t hdatap, uint64_t ldatap, uint
 
 // Process-lifetime global screen capture protection.
 #define XAPI_SET_SECRET           7486
+
+// Display mode discovery and runtime transactions. Keep this block outside
+// the established permission and launch ranges below.
+#define XAPI_DISPLAY_GET_MODE_COUNT    7512
+#define XAPI_DISPLAY_GET_MODE          7513
+#define XAPI_DISPLAY_GET_CURRENT       7514
+#define XAPI_DISPLAY_SET_MODE          7515
+#define XAPI_DISPLAY_GET_CHANGE_STATUS 7516
+#define XAPI_DISPLAY_CONFIRM_MODE      7517
 
 #define XAPI_LIFT_PERMISSIONS 7496
 #define XAPI_GET_CURRENT_PERMISSIONS 7497

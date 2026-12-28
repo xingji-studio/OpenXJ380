@@ -400,3 +400,4 @@ extern "C" uint32_t kernel_random_u32()
     return value;
 }
 EXPORT_SYMBOL(kernel_random_u32);
+EXPORT_SYMBOL(get_secure_random_bytes);

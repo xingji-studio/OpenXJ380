@@ -9,6 +9,7 @@ namespace xjext4 {
 
 using Size = __SIZE_TYPE__;
 using Reader = bool (*)(void *context, uint64_t offset, void *output, Size length);
+constexpr unsigned kMaximumReadBlocks = 256;
 using DirectoryVisitor = int (*)(void *context, const char *name, uint32_t inode, uint8_t type);
 using BlockVisitor = int (*)(void *context, uint64_t block);
 // The raw visitor exposes namespace indices without inventing POSIX names for
@@ -92,14 +93,26 @@ private:
     bool ready_;
     bool bootstrap_;
 
+    // Caller-owned scratch for one immutable validation view. The bitmap
+    // buffer holds up to one filesystem block, including a full descriptor.
+    struct InodeGroupCache
+    {
+        uint8_t *bitmap;
+        uint32_t group;
+        uint64_t table;
+    };
+
     int fetch(uint64_t offset, void *output, Size length) const;
-    int read_raw_inode(uint32_t number, uint8_t *raw, uint64_t *location = nullptr) const;
-    int read_inode_internal(uint32_t number, Inode &inode, bool orphan_member_known) const;
+    int read_inode_group(uint32_t group, uint8_t *scratch, uint64_t &table) const;
+    int read_raw_inode(uint32_t number, uint8_t *raw, uint64_t *location = nullptr,
+                       InodeGroupCache *cache = nullptr) const;
+    int read_inode_internal(uint32_t number, Inode &inode, bool orphan_member_known,
+                            InodeGroupCache *cache = nullptr) const;
     int orphan_member(uint32_t number, bool &member) const;
     int map_block(const Inode &inode, uint32_t logical, uint64_t &physical, bool &unwritten,
                   BlockVisitor metadata = nullptr, void *context = nullptr) const;
     int map_extents(const Inode &inode, uint32_t logical, uint64_t &physical, bool &unwritten,
-                    BlockVisitor metadata = nullptr, void *context = nullptr) const;
+                    BlockVisitor metadata, void *context, uint32_t *extent_blocks = nullptr) const;
     uint32_t inode_seed(const Inode &inode) const;
     int check_directory_block(const Inode &inode, uint8_t *block, uint64_t logical) const;
 };

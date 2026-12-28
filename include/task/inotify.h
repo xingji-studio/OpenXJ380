@@ -33,3 +33,5 @@ void inotify_vfs_event(vfs_node_t node, uint32_t mask);
 void inotify_vfs_child_locked(vfs_node_t parent, vfs_node_t child, const char *name, uint32_t mask);
 void inotify_vfs_unlink_locked(vfs_node_t node, vfs_node_t parent, const char *name);
 void inotify_vfs_move_locked(vfs_node_t node, vfs_node_t old_parent, const char *old_name);
+// Flush coalesced readiness only after releasing the VFS child/registry locks.
+void inotify_flush_readiness();

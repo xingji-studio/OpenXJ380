@@ -21,6 +21,7 @@ spin_t notification_lock = SPIN_INIT;
 mutex_t registration_lock = {SPIN_INIT, MUTEX_UNLOCKED, NULL, NULL, 0, true};
 int inotify_fsid;
 uint32_t move_cookie;
+bool readiness_pending;
 
 struct Identity
 {
@@ -95,6 +96,7 @@ void enqueue(Instance *instance, int wd, uint32_t mask, uint32_t cookie, const c
         memcpy(event.name, name, length);
         memset(event.name + length, 0, padded - length);
     }
+    __atomic_store_n(&readiness_pending, true, __ATOMIC_RELEASE);
 }
 
 void detach(Watch *watch)
@@ -153,6 +155,7 @@ void instance_close(void *file)
     spin_unlock(&notification_lock);
     destroy_watches(retired);
     free(instance);
+    inotify_flush_readiness();
 }
 
 errno_t instance_stat(void *, vfs_node_t node)
@@ -203,6 +206,13 @@ bool inotify_is_node(vfs_node_t node)
 {
     int id = __atomic_load_n(&inotify_fsid, __ATOMIC_ACQUIRE);
     return id && node && node->fsid == id;
+}
+
+void inotify_flush_readiness()
+{
+    // The locked VFS hooks publish only preallocated ring metadata. This
+    // drain runs after their outer child lock, never inside a directory lock.
+    if (__atomic_exchange_n(&readiness_pending, false, __ATOMIC_ACQ_REL)) poll_notify_readiness();
 }
 
 int inotify_create(int flags)
@@ -292,6 +302,7 @@ int inotify_remove(fd_file_handle *handle, int wd)
     while (watch && watch->wd != wd) watch = watch->next;
     if (watch) detach(watch);
     spin_unlock(&notification_lock);
+    inotify_flush_readiness();
     reap(instance);
     return watch ? 0 : -EINVAL;
 }
@@ -306,6 +317,7 @@ int64_t inotify_read_user(fd_file_handle *handle, void *buffer, size_t size)
     uint8_t bounce[kReadBytes];
     while (true)
     {
+        uint32_t observed = poll_readiness_snapshot();
         size_t bytes = 0;
         unsigned records = 0;
         spin_lock(&notification_lock);
@@ -342,7 +354,7 @@ int64_t inotify_read_user(fd_file_handle *handle, void *buffer, size_t size)
         }
         if (__atomic_load_n(&handle->node->flags, __ATOMIC_RELAXED) & O_NONBLOCK) return -EAGAIN;
         if (signals_pending_quick(get_current_task())) return -EINTR;
-        scheduler_sleep_ns(1000000ULL);
+        poll_wait_readiness(observed, ~0ULL, true);
     }
 }
 

@@ -1433,9 +1433,6 @@ void asm_cpuid(UINT32 mop, UINT32 sop, UINT32 *eax, UINT32 *ebx, UINT32 *ecx, UI
 
 char new_stack[STACK_SIZE]; // 你不配当主播！滚吧！* 哭 *
 
-typedef void (*__attribute__((sysv_abi)) Kernel)(const struct FrameBufferConfig *, struct EFI_SYSTEM_TABLE *,
-                                                 BOOT_CONFIG *);
-
 // Keep full file sizes and the original firmware status in both diagnostics.
 // In particular, a size or allocation failure must never claim a missing file.
 static void boot_package_serial_number(UINT64 value, unsigned base)
@@ -1678,40 +1675,6 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, struct EFI_SYSTEM_TABLE *SystemTable
     CopyLoadSegments(ehdr);     // CV
     entry_addr = ehdr->e_entry; // 获取入口点
     // free(kernel_buffer);        // 释放内核文件，丢掉！
-    boot_status("Initializing video");
-
-    if ((BootMenuFlags & BOOT_FLAG_BASE_VIDEO) != 0)
-    {
-        SwitchToResolution(800, 600);
-    }
-#if BUILD_EDITION == DEBUG_VERSION
-    else
-    {
-        SwitchToResolution(1280, 768); // 切换分辨率
-    }
-#endif
-
-    struct FrameBufferConfig config = {(UINT8 *)(GOP->Mode->FrameBufferBase + 0xffff800000000000),
-                                       GOP->Mode->Info->PixelsPerScanLine, GOP->Mode->Info->HorizontalResolution,
-                                       GOP->Mode->Info->VerticalResolution, kRGBR};
-    write_serial_string("Frame Buffer Phys Addr: ");
-    write_serial_hex((UINT64)(config.frame_buffer));
-    write_serial_string("\n");
-
-    switch (GOP->Mode->Info->PixelFormat)
-    {
-    case PixelRedGreenBlueReserved8BitPerColor: config.pixel_format = kRGBR; break;
-    case PixelBlueGreenRedReserved8BitPerColor: config.pixel_format = kBGRR; break;
-    default:
-
-        puts(L"XJ380 does not boot properly. Please visit "
-             L"https://xingjisoft.com/os/xj380/error. Error code: "
-             L"UNSUPPORTED_PIXEL_FORMAT");
-        write_serial_string("Video Initialize Failed. Stop.\n");
-        while (1)
-            ;
-    }
-    write_serial_string("Video Initialize Success.\n");
     boot_status("Loading ACPI");
 
     BOOT_CONFIG *BootConfig;
@@ -1811,8 +1774,6 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, struct EFI_SYSTEM_TABLE *SystemTable
         }
         SystemConfigTable++;
     }
-    boot_status("Preparing memory map");
-
     if (AcpiTableWasFound == 0)
     {
         puts(L"XJ380 does not boot properly. Please visit "
@@ -1831,6 +1792,46 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, struct EFI_SYSTEM_TABLE *SystemTable
         while (1)
             ;
     }
+
+    boot_status("Initializing video");
+
+    if ((BootMenuFlags & BOOT_FLAG_BASE_VIDEO) != 0)
+    {
+        SwitchToResolution(800, 600);
+    }
+    else if (BUILD_EDITION == DEBUG_VERSION || BootConfig->is_qemu)
+    {
+        SwitchToResolution(1280, 768);
+    }
+
+    // Keep the framebuffer configuration in loader memory for the kernel.
+    static struct FrameBufferConfig config;
+    config = (struct FrameBufferConfig){
+        (UINT8 *)(GOP->Mode->FrameBufferBase + 0xffff800000000000),
+        GOP->Mode->Info->PixelsPerScanLine,
+        GOP->Mode->Info->HorizontalResolution,
+        GOP->Mode->Info->VerticalResolution,
+        kRGBR,
+    };
+    write_serial_string("Frame Buffer Phys Addr: ");
+    write_serial_hex((UINT64)(config.frame_buffer));
+    write_serial_string("\n");
+
+    switch (GOP->Mode->Info->PixelFormat)
+    {
+    case PixelRedGreenBlueReserved8BitPerColor: config.pixel_format = kRGBR; break;
+    case PixelBlueGreenRedReserved8BitPerColor: config.pixel_format = kBGRR; break;
+    default:
+
+        puts(L"XJ380 does not boot properly. Please visit "
+             L"https://xingjisoft.com/os/xj380/error. Error code: "
+             L"UNSUPPORTED_PIXEL_FORMAT");
+        write_serial_string("Video Initialize Failed. Stop.\n");
+        while (1)
+            ;
+    }
+    write_serial_string("Video Initialize Success.\n");
+    boot_status("Preparing memory map");
 
     // 获取memory map
     BootConfig->MemoryMap.MapSize           = 4096;
@@ -1870,10 +1871,6 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, struct EFI_SYSTEM_TABLE *SystemTable
     GetMMP(&BootConfig->MemoryMap);
     boot_status("Exiting boot services");
 
-    __asm__ volatile("mfence" ::: "memory");
-    __asm__ volatile("mov %0, %%rsp \n\t" : : "r"(new_stack + STACK_SIZE + 0xFFFF800000000000) : "memory");
-    __asm__ volatile("mfence" ::: "memory");
-
     EFI_STATUS ExitBSStatus = EFI_SUCCESS;
 
     // say goodbye~
@@ -1894,11 +1891,15 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, struct EFI_SYSTEM_TABLE *SystemTable
             ;
     }
 
-    Kernel kernel = (Kernel)entry_addr;
-    kernel((struct FrameBufferConfig *)((UINT64)&config + 0xFFFF800000000000), SystemTable, BootConfig); // 滚进去！
-
-    // 此处=kernel.krl
-
-    while (1)
-        ; // 趋势
+    // Prepare the System V arguments while the EFI stack is active, then switch stacks and call KernelMain.
+    UINT64 stack_top = (UINT64)(new_stack + STACK_SIZE) + 0xFFFF800000000000;
+    const struct FrameBufferConfig *framebuffer = (const void *)((UINT64)&config + 0xFFFF800000000000);
+    __asm__ volatile("movq %[stack], %%rsp\n\t"
+                     "andq $-16, %%rsp\n\t"
+                     "call *%%rax\n"
+                     "1: jmp 1b"
+                     :
+                     : [stack] "r"(stack_top), "a"(entry_addr), "D"(framebuffer), "S"(SystemTable), "d"(BootConfig)
+                     : "memory");
+    __builtin_unreachable();
 }

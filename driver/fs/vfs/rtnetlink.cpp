@@ -3,6 +3,7 @@
 #include <cpu/lock.h>
 #include <errno.h>
 #include <krlibc.h>
+#include <net/linux_net_scope.h>
 #include <net/rtnetlink.h>
 #include <task/poll.h>
 
@@ -484,6 +485,7 @@ const socket_provider_t route_netlink_provider = {
 
 int route_netlink_open(int type, int protocol)
 {
+    if (linux_net_scope_current()) return -EAFNOSUPPORT;
     void *implementation = NULL;
     int   error          = create(AF_NETLINK, type, protocol, &implementation);
     if (error) return error;
