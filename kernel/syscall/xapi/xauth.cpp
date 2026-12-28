@@ -50,10 +50,13 @@ uint64_t do_sxah_OnlineAccount(uint64_t operation, uint64_t address)
 {
     tcb_t task = get_current_task();
     if (!task || !task->parent_group || operation > SXAH_ONLINE_AVATAR_SAVE) return (uint64_t)-EACCES;
-    // Only the installed control center can request this fixed, session-owned record.
+    // Only the installed control center and the trusted update checker can
+    // request this fixed, session-owned record. Other applications must not
+    // receive the rotating XINGJI refresh credential.
     spin_lock(&create_thread_lock);
     const char *path = task->parent_group->exe_path;
-    bool trusted = path && !strcmp(path, "/apps/system/ctrlmenu/ctrlmenu.elf");
+    bool trusted = path && (!strcmp(path, "/apps/system/ctrlmenu/ctrlmenu.elf") ||
+                            !strcmp(path, "/apps/system/upchker.elf"));
     spin_unlock(&create_thread_lock);
     if (!trusted) return (uint64_t)-EACCES;
     page_directory_t *directory = xapi_current_pagedir();
