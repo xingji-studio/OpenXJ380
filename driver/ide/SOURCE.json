@@ -7,7 +7,7 @@
   "sources": [
     {
       "path": "ide.cpp",
-      "sha256": "9c4594b3641365607a33169f472580b5cf403b9a678c22b48a7e7bd55cc3ec6c",
+      "sha256": "f14fd93b09b27d556056c9a55b2c114a92a4ac35f2a0ac2b197c6d241a83a345",
       "spdx": "Apache-2.0"
     }
   ]
