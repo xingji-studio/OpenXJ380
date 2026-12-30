@@ -12,6 +12,9 @@
 #include <dlinker.h>
 #include <block_access.h>
 #include <fs/boot_root.h>
+#ifdef XJ_DUAL_BOOT
+#include <fs/mbr.h>
+#endif
 #ifdef XHCI_BUILTIN
 #include <usb_boot_diagnostics.h>
 #endif
@@ -46,6 +49,9 @@ static PartitionGptIdentity partition_gpt_disks[256];
 static bool partition_inventory_complete = true;
 static char partition_inventory_error[80];
 extern BOOT_CONFIG *EFI_BC;
+#ifdef XJ_DUAL_BOOT
+#include "mbr_root.inc"
+#endif
 
 static void partition_inventory_failed(const device_t &disk, const char *reason)
 {
@@ -575,6 +581,9 @@ bool parser_block_device(vfs_node_t device, device_t disk, size_t vdisk_id)
         }
         else
         {
+#ifdef XJ_DUAL_BOOT
+            inventory_mbr(disk, vdisk_id, mbr);
+#endif
             struct MBR_DPT *boot_sector = (struct MBR_DPT *)mbr;
             if (boot_sector->bs_trail_sig != 0xAA55) { goto end; }
             for (int j = 0; j < MBR_MAX_PARTITION_NUM; j++)
@@ -706,6 +715,14 @@ bool partition_boot_disk_present(const XJ_ROOT_BINDING *binding)
         if (partition_name_is_slice(disk.drive_name) || disk.sector_size < 512 || disk.sector_size > sizeof(sector) ||
             (disk.sector_size & (disk.sector_size - 1)) || disk.size / disk.sector_size < 2)
             continue;
+#ifdef XJ_DUAL_BOOT
+        if (xj_root_binding_is_mbr(binding))
+        {
+            if (disk.sector_size == 512 && device_read(0, 1, sector, id) == 1 &&
+                xj_root_binding_matches_mbr(binding, sector)) return true;
+            continue;
+        }
+#endif
         // Include SATA/NVMe disks so an already available internal root does
         // not incur a USB wait. Read whole-device sector 1, never a partition.
         if (device_read(1, 1, sector, id) != 1) continue;
@@ -719,6 +736,9 @@ bool partition_boot_disk_present(const XJ_ROOT_BINDING *binding)
 void partition_init()
 {
     memset(partition_gpt_disks, 0, sizeof(partition_gpt_disks));
+#ifdef XJ_DUAL_BOOT
+    memset(mbr_disks, 0, sizeof(mbr_disks));
+#endif
     partition_inventory_complete = true;
     partition_inventory_error[0] = '\0';
     for (size_t i = 0; i < 256; i++)
@@ -907,6 +927,9 @@ static bool mount_named_root_fallback()
 
 static int partition_select_bound_root(const XJ_ROOT_BINDING &binding, size_t &root_index)
 {
+#ifdef XJ_DUAL_BOOT
+    if (xj_root_binding_is_mbr(&binding)) return select_mbr_root(binding, root_index);
+#endif
     if (!xj_root_binding_valid(&binding) || !partition_guid_present(xj_root_binding_disk_guid(&binding)) ||
         !partition_guid_present(xj_root_binding_root_guid(&binding)) ||
         !partition_guid_present(xj_root_binding_esp_guid(&binding)) ||
@@ -992,6 +1015,10 @@ static int partition_mount_bound_root(const XJ_ROOT_BINDING &binding)
             (void)detail;
 #endif
         }
+#ifdef XJ_DUAL_BOOT
+        if (xj_root_binding_is_mbr(&binding) && partition_inventory_complete)
+            reason = error == -ENOTUNIQ ? "duplicate MBR signature" : "MBR root not uniquely verified";
+#endif
         boot_debug::root_status(reason, error, 0, 0);
         return error;
     }

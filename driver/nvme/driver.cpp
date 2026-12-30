@@ -7,6 +7,12 @@
 #include <errno.h>
 #include <mutex.h>
 #include <wsod_storage.h>
+#ifdef XJ_DUAL_BOOT
+#include <efi/bios_boot.h>
+#include <efi/boot.h>
+#include "bios_dma.h"
+extern BOOT_CONFIG *EFI_BC;
+#endif
 
 #define NVME_CSTS_FATAL (1U << 1)
 #define NVME_CSTS_RDY (1U << 0)
@@ -499,6 +505,14 @@ NVME_CONTROLLER *nvme_driver_init(uint64_t bar0, uint64_t bar_size)
     ctrl->CAP->ASQ = (uint64_t)virt_to_phys((uint64_t)ctrl->ASQ.SQE);
     ctrl->CAP->ACQ = (uint64_t)virt_to_phys((uint64_t)ctrl->ACQ.CQE);
 
+#ifdef XJ_DUAL_BOOT
+    if (EFI_BC && (EFI_BC->boot_flags & BOOT_FLAG_BIOS) && !bios_nvme_enable_dma(bar0, bar_size))
+    {
+        write_serial_string("BIOS: NVMe PCI bus mastering unavailable\n");
+        failed_nvme(ctrl);
+        return NULL;
+    }
+#endif
     ctrl->CAP->CC = 1 | (4 << 20) | (6 << 16);
     if (NVMEWaitingRDY(ctrl, 1))
     {

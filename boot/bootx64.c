@@ -1236,6 +1236,21 @@ static int boot_device_path_matches_root_binding(const UINT8 *path, UINTN path_l
             return node[1] == 0xff && length == 4 && matched;
         if (node[0] == 4 && node[1] == 1)
         {
+#ifdef XJ_DUAL_BOOT
+            if (xj_root_binding_is_mbr(binding))
+            {
+                const XJ_ROOT_U8 *esp = binding->bytes + 48;
+                if (matched || length != 42 || node[40] != 1 || node[41] != 1 ||
+                    xj_root_binding_le32(node + 4) != xj_root_binding_le32(esp) ||
+                    xj_root_binding_le64(node + 8) != xj_root_binding_le32(esp + 4) ||
+                    xj_root_binding_le64(node + 16) != xj_root_binding_le32(esp + 8) ||
+                    xj_root_binding_le32(node + 24) != xj_root_binding_le32(binding->bytes + 16))
+                    return 0;
+                matched = 1;
+                offset += length;
+                continue;
+            }
+#endif
             if (matched || length != 42 || node[40] != 2 || node[41] != 2 ||
                 xj_root_binding_le32(node + 4) == 0)
                 return 0;

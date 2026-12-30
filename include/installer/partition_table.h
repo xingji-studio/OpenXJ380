@@ -67,6 +67,9 @@ struct LoadDiagnostic
 uint32_t   crc32(const void *, __SIZE_TYPE__);
 bool       same(const Table &, const Table &);
 int        load(const Device &, Table &, LoadDiagnostic *diagnostic = nullptr);
+#ifdef XJ_DUAL_BOOT
+int initialize_mbr(uint64_t bytes, const uint8_t *identity, Table &);
+#endif
 int        initialize(uint64_t bytes, const uint8_t disk_guid[16], Table &);
 int        entry(const Table &, unsigned number, Entry &);
 bool       free_range(const Table &, uint64_t first, uint64_t last);

@@ -12,12 +12,25 @@
 #include <krlibc.h>
 #include <proto.hpp>
 #include <task/pcb.h>
+#ifdef XJ_DUAL_BOOT
+#include <efi/boot.h>
+#include "bios_code.h"
+#include <fs/mbr.h>
+#include <installer/dual_boot.h>
+#include <syscall/file_io_scope.h>
+extern bool installer_ide_disk(const BlockExtent &);
+extern BOOT_CONFIG *EFI_BC;
+#endif
 
 extern int installer_format_ntfs_window(const BlockAccessWindow *) __attribute__((weak));
 
 namespace {
 using namespace xjinstaller;
 using namespace xjinstaller::partition;
+
+#ifdef XJ_DUAL_BOOT
+#include "dual_plan.inc"
+#endif
 
 class StorageScope {
     tcb_t task;
@@ -71,6 +84,19 @@ struct Access
     static bool read(void *opaque, uint64_t offset, void *data, size_t bytes)
     {
         auto        &a = *static_cast<Access *>(opaque);
+#ifdef XJ_DUAL_BOOT
+        // Layout and preflight run on the native syscall stack with IF clear.
+        // IDE PIO takes a sleeping channel mutex. Use the existing blocking
+        // read scope only for that transfer, with no publication locks held.
+        auto task = get_current_task();
+        if (task && task->task_level == TASK_APPLICATION_LEVEL && !are_interrupts_enabled() &&
+            installer_ide_disk(a.whole))
+        {
+            FileIoSyscallScope irqs(SYS_READ);
+            StorageScope       scope;
+            return a.valid(offset, bytes) && (vfs_read(a.node, data, offset, bytes) == bytes || a.fail());
+        }
+#endif
         StorageScope scope;
         return a.valid(offset, bytes) && (vfs_read(a.node, data, offset, bytes) == bytes || a.fail());
     }
@@ -248,6 +274,9 @@ int installer_partition_layout(const xj_inst_partition_request *request, xj_inst
         output->disk_bytes    = table->bytes;
         output->scheme        = unsigned(table->scheme);
         uint64_t cursor       = 0;
+#ifdef XJ_DUAL_BOOT
+        const bool writable = table->scheme == Scheme::Gpt || editable_mbr(*table);
+#endif
         // Sort presentation by location while retaining the GPT slot number.
         for (unsigned pass = 0; pass < table->count; ++pass)
         {
@@ -264,7 +293,11 @@ int installer_partition_layout(const xj_inst_partition_request *request, xj_inst
                 }
             }
             if (!have) break;
+#ifdef XJ_DUAL_BOOT
+            if (writable && chosen.first > cursor)
+#else
             if (table->scheme == Scheme::Gpt && chosen.first > cursor)
+#endif
             {
                 uint64_t start = cursor > table->first ? cursor : table->first;
                 start          = (start + Alignment - 1) / Alignment * Alignment;
@@ -272,18 +305,31 @@ int installer_partition_layout(const xj_inst_partition_request *request, xj_inst
                 if (end > start) add(*output, start, end - 1, 0, 0, XJ_INST_NATIVE_PARTITION_FREE);
             }
             unsigned flags = (chosen.esp ? XJ_INST_NATIVE_PARTITION_ESP : 0) |
+#ifdef XJ_DUAL_BOOT
+                             (!writable ? XJ_INST_NATIVE_PARTITION_READONLY : 0);
+#else
                              (table->scheme != Scheme::Gpt ? XJ_INST_NATIVE_PARTITION_READONLY : 0);
+#endif
             add(*output, chosen.first, chosen.last, chosen.number, unsigned(filesystem(access, chosen)), flags);
             cursor = chosen.last + 1;
             // The next occupied entry can be unaligned. Do not round it away.
         }
+#ifdef XJ_DUAL_BOOT
+        if (writable || table->scheme == Scheme::Empty)
+#else
         if (table->scheme == Scheme::Gpt || table->scheme == Scheme::Empty)
+#endif
         {
             if (cursor < table->first) cursor = table->first;
             cursor       = ((cursor + Alignment - 1) / Alignment) * Alignment;
             uint64_t end = (table->last + 1) / Alignment * Alignment;
             if (end > cursor) add(*output, cursor, end - 1, 0, 0, XJ_INST_NATIVE_PARTITION_FREE);
         }
+#ifdef XJ_DUAL_BOOT
+        if (writable || table->scheme == Scheme::Empty)
+            for (unsigned i = 0; i < output->count; ++i)
+                output->rows[i].flags |= boot_flags(*table, output->rows[i].number != 0);
+#endif
         if (access.failed) error = -EIO;
     }
     error = finish(request->target_handle, access, error);
@@ -302,6 +348,17 @@ void installer_release_partition_plan(const xjinstaller::PartitionInstall *selec
 
 int installer_partition_prepare(const xj_inst_partition_request *request, bool install, installer::JobRequest *job)
 {
+#ifdef XJ_DUAL_BOOT
+    bool dual = install && request && request->action == XJ_INST_INSTALL_DUAL;
+    xj_inst_partition_request normalized{};
+    if (dual)
+    {
+        if (request->esp_partition || request->esp_handle || request->esp_fingerprint) return -EINVAL;
+        normalized = *request;
+        normalized.action = 0;
+        request = &normalized;
+    }
+#endif
     if (!request || !job || !request->fingerprint || !request->target_handle || request->filesystem < 1 ||
         request->filesystem > 4 || (install && (request->action || request->filesystem != 2)) ||
         (!install && (request->action < 1 || request->action > 3 || request->esp_handle || request->esp_partition ||
@@ -318,15 +375,39 @@ int installer_partition_prepare(const xj_inst_partition_request *request, bool i
     }
     error = load_table(access, plan->before, request->target_handle, "target");
     if (!error && plan->before.fingerprint != request->fingerprint) error = -ESTALE;
+#ifdef XJ_DUAL_BOOT
+    if (!error && plan->before.scheme != Scheme::Gpt && plan->before.scheme != Scheme::Empty &&
+        !editable_mbr(plan->before)) error = -EOPNOTSUPP;
+    if (!error && install)
+    {
+        unsigned flags = boot_flags(plan->before, request->partition != 0);
+        if (!dual && (flags & XJ_INST_BOOT_REQUIRED)) error = -EOPNOTSUPP;
+        if (dual && !(flags & XJ_INST_BOOT_AVAILABLE)) error = -EOPNOTSUPP;
+        if (dual && (flags & XJ_INST_BOOT_NO_SLOT)) error = -ENOSPC;
+        plan->bios = dual;
+    }
+#else
     if (!error && plan->before.scheme != Scheme::Gpt && plan->before.scheme != Scheme::Empty) error = -EOPNOTSUPP;
+#endif
     plan->after = plan->before;
     if (!error && plan->before.scheme == Scheme::Empty)
     {
         if (request->partition || (!install && request->action != XJ_INST_NATIVE_PARTITION_CREATE))
             error = -EINVAL;
+#ifdef XJ_DUAL_BOOT
+        else if (mbr_target(plan->before))
+            error = initialize_mbr(plan->before.bytes, job->factory.identities.disk, plan->after);
+#endif
         else
             error = initialize(plan->before.bytes, job->factory.identities.disk, plan->after);
     }
+#ifdef XJ_DUAL_BOOT
+    if (!error && dual && plan->after.scheme == Scheme::Mbr && !xjmbr::read32(plan->after.mbr + 440))
+    {
+        memcpy(plan->after.mbr + 440, job->factory.identities.disk, 4);
+        if (!xjmbr::read32(plan->after.mbr + 440)) plan->after.mbr[440] = 1;
+    }
+#endif
     plan->root_number     = request->partition;
     plan->tool_filesystem = request->filesystem;
     if (!error && (!request->partition || (!install && request->action == XJ_INST_NATIVE_PARTITION_CREATE)))
@@ -384,6 +465,9 @@ int installer_partition_prepare(const xj_inst_partition_request *request, bool i
         if (!error)
         {
             error = load_table(other, plan->esp_before, request->esp_handle, "esp");
+#ifdef XJ_DUAL_BOOT
+            if (!error && plan->esp_before.scheme != Scheme::Gpt) error = -EOPNOTSUPP;
+#endif
             Entry esp{};
             if (!error && (other.whole.physical_device == access.whole.physical_device ||
                            plan->esp_before.fingerprint != request->esp_fingerprint ||

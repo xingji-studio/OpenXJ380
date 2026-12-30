@@ -19,6 +19,12 @@
 #include <task/scheduler.h>
 #include "../../driver/fs/ext4/format.h"
 #include "../../driver/fs/ext4/native.h"
+#ifdef XJ_DUAL_BOOT
+#include <efi/boot.h>
+#include "bios_code.h"
+#include <fs/mbr.h>
+extern BOOT_CONFIG *EFI_BC;
+#endif
 
 extern int installer_register_boot_entry(const xjinstaller::PartitionInstall *) __attribute__((weak));
 
@@ -169,6 +175,10 @@ bool flush(void *opaque)
     return vfs_ioctl(context->target, IOBLKSYNC, nullptr) == 0 || fail_io(context);
 }
 
+#ifdef XJ_DUAL_BOOT
+#include "bios_publish.inc"
+#endif
+
 bool window_read(void *opaque, uint64_t offset, void *data, size_t bytes)
 {
     auto *window = static_cast<WindowReader *>(opaque);
@@ -200,6 +210,10 @@ int preflight(FactoryContext *context, const uint8_t *package, size_t bytes)
         context->options.esp_bytes / 512 > EspMaximumSectors) return -EINVAL;
     int error = 0;
     const auto *selected = context->options.partition;
+#ifdef XJ_DUAL_BOOT
+    if (bios_firmware() && (!selected || !selected->bios)) return -EOPNOTSUPP;
+    if (selected && selected->after.scheme == partition::Scheme::Mbr && !selected->bios) return -EOPNOTSUPP;
+#endif
     if (selected)
     {
         if (!installer_register_boot_entry) return -EOPNOTSUPP;
@@ -217,6 +231,15 @@ int preflight(FactoryContext *context, const uint8_t *package, size_t bytes)
         memcpy(context->options.identities.root, root.guid, 16);
         memcpy(context->options.identities.esp, esp.guid, 16);
         context->options.esp_bytes = (esp.last - esp.first + 1) * 512;
+#ifdef XJ_DUAL_BOOT
+        if (selected->bios)
+        {
+            if (!new_bios_volume(context)) return -EOPNOTSUPP;
+            context->options.esp_bytes -= partition::MiB;
+            if (selected->after.scheme == partition::Scheme::Mbr)
+                mbr_identity(*selected, context->options.identities);
+        }
+#endif
         context->partition_scratch = allocate<partition::Table>();
         if (!context->partition_scratch) return -ENOMEM;
     }
@@ -355,6 +378,14 @@ int preflight(FactoryContext *context, const uint8_t *package, size_t bytes)
     memcpy(binding.bytes + 32, context->options.identities.root, 16);
     memcpy(binding.bytes + 48, context->options.identities.esp, 16);
     memcpy(binding.bytes + 64, context->options.filesystem_uuid, 16);
+#ifdef XJ_DUAL_BOOT
+    if (selected && selected->after.scheme == partition::Scheme::Mbr)
+    {
+        binding.bytes[8] = XJ_ROOT_BINDING_MBR_VERSION;
+        if (!xj_root_binding_mbr_fields_valid(&binding) ||
+            !xj_root_binding_matches_mbr(&binding, selected->after.mbr)) return -EINVAL;
+    }
+#endif
     if (fat32)
     {
         binding.bytes[8] = XJ_ROOT_BINDING_FAT32_VERSION;
@@ -592,6 +623,9 @@ int execute(FactoryContext *context, const uint8_t *package, size_t bytes)
     if (error || !context->esp_verify->complete || !context->publication.ready) return error ? error : -EIO;
     if (context->publication.sector_offset % 512 || context->publication.sector_offset > context->esp_reader.bytes ||
         512 > context->esp_reader.bytes - context->publication.sector_offset) return -EUCLEAN;
+#ifdef XJ_DUAL_BOOT
+    if (context->options.partition && context->options.partition->bios && !bios_stage(context)) return -EIO;
+#endif
     phase(context, FactoryPhase::EspVerified);
     report_progress(context->options.progress, InstallStage::VerifyingEsp, 1, 1);
     report_progress(context->options.progress, InstallStage::Activating, 0, 3);
@@ -606,10 +640,22 @@ int execute(FactoryContext *context, const uint8_t *package, size_t bytes)
     report_progress(context->options.progress, InstallStage::Activating, 2, 3);
     if (!read(esp_owner, activation, context->esp_verify->data, 512) ||
         memcmp(context->esp_verify->data, context->publication.sector, 512)) return -EIO;
+#ifdef XJ_DUAL_BOOT
+    if (context->options.partition && context->options.partition->bios)
+    {
+        error = publish_bios_code(context);
+        if (error) return error;
+    }
+#endif
     phase(context, FactoryPhase::ActivationDurable); status.activation_durable = true;
     if (context->options.partition)
     {
+#ifdef XJ_DUAL_BOOT
+        if (!bios_firmware())
+            status.boot_registration_error = installer_register_boot_entry(context->options.partition);
+#else
         status.boot_registration_error = installer_register_boot_entry(context->options.partition);
+#endif
         if (status.boot_registration_error) return status.boot_registration_error;
     }
     report_progress(context->options.progress, InstallStage::Activating, 3, 3);

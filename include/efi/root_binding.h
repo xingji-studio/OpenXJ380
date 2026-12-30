@@ -97,6 +97,52 @@ static inline XJ_ROOT_U32 xj_root_binding_kernel_crc32c(const XJ_ROOT_BINDING *b
     return xj_root_binding_le32(binding->bytes + XJ_ROOT_BINDING_KERNEL_CRC32C_OFFSET);
 }
 
+#ifdef XJ_DUAL_BOOT
+// Version 3 keeps the original 96-byte ABI. The first 16-byte field is
+// the MBR disk signature padded with zeros. The next two fields are
+// {one-based slot, first LBA, sector count, type}, all little-endian u32.
+#define XJ_ROOT_BINDING_MBR_VERSION 3U
+static inline int xj_root_binding_is_mbr(const XJ_ROOT_BINDING *binding)
+{
+    return binding && xj_root_binding_le32(binding->bytes + 8) == XJ_ROOT_BINDING_MBR_VERSION;
+}
+
+static inline int xj_root_binding_mbr_fields_valid(const XJ_ROOT_BINDING *binding)
+{
+    const XJ_ROOT_U8 *root = binding->bytes + 32, *esp = binding->bytes + 48;
+    const XJ_ROOT_U32 r = xj_root_binding_le32(root), e = xj_root_binding_le32(esp);
+    const XJ_ROOT_U64 rs = xj_root_binding_le32(root + 4), es = xj_root_binding_le32(esp + 4);
+    const XJ_ROOT_U64 rn = xj_root_binding_le32(root + 8), en = xj_root_binding_le32(esp + 8);
+    if (!xj_root_binding_le32(binding->bytes + 16) || !r || r > 4 || !e || e > 4 || r == e ||
+        !rs || !es || !rn || !en || rs + rn > (1ULL << 32) || es + en > (1ULL << 32) ||
+        (rs < es + en && es < rs + rn) ||
+        xj_root_binding_le32(root + 12) != 0x83 || xj_root_binding_le32(esp + 12) != 0xef)
+        return 0;
+    for (unsigned i = 20; i < 32; ++i) if (binding->bytes[i]) return 0;
+    for (unsigned i = 64; i < 80; ++i) if (binding->bytes[i]) return 1;
+    return 0;
+}
+
+// Only call with a validated descriptor. Check both slots, including type.
+// The kernel additionally validates every MBR range and disk uniqueness.
+static inline int xj_root_binding_matches_mbr(const XJ_ROOT_BINDING *binding, const XJ_ROOT_U8 sector[512])
+{
+    if (!xj_root_binding_is_mbr(binding) || sector[510] != 0x55 || sector[511] != 0xaa ||
+        xj_root_binding_le32(sector + 440) != xj_root_binding_le32(binding->bytes + 16)) return 0;
+    for (unsigned i = 32; i <= 48; i += 16)
+    {
+        const XJ_ROOT_U8 *field = binding->bytes + i;
+        const XJ_ROOT_U32 n = xj_root_binding_le32(field);
+        if (!n || n > 4) return 0;
+        const XJ_ROOT_U8 *slot = sector + 446 + 16 * (n - 1);
+        if (slot[4] != xj_root_binding_le32(field + 12) ||
+            xj_root_binding_le32(slot + 8) != xj_root_binding_le32(field + 4) ||
+            xj_root_binding_le32(slot + 12) != xj_root_binding_le32(field + 8)) return 0;
+    }
+    return 1;
+}
+
+#endif
 static inline int xj_root_binding_valid(const XJ_ROOT_BINDING *binding)
 {
     static const XJ_ROOT_U8 magic[8] = {'X', 'J', 'R', 'O', 'O', 'T', '0', '1'};
@@ -104,6 +150,12 @@ static inline int xj_root_binding_valid(const XJ_ROOT_BINDING *binding)
     for (unsigned i = 0; i < sizeof(magic); ++i)
         if (binding->bytes[i] != magic[i]) return 0;
     const XJ_ROOT_U32 version = xj_root_binding_le32(binding->bytes + 8);
+#ifdef XJ_DUAL_BOOT
+    if (version == XJ_ROOT_BINDING_MBR_VERSION)
+        return xj_root_binding_le32(binding->bytes + 12) == XJ_ROOT_BINDING_SIZE &&
+               xj_root_binding_kernel_bytes(binding) && xj_root_binding_mbr_fields_valid(binding) &&
+               xj_root_binding_crc32c(binding->bytes, 92) == xj_root_binding_le32(binding->bytes + 92);
+#endif
     if ((version != XJ_ROOT_BINDING_VERSION && version != XJ_ROOT_BINDING_FAT32_VERSION) ||
         xj_root_binding_le32(binding->bytes + 12) != XJ_ROOT_BINDING_SIZE ||
         xj_root_binding_kernel_bytes(binding) == 0)

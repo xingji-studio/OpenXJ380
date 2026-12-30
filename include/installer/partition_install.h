@@ -14,5 +14,8 @@ struct PartitionInstall
     unsigned         root_number, esp_number;
     unsigned         tool_filesystem;
     bool             reuse_esp, separate_disk;
+#ifdef XJ_DUAL_BOOT
+    bool             bios;
+#endif
 };
 } // namespace xjinstaller

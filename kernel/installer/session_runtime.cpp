@@ -3,6 +3,12 @@
 
 #include "../build_settings.h"
 #include <block_source.h>
+#ifdef XJ_DUAL_BOOT
+#include <efi/bios_boot.h>
+#include <efi/boot_serial_log.h>
+extern int bios_source_begin(const XJ_BIOS_HEADER *);
+extern int bios_source_resolve(XJ_INSTALLER_SOURCE *);
+#endif
 #include <cpu/msr.h>
 #include <cpu/regio.h>
 #include <installer/boot_proof.h>
@@ -370,6 +376,16 @@ int session_boot_prepare(const BOOT_CONFIG &config, const void *original_config)
                                   (unsigned long long)closure_report.high_leaf_count,
                                   (unsigned long long)closure_report.first_table, closure_report.first_level,
                                   closure_report.first_index, (unsigned long long)closure_report.first_entry);
+#ifdef XJ_DUAL_BOOT
+    if (config.boot_flags & BOOT_FLAG_BIOS)
+    {
+        auto *extension = static_cast<const uint8_t *>(original_config) + XJ_BIOS_BOOT_OFFSET(BOOT_CONFIG);
+        static_assert(XJ_BIOS_BOOT_OFFSET(BOOT_CONFIG) + sizeof(XJ_BIOS_HEADER) <= sizeof(BOOT_CONFIG));
+        if ((config.boot_flags & (BOOT_FLAG_GOP_PROBE | BOOT_FLAG_SERIAL_LOG)) ||
+            bios_source_begin(reinterpret_cast<const XJ_BIOS_HEADER *>(extension)))
+            return boot_refuse("bios-source-header", -22);
+    }
+#endif
     saved_config = config;
     package_proof = proof;
     // Keep the existing combined record-arena limit independent of the larger
@@ -388,6 +404,14 @@ int session_packages_prepare()
 {
     if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) != memory_proven) return -19;
     // Boot-thread only; no state/registry lock may cover allocation or parsing.
+#ifdef XJ_DUAL_BOOT
+    if (saved_config.boot_flags & BOOT_FLAG_BIOS)
+    {
+        int error = bios_source_resolve(&saved_config.installer_handoff.source);
+        write_serial_fmt_heapless("BIOS: physical installer source result=%d\n", error);
+        if (error) return refuse(error);
+    }
+#endif
     uint64_t budget = arena_budget;
     int result = validate_package(saved_config.installer_handoff.root, true, budget, &root_records, root_plan);
     ext4_span = saved_config.installer_handoff.system;

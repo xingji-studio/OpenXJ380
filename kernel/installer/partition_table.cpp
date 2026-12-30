@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <installer/partition_table.h>
+#ifdef XJ_DUAL_BOOT
+#include <fs/mbr.h>
+#endif
 
 namespace xjinstaller::partition {
 namespace {
@@ -235,6 +238,10 @@ bool same(const Table &a, const Table &b)
            equal(a.backup, b.backup, 512) && equal(a.entries, b.entries, sizeof(a.entries));
 }
 
+#ifdef XJ_DUAL_BOOT
+#include "mbr_editor.inc"
+#endif
+
 int load(const Device &d, Table &t, LoadDiagnostic *diagnostic)
 {
     if (diagnostic) *diagnostic = {};
@@ -261,6 +268,10 @@ int load(const Device &d, Table &t, LoadDiagnostic *diagnostic)
         {
             t.scheme = Scheme::Mbr;
             t.count  = 4;
+#ifdef XJ_DUAL_BOOT
+            t.first = Alignment;
+            t.last = d.bytes / 512 - 1;
+#endif
             // A protective/hybrid MBR with a missing GPT is damaged, not MBR.
             for (unsigned i = 0; i < 4; ++i)
                 if (t.mbr[446 + i * 16 + 4] == 0xee)
@@ -401,6 +412,18 @@ int entry(const Table &t, unsigned number, Entry &e)
 
 bool free_range(const Table &t, uint64_t first, uint64_t last)
 {
+#ifdef XJ_DUAL_BOOT
+    if (t.scheme == Scheme::Mbr)
+    {
+        if (!mbr_valid(t) || first < Alignment || first > last || last >= t.bytes / 512) return false;
+        for (unsigned i = 1; i <= 4; ++i)
+        {
+            Entry e;
+            if (entry(t, i, e) || (e.occupied && first <= e.last && e.first <= last)) return false;
+        }
+        return true;
+    }
+#endif
     if (t.scheme != Scheme::Gpt || first < t.first || last > t.last || first > last) return false;
     for (unsigned i = 1; i <= t.count; ++i)
     {
@@ -415,6 +438,9 @@ int create(Table &t, uint64_t first, uint64_t sectors, const uint8_t guid[16], F
            unsigned &number)
 {
     number = 0;
+#ifdef XJ_DUAL_BOOT
+    if (t.scheme == Scheme::Mbr) return mbr_create(t, first, sectors, fs, esp, number);
+#endif
     if (!guid || empty(guid, 16) || !sectors || first % Alignment || sectors % Alignment ||
         sectors - 1 > uint64_t(-1) - first || !free_range(t, first, first + sectors - 1) || fs < Filesystem::Fat32 ||
         fs > Filesystem::Ntfs || (esp && fs != Filesystem::Fat32))
@@ -445,6 +471,9 @@ int create(Table &t, uint64_t first, uint64_t sectors, const uint8_t guid[16], F
 
 int erase(Table &t, unsigned number)
 {
+#ifdef XJ_DUAL_BOOT
+    if (t.scheme == Scheme::Mbr) return mbr_change(t, number, Filesystem::Unknown, true);
+#endif
     Entry e;
     if (t.scheme != Scheme::Gpt || entry(t, number, e) || !e.occupied) return Invalid;
     zero(t.entries + (number - 1) * 128, 128);
@@ -454,6 +483,9 @@ int erase(Table &t, unsigned number)
 
 int set_filesystem(Table &t, unsigned number, Filesystem fs)
 {
+#ifdef XJ_DUAL_BOOT
+    if (t.scheme == Scheme::Mbr) return mbr_change(t, number, fs, false);
+#endif
     Entry e;
     if (t.scheme != Scheme::Gpt || entry(t, number, e) || !e.occupied || fs < Filesystem::Fat32 ||
         fs > Filesystem::Ntfs || (e.esp && fs != Filesystem::Fat32))
@@ -466,6 +498,9 @@ int set_filesystem(Table &t, unsigned number, Filesystem fs)
 int split_for_install(Table &t, unsigned number, const uint8_t guid[16], unsigned &esp_number)
 {
     esp_number = 0;
+#ifdef XJ_DUAL_BOOT
+    if (t.scheme == Scheme::Mbr) return mbr_split(t, number, esp_number);
+#endif
     Entry e;
     if (entry(t, number, e) || !e.occupied || e.esp || e.first % Alignment) return Invalid;
     constexpr uint64_t esp_sectors = DefaultEspBytes / 512;
@@ -490,6 +525,9 @@ int split_for_install(Table &t, unsigned number, const uint8_t guid[16], unsigne
 
 int commit(const Device &d, const Table &before, const Table &after, Table &scratch)
 {
+#ifdef XJ_DUAL_BOOT
+    if (after.scheme == Scheme::Mbr) return mbr_commit(d, before, after, scratch);
+#endif
     if (&scratch == &before || &scratch == &after || !d.write || !d.flush || d.bytes != before.bytes ||
         after.bytes != before.bytes || (before.scheme != Scheme::Gpt && before.scheme != Scheme::Empty) || check(after))
         return Invalid;

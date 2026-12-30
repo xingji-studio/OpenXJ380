@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // Original bounded physical-source provenance for installer safety.
 #include <block_source.h>
+#ifdef XJ_DUAL_BOOT
+#include <efi/bios_boot.h>
+#include <fs/vfs/devfs.h>
+#include <krlibc.h>
+#endif
 #include <errno.h>
 #include <pci/mcfg.h>
 
@@ -143,6 +148,10 @@ static bool authentic_pci_path(const BlockSourceHardware &h, const XJ_INSTALLER_
 
 } // namespace
 
+#ifdef XJ_DUAL_BOOT
+#include "bios_source.inc"
+#endif
+
 int block_source_register(uint32_t device, const BlockSourceHardware &hardware)
 {
     if (device >= kSourceDevices || !valid_hardware(hardware)) return -EINVAL;
@@ -167,6 +176,9 @@ int block_source_match(const XJ_INSTALLER_SOURCE &source, BlockExtent *whole)
 {
     if (!whole) return -EINVAL;
     *whole = {};
+#ifdef XJ_DUAL_BOOT
+    if (__atomic_load_n(&bios_selected, __ATOMIC_ACQUIRE)) return bios_recheck(source, whole);
+#endif
     if (!xj_installer_source_valid(&source)) return -EOPNOTSUPP;
     uint64_t revision;
     {
@@ -218,6 +230,11 @@ int block_source_match(const XJ_INSTALLER_SOURCE &source, BlockExtent *whole)
 
 bool block_source_is_boot_usb(const XJ_INSTALLER_SOURCE &source, const BlockSourceHardware &hardware)
 {
+#ifdef XJ_DUAL_BOOT
+    // A BIOS drive number conveys no USB topology. Until the physical
+    // source is proven, guard every candidate before publishing its node.
+    if (bios_header.block_bytes == 512 && hardware.transport == XJ_INSTALLER_SOURCE_USB) return true;
+#endif
     return source.transport == XJ_INSTALLER_SOURCE_USB && xj_installer_source_valid(&source) &&
            valid_hardware(hardware) && same_hardware(hardware, source) && hardware.bytes == source.physical_bytes &&
            hardware.block_size == source.physical_block_size &&

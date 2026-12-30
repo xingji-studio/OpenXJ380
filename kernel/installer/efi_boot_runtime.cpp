@@ -188,9 +188,26 @@ int installer_register_boot_entry(const xjinstaller::PartitionInstall *plan)
     xjinstaller::partition::Entry esp{};
     int                           result = xjinstaller::partition::entry(table, plan->esp_number, esp);
     size_t                        bytes  = 0;
+#ifdef XJ_DUAL_BOOT
+    const bool mbr = table.scheme == xjinstaller::partition::Scheme::Mbr;
+    if (!result && mbr)
+    {
+        memset(esp.guid, 0, sizeof(esp.guid));
+        memcpy(esp.guid, table.mbr + 440, 4);
+    }
+#endif
     if (!result)
         result = xjinstaller::efi_boot_option(plan->esp_number, esp.first, esp.last - esp.first + 1, esp.guid,
                                               work->option, sizeof(work->option), bytes);
+#ifdef XJ_DUAL_BOOT
+    if (!result && mbr)
+    {
+        // HD() uses the MBR disk signature instead of a partition GUID.
+        constexpr size_t hd = 6 + sizeof("XJ380") * 2;
+        if (bytes < hd + 42 || work->option[hd] != 4 || work->option[hd + 1] != 1) result = -EINVAL;
+        else work->option[hd + 40] = work->option[hd + 41] = 1;
+    }
+#endif
     if (!result)
     {
         if (__atomic_test_and_set(&firmware_busy, __ATOMIC_ACQUIRE))
