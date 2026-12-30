@@ -388,8 +388,10 @@ def root_objects(
         objs.append(obj)
     for src in c_files:
         obj = Path("out") / src.relative_to(ROOT).with_suffix(".o")
-        acpi_flags = {"c_flags": "$C_FLAGS $UACPI_FLAGS"} if src.parent.as_posix().endswith(("/third_party/uacpi/source", "/driver/acpi")) else None
-        n.build(obj, "root_cc", src, implicit=[settings, config], variables=acpi_flags)
+        source_flags = {"c_flags": "$C_FLAGS $UACPI_FLAGS"} if src.parent.as_posix().endswith(("/third_party/uacpi/source", "/driver/acpi")) else None
+        if src.parent.as_posix().endswith(("/third_party/jitterentropy/src", "/kernel/jent")):
+            source_flags = {"c_flags": "$C_FLAGS -O0 -I./kernel/jent -I./third_party/jitterentropy"}
+        n.build(obj, "root_cc", src, implicit=[settings, config], variables=source_flags)
         objs.append(obj)
     for src in cpp_files:
         obj = Path("out") / src.relative_to(ROOT).with_suffix(".o")
@@ -568,6 +570,8 @@ def main() -> None:
     n.var("ROOT_SOURCE_DIRS", " ".join(root_source_roots))
     n.var_list("NASM_FILES", nasm_files)
     n.var_list("ASM_FILES", asm_files)
+    c_files.extend(ROOT / "third_party/jitterentropy/src" / f"jitterentropy-{part}.c"
+                   for part in ("base", "gcd", "health", "noise", "sha3", "timer"))
     n.var_list("C_FILES", c_files)
     n.var_list("CPP_FILES", cpp_files)
     n.var_list("HEADER_FILES", headers("include"))
@@ -713,6 +717,7 @@ def main() -> None:
     n.build("out/BOOTX64.efi", "boot", ["boot/bootx64.c", "boot/bootlib.c"],
             implicit=find_files("boot/include", (".h",)) +
                      [Path("include/efi/root_binding.h"), Path("include/efi/installer_handoff.h"),
+                      Path("include/efi/boot_entropy.h"),
                       Path("include/installer/payloads.h")])
     n.build("font/hankaku.o", "objcopy_bin", "font/hankaku.bin", variables={"bin_input": "./font/hankaku.bin"})
     n.build("out/kernel.krl", "kernel_link", kernel_objs + [Path("font/hankaku.o"), Path("liballoc-x86_64.a")], implicit=["linker.ld"])

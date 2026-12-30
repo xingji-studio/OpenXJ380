@@ -1,13 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <rng.h>
+#include <efi/boot_entropy.h>
+#include <task/scheduler.h>
 
 #include <cpu/lock.h>
+#include <mutex.h>
 #include <dlinker.h>
 #include <krlibc.h>
 #include <proto.hpp>
 #include <rtc.h>
 #include <task/pcb.h>
 #include <virtio/rng.h>
+
+extern "C" int rng_collect_jitter(unsigned char *output, size_t bytes);
 
 static void secure_zero(void *buffer, size_t bytes)
 {
@@ -73,6 +78,10 @@ struct Generator
 spin_t rng_lock = SPIN_INIT;
 Generator secure_rng, ordinary_rng;
 uint64_t identifier_sequence;
+XJ_BOOT_ENTROPY boot_seed;
+mutex_t jitter_mutex = {SPIN_INIT, MUTEX_UNLOCKED, NULL, NULL, 0, false};
+bool input_tsc;
+uint64_t input_pool[4];
 constexpr size_t kReseedBytes = 1024 * 1024;
 
 // Optional instructions are only called after checking the current CPU.
@@ -127,12 +136,34 @@ static bool cpu_random(void *buffer, size_t length, bool seed)
     return true;
 }
 
+static bool has_tsc_instruction()
+{
+    uint32_t a, b, c, d;
+    asm_cpuid(0, 0, &a, &b, &c, &d);
+    if (a < 1) return false;
+    asm_cpuid(1, 0, &a, &b, &c, &d);
+    return (d & (1U << 4)) != 0;
+}
+
+static bool jitter_seed(uint8_t seed[44])
+{
+    // Startup calibration is global. Only a schedulable caller may allocate
+    // a collector. Never wait behind another sampler or run in IRQ context.
+    if (!scheduler_is_enabled() || !are_interrupts_enabled() || !has_tsc_instruction()) return false;
+    if (mutex_trylock_recoverable(&jitter_mutex, nullptr)) return false;
+    int status = rng_collect_jitter(seed, 44);
+    mutex_unlock(&jitter_mutex);
+    if (status) write_serial_fmt("rng: jitter collection failed (%d)\n", status);
+    return status == 0;
+}
+
 static bool seed_material(uint8_t seed[44], RandomSource *source, bool nonblocking)
 {
     *source = RandomSource::Unavailable;
     if (cpu_random(seed, 44, true)) *source = RandomSource::Rdseed;
     else if (virtio_rng_read(seed, 44, nonblocking)) *source = RandomSource::Virtio;
     else if (cpu_random(seed, 44, false)) *source = RandomSource::Rdrand;
+    else if (!nonblocking && jitter_seed(seed)) *source = RandomSource::Jitter;
     else
     {
         secure_zero(seed, 44);
@@ -156,6 +187,17 @@ static void install_seed(Generator &state, const uint8_t seed[44], RandomSource 
         uint32_t word;
         memcpy(&word, seed + 32 + 4 * i, sizeof(word));
         state.nonce[i] ^= word;
+    }
+    // Event timing only personalizes an independently seeded private block.
+    // Atomic exchanges keep IRQ handlers out of the generator lock.
+    if (&state == &secure_rng)
+    {
+        for (unsigned i = 0; i < 4; ++i)
+        {
+            uint64_t mix = __atomic_exchange_n(&input_pool[i], 0, __ATOMIC_RELAXED);
+            state.key[2 * i] ^= uint32_t(mix);
+            state.key[2 * i + 1] ^= uint32_t(mix >> 32);
+        }
     }
     uint8_t block[64];
     rng_chacha20_block(state.key, state.counter, state.nonce, block);
@@ -213,11 +255,7 @@ static uint64_t read_identifier_tsc()
 
 static uint64_t identifier_timestamp()
 {
-    uint32_t a, b, c, d;
-    asm_cpuid(0, 0, &a, &b, &c, &d);
-    if (a < 1) return 0;
-    asm_cpuid(1, 0, &a, &b, &c, &d);
-    return (d & (1U << 4)) ? read_identifier_tsc() : 0;
+    return has_tsc_instruction() ? read_identifier_tsc() : 0;
 }
 
 static uint64_t splitmix64(uint64_t *state)
@@ -248,17 +286,51 @@ const char *rng_source_name(RandomSource source)
     case RandomSource::Rdseed: return "rdseed";
     case RandomSource::Virtio: return "virtio-rng";
     case RandomSource::Rdrand: return "rdrand";
+    case RandomSource::Firmware: return "uefi";
+    case RandomSource::Tpm: return "tpm2";
+    case RandomSource::Jitter: return "jitter";
     case RandomSource::Software: return "software";
     default: return "unavailable";
     }
 }
 
+void rng_process_exit(process_control_block *process)
+{
+    // A killed sampler must not strand future callers behind its dead TCB.
+    mutex_abort_for_process(&jitter_mutex, process);
+}
+
+void rng_record_event(RandomEvent event)
+{
+    if (!__atomic_load_n(&input_tsc, __ATOMIC_RELAXED)) return;
+    uint64_t ticks = read_identifier_tsc();
+    unsigned slot = (unsigned(event) + ((ticks >> 7) & 1)) & 3;
+    __atomic_fetch_add(&input_pool[slot], ticks, __ATOMIC_RELAXED);
+}
+
+void rng_take_boot_seed(void *tail)
+{
+    auto *seed = static_cast<XJ_BOOT_ENTROPY *>(tail);
+    if (xj_seed_valid(seed)) memcpy(&boot_seed, seed, sizeof(boot_seed));
+    secure_zero(seed, sizeof(*seed));
+}
+
 void rng_init()
 {
+    __atomic_store_n(&input_tsc, has_tsc_instruction(), __ATOMIC_RELAXED);
     virtio_rng_init();
     // Boot has scheduling/IRQs closed. Post DMA now, without waiting for it;
     // later runtime callers can collect a completion or wait with scheduling open.
     prepare_secure(true);
+    if (xj_seed_valid(&boot_seed))
+    {
+        RandomSource firmware = boot_seed.source == XJ_SEED_EFI ? RandomSource::Firmware : RandomSource::Tpm;
+        spin_lock(&rng_lock);
+        install_seed(secure_rng, boot_seed.bytes, secure_rng.initialized ? secure_rng.source : firmware);
+        spin_unlock(&rng_lock);
+        secure_zero(&boot_seed, sizeof(boot_seed));
+        write_serial_fmt("rng: firmware seed=%s\n", rng_source_name(firmware));
+    }
     uint8_t discarded;
     get_random_bytes(&discarded, 1);
     secure_zero(&discarded, sizeof(discarded));

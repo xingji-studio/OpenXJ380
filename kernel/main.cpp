@@ -34,6 +34,7 @@
 #include <openxj380/syscall.h>
 #include <pci/pci.h>
 #include <rng.h>
+#include <efi/boot_entropy.h>
 #include <pipe.h>
 #include <power.h>
 #include <acpi/runtime.h>
@@ -129,6 +130,7 @@ extern "C" void OpenXJ380Socket_UnregisterKeyboardHook(OpenXJ380KeyboardInterrup
 
 extern "C" bool OpenXJ380Socket_MouseInterrupte(const OpenXJ380MouseInterruptInfo *event)
 {
+    if (event) rng_record_event(RandomEvent::Mouse);
 #if !OPENXJ380_INPUT_OUTPUT_DISABLED
     OpenXJ380MouseInterruptHook hook = __atomic_load_n(&g_openxj380_mouse_hook, __ATOMIC_ACQUIRE);
     return hook != NULL && event != NULL && hook(event);
@@ -140,6 +142,7 @@ extern "C" bool OpenXJ380Socket_MouseInterrupte(const OpenXJ380MouseInterruptInf
 
 extern "C" bool OpenXJ380Socket_KeyboardInterrupt(const OpenXJ380KeyboardInterruptInfo *event)
 {
+    if (event) rng_record_event(RandomEvent::Keyboard);
 #if !OPENXJ380_INPUT_OUTPUT_DISABLED
     OpenXJ380KeyboardInterruptHook hook = __atomic_load_n(&g_openxj380_keyboard_hook, __ATOMIC_ACQUIRE);
     return hook != NULL && event != NULL && hook(event);
@@ -233,6 +236,7 @@ extern "C" void OpenXJ380Socket_UnregisterProcessExitHook(OpenXJ380ProcessExitHo
 
 extern "C" void OpenXJ380Socket_NotifyProcessExit(void *process)
 {
+    if (process) rng_process_exit((pcb_t)process);
 #if !OPENXJ380_GUI_DISABLED
     OpenXJ380ProcessExitHook hook = __atomic_load_n(&g_openxj380_process_exit_hook, __ATOMIC_ACQUIRE);
     if (hook != NULL && process != NULL) hook(process);
@@ -597,6 +601,14 @@ extern "C" void KernelMain(const FrameBufferConfig &fbc, EFI_SYSTEM_TABLE &Syste
                (const unsigned char *)BootConfigIn + __builtin_offsetof(BOOT_CONFIG, gop_probe),
                sizeof(g_kernel_boot_config.gop_probe));
     BOOT_CONFIG &BootConfig = g_kernel_boot_config;
+    if (BootConfig.boot_flags & BOOT_FLAG_ENTROPY)
+    {
+        // Consume the optional tail before boot memory is reclaimed or remapped.
+        size_t offset = __builtin_offsetof(BOOT_CONFIG, acpi_rsdp) + sizeof(BootConfig.acpi_rsdp);
+        if (BootConfig.boot_flags & BOOT_FLAG_GOP_PROBE) offset += sizeof(XJ_GOP_PROBE);
+        offset = (offset + 7) & ~size_t(7);
+        rng_take_boot_seed((unsigned char *)BootConfigIn + offset);
+    }
     boot_debug::returned(fbc, BootStep::BootConfig);
 
     boot_debug::begin(fbc, BootStep::Console);

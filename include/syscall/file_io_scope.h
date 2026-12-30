@@ -17,6 +17,7 @@ static inline bool syscall_file_io_may_block(uint64_t number)
 {
     switch (number)
     {
+    case SYS_GETRANDOM: // A first blocking read may need to calibrate the jitter collector.
     case SYS_READ:
     case SYS_PREAD64:
     case SYS_READV:

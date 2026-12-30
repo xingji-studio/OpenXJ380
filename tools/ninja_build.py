@@ -301,6 +301,7 @@ def copy_common_assets(root: Path) -> None:
     cp(ROOT / "docs/NTFS_WRITE_DESIGN.md", root / "system/docs/NTFS_WRITE_DESIGN.md")
     cp(ROOT / "docs/NTFS_WINDOWS_ACCEPTANCE.md", root / "system/docs/NTFS_WINDOWS_ACCEPTANCE.md")
     cp(ROOT / "resources/licenses/es1371.txt", root / "system/licenses/es1371.txt")
+    cp(ROOT / "licenses/jitterentropy.txt", root / "system/licenses/jitterentropy.txt")
 
 
 _module_spec = importlib.util.spec_from_file_location("kernel_modules", ROOT / "tools/kernel_modules.py")

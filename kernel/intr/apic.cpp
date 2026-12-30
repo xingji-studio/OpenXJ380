@@ -7,6 +7,7 @@
 #include <cpu/regio.h>
 #include <pctable/idt.h>
 #include <proto.hpp>
+#include <rng.h>
 #include <smp/smp.h>
 
 APIC_INFO ApicInfo;
@@ -267,6 +268,7 @@ bool apic_handle_device_irq(uint64_t slot)
     const LevelIrqResult result = irq.handler(irq.context);
     if (result != LevelIrqResult::Unclaimed)
     {
+        rng_record_event(RandomEvent::Device);
         irq.unclaimed = 0;
         return result == LevelIrqResult::Reschedule;
     }

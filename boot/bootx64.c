@@ -4,6 +4,7 @@
 #include "bootlib.h"
 #include <acpi.h>
 #include <boot.h>
+#include "../boot/include/firmware_entropy.h"
 #include <efi.h>
 #include <elf.h>
 #include <fbc.h>
@@ -1678,7 +1679,7 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, struct EFI_SYSTEM_TABLE *SystemTable
     boot_status("Loading ACPI");
 
     BOOT_CONFIG *BootConfig;
-    BootConfig = malloc(sizeof(BOOT_CONFIG)) + 0xFFFF800000000000;
+    BootConfig = malloc(sizeof(BOOT_CONFIG) + sizeof(XJ_BOOT_ENTROPY)) + 0xFFFF800000000000;
     xmemset(BootConfig, 0, sizeof(BOOT_CONFIG));
 
     BootConfig->is_qemu = 0;
@@ -1834,6 +1835,15 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, struct EFI_SYSTEM_TABLE *SystemTable
     boot_status("Preparing memory map");
 
     // 获取memory map
+    // Query firmware before taking the final memory map. Keep EFI buffers identity mapped.
+    XJ_BOOT_ENTROPY entropy;
+    if (boot_firmware_seed(BS, &entropy))
+    {
+        xmemcpy(BootConfig + 1, &entropy, sizeof(entropy));
+        BootConfig->boot_flags |= BOOT_FLAG_ENTROPY;
+    }
+    xj_seed_erase(&entropy, sizeof(entropy));
+
     BootConfig->MemoryMap.MapSize           = 4096;
     BootConfig->MemoryMap.Buffer            = NULL;
     BootConfig->MemoryMap.MapKey            = 0;
